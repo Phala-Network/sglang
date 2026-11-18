@@ -72,6 +72,19 @@ class EngramRowStager:
         )
         embeds = [m.embed for m in engrams]
         if embeds and all(e.private for e in embeds):
+            # The private lookup reads rows by token position, so no Engram layer may
+            # run on the decoder SWA replay tail's row subset.
+            body = getattr(model, "model", model)
+            late = getattr(body, "late_layer_start", None)
+            layers = [
+                i
+                for i, x in enumerate(body.layers)
+                if getattr(x, "engram", None) is not None
+            ]
+            assert late is None or max(layers) < late, (
+                f"cpu_private engram layers {layers} must precede the replay tail "
+                f"(layer {late}); disable decoder SWA bounded replay"
+            )
             return EngramPrivateStager(hasher, embeds, device)
         if not envs.SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING.get():
             return None
@@ -209,7 +222,7 @@ class EngramPrivateStager(EngramRowStager):
         self._host = {"stage": None, "forward": None}
         for x in embeds:
             x.staged_by_scheduler = True
-            x.private_records = self.static
+            x.private_records = x.private_static = self.static
 
     def _shape(self, num_tokens: int) -> tuple[int, ...]:
         return (num_tokens, len(self.embeds), self.cols, self.record)

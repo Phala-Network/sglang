@@ -130,6 +130,11 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
                 "--engram-config: placement 'cpu_private' supports neither DP nor CP "
                 "attention."
             )
+        if cfg.enable_nvidia_megakernel:
+            raise ValueError(
+                "--engram-config: placement 'cpu_private' does not run with "
+                "--enable-nvidia-megakernel, whose Engram lookup reads the table."
+            )
     # One mapping per TP group, which its ranks open through /proc.
     if config.replication == EngramReplication.PER_NODE and cfg.nnodes > 1:
         raise ValueError(

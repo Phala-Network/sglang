@@ -93,7 +93,7 @@ class TestEngramPrivateGpu(CustomTestCase):
             device=DEVICE,
         )
         for p in private:
-            p.private_records = static
+            p.private_records = p.private_static = static
         hash_ids = torch.zeros(
             num_tokens, len(self.cpu.BOUNDS[0]) - 1, dtype=torch.int64, device=DEVICE
         )

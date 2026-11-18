@@ -1024,6 +1024,7 @@ class EngramEmbedding(nn.Module):
         # EngramPrivateStager).
         self.records: Optional[torch.Tensor] = None
         self.private_records: Optional[torch.Tensor] = None
+        self.private_static: Optional[torch.Tensor] = None
         # Resolved by server args (_resolve_engram_config); None before that.
         config = get_exec().offload.engram_config or EngramConfig()
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
@@ -1110,12 +1111,15 @@ class EngramEmbedding(nn.Module):
         """Rows [*hash_ids.shape, dim] from the staged records [>= T, layers,
         cols_per_rank, record] of this rank's columns, summed over the TP shards.
         ``staged`` is the scheduler's copy of an extend batch, else the records
-        staged for this forward (the static buffer under a captured graph)."""
+        staged for this forward; a captured graph reads the static buffer, which
+        stage_forward fills before every replay."""
         if staged is not None:
             records, copied = staged
             stream = torch.cuda.current_stream()
             stream.wait_event(copied)
             records.record_stream(stream)
+        elif hash_ids.is_cuda and torch.cuda.is_current_stream_capturing():
+            records = self.private_static
         else:
             records = self.private_records
         num_tokens, columns = hash_ids.shape
@@ -1485,6 +1489,15 @@ class Engram(nn.Module):
         """The rows the scheduler staged for this batch, else the table lookup."""
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
         if self.embed.private:
+            # The scheduler stages extend rows per batch, so only an eager forward
+            # or a breakable graph's eager segment can read them.
+            assert not (
+                hash_ids.is_cuda
+                and torch.cuda.is_current_stream_capturing()
+                and forward_batch is not None
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and not is_in_breakable_cuda_graph()
+            ), "cpu_private engram tables need the breakable (or no) prefill graph"
             return self.embed.private_lookup(hash_ids, self.layer_hash_index, staged)
         if staged is not None:
             return self.embed.dequant_staged(

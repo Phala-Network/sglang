@@ -2,13 +2,16 @@
 server-argument resolution imports it without torch."""
 
 import dataclasses
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
 class EngramPlacement:
     GPU = "gpu"
     CPU = "cpu"
-    ALL = (GPU, CPU)
+    # Host memory the GPU cannot read (TEE-private): the CPU gathers each forward's
+    # rows and copies them to the GPU.
+    CPU_PRIVATE = "cpu_private"
+    ALL = (GPU, CPU, CPU_PRIVATE)
 
 
 class EngramReplication:
@@ -21,6 +24,11 @@ class EngramLookup:
     COLLECTIVE = "collective"
     PEER_READ = "peer_read"
     ALL = (COLLECTIVE, PEER_READ)
+
+
+def cols_per_rank(columns: int, tp_size: int) -> Optional[int]:
+    """Hash columns each TP rank owns when they divide evenly, else None."""
+    return columns // tp_size if columns % tp_size == 0 else None
 
 
 def _choice(default: str, choices: tuple):
@@ -56,5 +64,13 @@ class EngramConfig:
         ):
             raise ValueError(
                 "--engram-config: replication 'per_node' needs placement 'cpu'."
+            )
+        if config.placement == EngramPlacement.CPU_PRIVATE and config.lookup not in (
+            EngramLookup.AUTO,
+            EngramLookup.ALL_REDUCE,
+        ):
+            raise ValueError(
+                "--engram-config: placement 'cpu_private' sums the TP shards with an "
+                "all-reduce; lookup must be 'auto' or 'all_reduce'."
             )
         return config

@@ -42,6 +42,7 @@ from sglang.srt.arg_groups.engram_config import (
     EngramLookup,
     EngramPlacement,
     EngramReplication,
+    cols_per_rank,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.cuda_wrapper import (
@@ -331,8 +332,10 @@ class EngramHasher(nn.Module):
         )
 
     def forward(
-        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch, commit: bool = True
     ) -> torch.Tensor:
+        """``commit=False`` leaves the history as it is: the hash ids of a forward
+        computed ahead of it (EngramPrivateStager)."""
         assert self.history is not None, "EngramHasher.init_history was not called"
         n = self.max_ngram_size
         num_tokens = input_ids.shape[0]
@@ -341,7 +344,8 @@ class EngramHasher(nn.Module):
             # A DP-attention idle batch carries pad rows; nothing reads its hashes.
             return self.new_hash_ids(input_ids).zero_()
         if (
-            mode.is_extend()
+            commit
+            and mode.is_extend()
             and not mode.is_target_verify()
             and envs.SGLANG_OPT_ENGRAM_EXTEND_HASH.get()
             and _cuda_kernels(input_ids)
@@ -405,8 +409,10 @@ class EngramHasher(nn.Module):
             commit_rows = torch.where(lens > 0, req_slots, self.pad_row)
             commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
 
+        if not commit:
+            commit_rows = None
         if _cuda_kernels(input_ids):
-            if kmode == MODE_DECODE:
+            if kmode == MODE_DECODE and commit_rows is not None:
                 # out_cache_loc 0 marks the CUDA-graph padded rows that must not commit.
                 assert forward_batch.out_cache_loc is not None
                 return engram_hash_ids_and_commit(
@@ -695,7 +701,9 @@ class _HostTable:
     pin are never released because the table is read by every forward.
     """
 
-    def __init__(self, replication: str, nbytes: int, name: str, group):
+    def __init__(
+        self, replication: str, nbytes: int, name: str, group, register: bool = True
+    ):
         self.replication = replication
         self.nbytes = nbytes
         self.group = group
@@ -729,6 +737,10 @@ class _HostTable:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
+        self.device_ptr = None
+        if not register:
+            # TD-private memory: the GPU cannot map it; the CPU reads it.
+            return
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
@@ -1007,13 +1019,21 @@ class EngramEmbedding(nn.Module):
         self._sort_host_reads = False
         self.staged_by_scheduler = False
         self.peer: Optional[_PeerShards] = None
+        # placement cpu_private: [rows, dim + scales] records in host memory the GPU
+        # cannot read, and the device records of the running forward (set by
+        # EngramPrivateStager).
+        self.records: Optional[torch.Tensor] = None
+        self.private_records: Optional[torch.Tensor] = None
         # Resolved by server args (_resolve_engram_config); None before that.
         config = get_exec().offload.engram_config or EngramConfig()
+        self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
         if config.lookup == EngramLookup.PEER_READ and self.tp_size > 1:
             self.peer = _PeerShards(self.rows, dim, get_parallel().tp_group)
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
+        elif config.placement == EngramPlacement.CPU_PRIVATE:
+            self._init_private_table(dim, layer_id)
         elif config.placement == EngramPlacement.CPU:
             self._init_host_table(num_embeddings, dim, layer_id, config.replication)
         else:
@@ -1052,6 +1072,86 @@ class EngramEmbedding(nn.Module):
         self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
         self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
 
+    def _init_private_table(self, dim: int, layer_id: int):
+        """This rank's shard as interleaved records (fp8 row, then its e8m0
+        scales) in unregistered host memory, so one copy moves a row with its
+        scales. A rank owns whole hash columns (cols_per_rank)."""
+        assert self._cols_per_rank is not None, "cpu_private needs whole columns"
+        assert get_parallel().attn_dp_size == 1 and get_parallel().attn_cp_size == 1
+        record = dim + dim // FP8_BLOCK_SIZE
+        self.host_table = _HostTable(
+            EngramReplication.NONE,
+            max(1, self.rows * record),
+            f"sglang_engram_{layer_id}",
+            get_parallel().tp_group,
+            register=False,
+        )
+        self.records = self.host_table.bytes[: self.rows * record].view(
+            self.rows, record
+        )
+        self.weight = nn.Parameter(
+            self.records[:, :dim].view(torch.float8_e4m3fn), requires_grad=False
+        )
+        self.scale = nn.Parameter(
+            self.records[:, dim:].view(torch.float8_e8m0fnu), requires_grad=False
+        )
+        self.col_lo = get_parallel().tp_rank * self._cols_per_rank
+
+    @property
+    def private(self) -> bool:
+        return self.records is not None
+
+    def private_lookup(
+        self,
+        hash_ids: torch.Tensor,
+        layer: int,
+        staged: Optional[tuple[torch.Tensor, torch.cuda.Event]],
+    ) -> torch.Tensor:
+        """Rows [*hash_ids.shape, dim] from the staged records [>= T, layers,
+        cols_per_rank, record] of this rank's columns, summed over the TP shards.
+        ``staged`` is the scheduler's copy of an extend batch, else the records
+        staged for this forward (the static buffer under a captured graph)."""
+        if staged is not None:
+            records, copied = staged
+            stream = torch.cuda.current_stream()
+            stream.wait_event(copied)
+            records.record_stream(stream)
+        else:
+            records = self.private_records
+        num_tokens, columns = hash_ids.shape
+        num_layers, k, record = records.shape[1:]
+        col = torch.arange(columns, device=hash_ids.device) - self.col_lo
+        tok = torch.arange(num_tokens, device=hash_ids.device).unsqueeze(-1)
+        # Record of (token, layer, owned column), -1 (a zero row) for the others.
+        idx = torch.where(
+            (col >= 0) & (col < k), (tok * num_layers + layer) * k + col, -1
+        )
+        out = self.new_rows(hash_ids)
+        if _cuda_kernels(hash_ids):
+            engram_gather(
+                records.data_ptr(),
+                records.data_ptr() + self.dim,
+                idx.view(-1),
+                out.view(-1, self.dim),
+                self.dim,
+                FP8_BLOCK_SIZE,
+                row_hi=records.numel() // record,
+                row_stride=record,
+            )
+        else:
+            flat = records.reshape(-1, record)
+            # Tokens past the staged ones (graph padding) read zero rows, as above.
+            absent = (idx < 0) | (idx >= flat.shape[0])
+            flat = flat[idx.masked_fill(absent, 0)]
+            rows = flat[..., : self.dim].view(torch.float8_e4m3fn).float()
+            scales = flat[..., self.dim :].view(torch.float8_e8m0fnu).float()
+            values = rows.unflatten(-1, (-1, FP8_BLOCK_SIZE)) * scales.unsqueeze(-1)
+            out = values.flatten(-2).to(torch.bfloat16)
+            out = out.masked_fill(absent.unsqueeze(-1), 0)
+        if self.tp_size > 1:
+            out = self._reduce_owned_rows(out)
+        return out
+
     @property
     def _shared(self) -> bool:
         return (
@@ -1079,6 +1179,15 @@ class EngramEmbedding(nn.Module):
         rows = slice(self.row_start, self.row_start + self.rows)
         if self._shared:
             param.data[rows].copy_(loaded_weight[rows])
+        elif self.private:
+            # The records interleave rows and scales, so the destination is strided:
+            # a whole-shard copy would stage a shard-sized contiguous host buffer.
+            step = 1 << 20
+            for lo in range(0, self.rows, step):
+                hi = min(lo + step, self.rows)
+                param.data[lo:hi].copy_(
+                    loaded_weight[self.row_start + lo : self.row_start + hi]
+                )
         else:
             param.data.copy_(loaded_weight[rows])
         if self.host_table is not None:
@@ -1375,6 +1484,8 @@ class Engram(nn.Module):
     ) -> torch.Tensor:
         """The rows the scheduler staged for this batch, else the table lookup."""
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
+        if self.embed.private:
+            return self.embed.private_lookup(hash_ids, self.layer_hash_index, staged)
         if staged is not None:
             return self.embed.dequant_staged(
                 *staged[self.layer_hash_index], hash_ids.shape

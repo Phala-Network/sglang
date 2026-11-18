@@ -10,6 +10,7 @@ from sglang.srt.arg_groups.engram_config import (
     EngramLookup,
     EngramPlacement,
     EngramReplication,
+    cols_per_rank,
 )
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
@@ -116,6 +117,19 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         config = EngramConfig.from_dict(raw)
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
+    if config.placement == EngramPlacement.CPU_PRIVATE:
+        text_config = model_config_of(server_args).hf_text_config
+        columns = text_config.engram_n_heads * (text_config.engram_max_ngram_size - 1)
+        if cols_per_rank(columns, cfg.tp_size) is None:
+            raise ValueError(
+                f"--engram-config: placement 'cpu_private' needs the {columns} hash "
+                f"columns to divide over --tp-size {cfg.tp_size}."
+            )
+        if cfg.attn_dp_size > 1 or cfg.attn_cp_size > 1:
+            raise ValueError(
+                "--engram-config: placement 'cpu_private' supports neither DP nor CP "
+                "attention."
+            )
     # One mapping per TP group, which its ranks open through /proc.
     if config.replication == EngramReplication.PER_NODE and cfg.nnodes > 1:
         raise ValueError(

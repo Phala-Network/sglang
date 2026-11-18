@@ -35,6 +35,7 @@ def _device_embed(weight, scale, row_start, rows) -> EngramEmbedding:
     e = EngramEmbedding.__new__(EngramEmbedding)
     nn.Module.__init__(e)
     e.dim, e.tp_size, e.host_table, e.records = DIM, 1, None, None
+    e._sort_host_reads = False
     e.row_start, e.rows = row_start, rows
     e.weight = nn.Parameter(weight[row_start : row_start + rows], requires_grad=False)
     e.scale = nn.Parameter(scale[row_start : row_start + rows], requires_grad=False)

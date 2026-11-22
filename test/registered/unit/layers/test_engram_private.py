@@ -58,7 +58,7 @@ def _private_embed(weight, scale, row_start, rows, col_lo, cols) -> EngramEmbedd
     return e
 
 
-def _stager(embeds, threads: int) -> EngramPrivateStager:
+def _stager(embeds, threads: int, inline_tokens: int = 0) -> EngramPrivateStager:
     stager = EngramPrivateStager.__new__(EngramPrivateStager)
     stager.embeds = embeds
     stager.col_lo, stager.cols, stager.record = (
@@ -68,12 +68,16 @@ def _stager(embeds, threads: int) -> EngramPrivateStager:
     )
     starts = torch.tensor([e.row_start for e in embeds]).view(1, -1, 1)
     stager.row_starts = {"cpu": starts}
-    stager.threads, stager.pool = threads, ThreadPoolExecutor(threads)
+    stager.threads, stager.inline_tokens = threads, inline_tokens
+    # No pool when every gather runs inline: using it would fail.
+    stager.pool = ThreadPoolExecutor(threads) if inline_tokens == 0 else None
     return stager
 
 
 class TestEngramPrivateLookup(CustomTestCase):
-    def _check(self, tp_size: int, num_tokens: int, threads: int):
+    def _check(
+        self, tp_size: int, num_tokens: int, threads: int, inline_tokens: int = 0
+    ):
         gen = torch.Generator().manual_seed(tp_size * 1000 + num_tokens)
         tables = [_table(b[-1], gen) for b in BOUNDS]
         columns = len(BOUNDS[0]) - 1
@@ -101,7 +105,7 @@ class TestEngramPrivateLookup(CustomTestCase):
                 private.append(
                     _private_embed(weight, scale, lo, hi - lo, rank * cols, cols)
                 )
-            stager = _stager(private, threads)
+            stager = _stager(private, threads, inline_tokens)
             staged = torch.empty(
                 num_tokens, len(BOUNDS), cols, RECORD, dtype=torch.uint8
             )
@@ -132,6 +136,9 @@ class TestEngramPrivateLookup(CustomTestCase):
 
     def test_three_ranks_uneven_chunks(self):
         self._check(tp_size=3, num_tokens=1001, threads=8)
+
+    def test_small_forward_gathers_inline(self):
+        self._check(tp_size=2, num_tokens=300, threads=4, inline_tokens=512)
 
     def test_staged_records_past_the_forward_are_ignored(self):
         """A graph reads the static buffer for its padded token count; rows past

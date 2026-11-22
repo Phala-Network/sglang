@@ -210,6 +210,7 @@ class EngramPrivateStager(EngramRowStager):
         starts = torch.tensor([x.row_start for x in embeds]).view(1, -1, 1)
         self.row_starts = {"cpu": starts, device.type: starts.to(device)}
         self.threads = envs.SGLANG_ENGRAM_PRIVATE_GATHER_THREADS.get()
+        self.inline_tokens = envs.SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS.get()
         self.pool = ThreadPoolExecutor(self.threads)
         self.copy_stream = torch.cuda.Stream(device)
         capacity = max(get_schedule().chunked_prefill_size or 0, 8192)
@@ -255,7 +256,13 @@ class EngramPrivateStager(EngramRowStager):
                 )
                 out[lo:hi, layer].copy_(tmp.view(hi - lo, self.cols, self.record))
 
-        for f in [self.pool.submit(chunk, lo) for lo in range(0, num_tokens, step)]:
+        starts = range(0, num_tokens, step)
+        # Decode / verify: the pool's handoff costs more than the gather.
+        if num_tokens <= self.inline_tokens:
+            for lo in starts:
+                chunk(lo)
+            return
+        for f in [self.pool.submit(chunk, lo) for lo in starts]:
             f.result()
 
     def stage(self, batch: ScheduleBatch) -> Optional[PrivateStagedRows]:

@@ -1806,8 +1806,10 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
-    # CPU threads gathering the rows of TD-private engram tables (cpu_private).
-    SGLANG_ENGRAM_PRIVATE_GATHER_THREADS = EnvInt(16)
+    # CPU threads gathering the rows of TD-private engram tables (cpu_private), and the
+    # largest forward (in tokens) gathered on the calling thread instead.
+    SGLANG_ENGRAM_PRIVATE_GATHER_THREADS = EnvInt(4)
+    SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS = EnvInt(512)
     # Deprecated for --engram-config "lookup".
     SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS = EnvBool(False)
 

@@ -458,3 +458,5 @@ ALLOC_MEMORY_FUNCS = defaultdict(
         "xpu": alloc_with_pin_memory_xpu,
     },
 )
+if envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.get():
+    ALLOC_MEMORY_FUNCS["cuda"] = alloc_with_pin_memory

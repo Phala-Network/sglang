@@ -1,0 +1,236 @@
+# Builds a Phala maintenance image in CI so that what it was built from can be attested, while still shipping
+# exactly the image that was qualified. It runs the documented procedure of docker/phala/<line>/README.md
+# (stack verification, prepare.py, one build without network, verify_cli.py); it does not replace model, GPU or
+# serving-chain acceptance.
+#
+#   1. Candidate. Run on main with the version line, the complete engine commit, the serving-patches commit and
+#      the release tag the image is labelled with. It builds once, pushes
+#      ghcr.io/phala-network/sglang:candidate-<engine12>-<recipe12> and attests that digest. The attestation's
+#      predicate is the build's context.json (engine, patches and recipe commits, base image, build arguments)
+#      and it is stored with the repository, not in the registry.
+#   2. Qualify that exact digest, then publish the source tag and its GitHub Release.
+#   3. Promote. Run again with the release tag and the qualified digest. It checks that the digest was attested
+#      by this workflow for that tag's engine commit and version, then gives the same digest the release tag.
+#      Nothing is rebuilt.
+#
+# The recipe is main's, so the workflow runs on main and the recipe commit is the commit it runs at. The engine
+# commit is an input and is never the workflow's own commit; the predicate keeps the three identities apart.
+name: Phala publish image
+
+on:
+  workflow_dispatch:
+    inputs:
+      line:
+        description: 'Candidate: version line with a recipe under docker/phala/, such as v0.5.23'
+        required: false
+        type: string
+        default: ''
+      engine_commit:
+        description: 'Candidate: full commit of the complete engine on its version-line branch'
+        required: false
+        type: string
+        default: ''
+      patches_commit:
+        description: 'Candidate: full commit of Phala-Network/sglang-serving-patches'
+        required: false
+        type: string
+        default: ''
+      label_version:
+        description: 'Candidate: release tag the image is labelled with, such as phala-v0.5.23-3'
+        required: false
+        type: string
+        default: ''
+      version:
+        description: 'Promote: published release tag. Leave empty to build a candidate.'
+        required: false
+        type: string
+        default: ''
+      digest:
+        description: 'Promote: the qualified candidate digest, sha256:...'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: phala-publish-image-${{ inputs.version || inputs.engine_commit }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/phala-network/sglang
+  PREDICATE_TYPE: https://github.com/Phala-Network/sglang/docker/phala/context/v1
+
+jobs:
+  candidate:
+    if: inputs.version == '' && inputs.digest == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing of the attestation
+      attestations: write # store the attestation
+    env:
+      LINE: ${{ inputs.line }}
+      ENGINE_COMMIT: ${{ inputs.engine_commit }}
+      PATCHES_COMMIT: ${{ inputs.patches_commit }}
+      LABEL_VERSION: ${{ inputs.label_version }}
+    steps:
+      - name: Check the inputs and the ref
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]] || { echo "::error::Run on $DEFAULT_BRANCH: the recipe is the commit this runs at"; exit 1; }
+          [[ "$LINE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::line must be vMAJOR.MINOR.PATCH"; exit 1; }
+          [[ "$ENGINE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::engine_commit must be a full commit"; exit 1; }
+          [[ "$PATCHES_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::patches_commit must be a full commit"; exit 1; }
+          [[ "$LABEL_VERSION" =~ ^phala-[0-9A-Za-z][0-9A-Za-z.-]*$ ]] || { echo "::error::label_version must be a phala-... release tag"; exit 1; }
+
+      # The CUDA base image does not fit beside the runner's preinstalled toolchains.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /opt/ghc /usr/local/.ghcup /usr/share/dotnet /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
+
+      - name: Check out the recipe
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: recipe
+          persist-credentials: false
+      - name: Check out the complete engine
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.engine_commit }}
+          path: engine
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the serving patches
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Phala-Network/sglang-serving-patches
+          ref: ${{ inputs.patches_commit }}
+          path: patches
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the source export and prepare the build context
+        run: |
+          set -euo pipefail
+          test -f "recipe/docker/phala/$LINE/prepare.py" || { echo "::error::No recipe for $LINE on this branch"; exit 1; }
+          python3 patches/scripts/stack.py verify --stack-root "patches/versions/$LINE" --source engine
+          python3 "recipe/docker/phala/$LINE/prepare.py" \
+            --engine-repo engine --engine-commit "$ENGINE_COMMIT" \
+            --patches-repo patches --patches-commit "$PATCHES_COMMIT" \
+            --recipe-commit "$GITHUB_SHA" --version "$LABEL_VERSION" \
+            --output "$RUNNER_TEMP/context"
+          jq -e --arg engine "$ENGINE_COMMIT" --arg patches "$PATCHES_COMMIT" --arg recipe "$GITHUB_SHA" --arg version "$LABEL_VERSION" \
+            '.engine_commit == $engine and .patches_commit == $patches and .recipe_commit == $recipe and .version == $version' \
+            "$RUNNER_TEMP/context/context.json" >/dev/null
+
+      - name: Build once, without network
+        id: build
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/context"
+          tag="candidate-${ENGINE_COMMIT:0:12}-${GITHUB_SHA:0:12}"
+          docker pull "$(jq -er .base_image "$context/context.json")"
+          mapfile -t build_args < <(jq -r '.build_args | to_entries[] | "--build-arg=\(.key)=\(.value)"' "$context/context.json")
+          docker build --pull=false --network=none --iidfile "$RUNNER_TEMP/image-id" "${build_args[@]}" -t "$IMAGE:$tag" "$context"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "image_id=$(cat "$RUNNER_TEMP/image-id")" >> "$GITHUB_OUTPUT"
+
+      # Without the NVIDIA runtime: this runner has no driver. The GPU-backed run is part of qualification.
+      - name: CLI checks of the final image
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.image_id }}
+        run: |
+          python3 "recipe/docker/phala/$LINE/verify_cli.py" --image "$IMAGE_ID" \
+            --context "$RUNNER_TEMP/context/context.json" --output "$RUNNER_TEMP/cli-evidence"
+
+      - name: Push the candidate
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$TAG exists. A candidate is built once per engine and recipe commit."; exit 1
+          fi
+          docker push "$IMAGE:$TAG"
+          digest=$(docker image inspect "$IMAGE:$TAG" --format '{{range .RepoDigests}}{{println .}}{{end}}' |
+            sed -n "s|^$IMAGE@||p" | head -n 1)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No registry digest for $IMAGE:$TAG"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          cp "$RUNNER_TEMP/context/context.json" context.json
+          {
+            echo "Candidate \`$IMAGE:$TAG@$digest\`"
+            echo
+            echo "Engine \`$ENGINE_COMMIT\`, patches \`$PATCHES_COMMIT\`, recipe \`$GITHUB_SHA\`, labelled \`$LABEL_VERSION\`."
+            echo
+            echo "Qualify this digest, publish the tag and Release, then run this workflow again with the tag and \`$digest\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest the candidate with its build context
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          predicate-type: ${{ env.PREDICATE_TYPE }}
+          predicate-path: context.json
+          push-to-registry: false
+
+  promote:
+    if: inputs.version != '' || inputs.digest != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      attestations: read
+    env:
+      VERSION: ${{ inputs.version }}
+      DIGEST: ${{ inputs.digest }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Require a published Release for the tag
+        id: source
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^phala-[0-9A-Za-z][0-9A-Za-z.-]*$ ]] || { echo "::error::version must be a phala-... release tag"; exit 1; }
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::digest must be sha256:<64 hex>"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VERSION" |
+            jq -e '.draft == false and .published_at != null' >/dev/null
+          echo "commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$VERSION" --jq .sha)" >> "$GITHUB_OUTPUT"
+
+      - name: Require this workflow's attestation of the digest for the tag's engine commit and version
+        env:
+          COMMIT: ${{ steps.source.outputs.commit }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          gh attestation verify "oci://$IMAGE@$DIGEST" -R "$GITHUB_REPOSITORY" --deny-self-hosted-runners \
+            --predicate-type "$PREDICATE_TYPE" \
+            --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/phala-publish-image.yml@refs/heads/$DEFAULT_BRANCH" \
+            --format json > attestation.json
+          jq -e --arg commit "$COMMIT" --arg version "$VERSION" \
+            'any(.[]; .verificationResult.statement.predicate.engine_commit == $commit and .verificationResult.statement.predicate.version == $version)' \
+            attestation.json >/dev/null ||
+            { echo "::error::$DIGEST was not built from $VERSION ($COMMIT) under that version"; exit 1; }
+
+      - name: Give the same digest the release tag
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if skopeo inspect "docker://$IMAGE:$VERSION" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$VERSION exists. A published version is never replaced."; exit 1
+          fi
+          skopeo copy --preserve-digests "docker://$IMAGE@$DIGEST" "docker://$IMAGE:$VERSION"
+          published=$(skopeo inspect --format '{{.Digest}}' "docker://$IMAGE:$VERSION")
+          [[ "$published" == "$DIGEST" ]] || { echo "::error::$IMAGE:$VERSION is $published, not $DIGEST"; exit 1; }
+          echo "Published \`$IMAGE:$VERSION@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"

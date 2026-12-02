@@ -170,4 +170,62 @@ jobs:
           test "$(docker image inspect --format '{{.Id}}' "$IMAGE@$digest")" = "$(cat "$RUNNER_TEMP/image-id")"
           printf 'Phala release image %s@%s\n' "$IMAGE" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
 
+  qualify-dsv41-native:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'Phala-Network/sglang' && github.ref == 'refs/heads/deploy/usw16-dsv41-tp2-native'
+    needs: source-static
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      PACKAGE: ghcr.io/phala-network/sglang
+      BASE_IMAGE: ghcr.io/phala-network/sglang@sha256:4452607c9de00352c518f7d8fed31069ac159fd434aeed2925d8cbfe1b70cebb
+      RECIPE: docker/phala/v0.5.23/dsv41_image.py
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify the registry image against the pinned base and committed overlay
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin 1c9a64c947af8fd05cf2a813111d919e3e682146
+          # Ephemeral runner space for the 72-layer CUDA base.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          ref="$PACKAGE:dsv41-tp2-native-${GITHUB_SHA:0:12}"
+          docker pull --quiet "$BASE_IMAGE"
+          docker pull --quiet "$ref"
+          image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref")
+          digest=${image#"$PACKAGE@"}
+          python3 "$RECIPE" verify "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "TEST_IMAGE=$PACKAGE@$digest" >> "$GITHUB_ENV"
+      - name: Run native DeepSeek entry points and CPU contracts in the installed image
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=(docker run --rm --pull=never --network=none -e NVIDIA_VISIBLE_DEVICES=none -e PYTHONDONTWRITEBYTECODE=1)
+          "${run[@]}" --entrypoint sglang "$TEST_IMAGE" serve --help >/dev/null
+          "${run[@]}" -e SGLANG_HICACHE_CUDA_HOST_ALLOC=1 --entrypoint python "$TEST_IMAGE" -c '
+          from sglang.srt.arg_groups.engram_config import EngramConfig
+          from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS, alloc_with_pin_memory
+          c = EngramConfig.from_dict({"placement":"cpu_private"})
+          assert (c.placement, c.replication, c.lookup) == ("cpu_private", "none", "collective")
+          assert ALLOC_MEMORY_FUNCS["cuda"] is alloc_with_pin_memory'
+          "${run[@]}" -v "$GITHUB_WORKSPACE/test/registered/unit:/checks:ro" --entrypoint python "$TEST_IMAGE" \
+            -m pytest -q -p no:cacheprovider /checks/layers/test_engram_private.py \
+            /checks/mem_cache/test_hicache_host_register.py /checks/models/test_deepseek_v4_lora_targets.py
+          "${run[@]}" --workdir /opt/phala/dsv41 \
+            -v "$GITHUB_WORKSPACE/docker/phala/v0.5.23/dsv41-models/test_prepare_models.py:/opt/phala/dsv41/test_prepare_models.py:ro" \
+            --entrypoint python "$TEST_IMAGE" -m unittest -v test_prepare_models
+          echo "Linux CPU qualification passed for $TEST_IMAGE at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Attest the reproduced image and qualification source
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-name: ghcr.io/phala-network/sglang
+          subject-digest: ${{ steps.image.outputs.digest }}
+
 # Exact source replay runs in sglang-serving-patches' version export job.

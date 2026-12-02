@@ -1123,8 +1123,10 @@ class ExecOffload(msgspec.Struct):
         Optional[Dict[str, Any]],
         Arg(
             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
-            "'placement' gpu|cpu, 'replication' none|per_node, 'lookup' "
-            "collective|peer_read; an omitted key takes the first value. "
+            "'placement' gpu|cpu|cpu_private, 'replication' none|per_node, "
+            "'lookup' collective|peer_read. Omitted keys take the first value. "
+            "With cpu_private the CPU gathers rows from private host memory. "
+            "This requires replication none and lookup collective. "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),

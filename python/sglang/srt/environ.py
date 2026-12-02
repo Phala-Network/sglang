@@ -817,6 +817,9 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
+    # Allocate HiCache host pools with cudaHostAlloc (torch pin_memory) instead of
+    # cudaHostRegister, which GPUs in confidential-computing mode reject.
+    SGLANG_HICACHE_CUDA_HOST_ALLOC = EnvBool(False)
     # HiCache host<->device transfers use the TMA staging kernel when the GPU
     # (sm_90+), row size and page size allow; set to 0 to force the register kernel.
     SGLANG_HICACHE_TMA_TRANSFER = EnvBool(True)

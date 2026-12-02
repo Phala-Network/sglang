@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+from sglang.srt.arg_groups.engram_config import EngramConfig
 from sglang.srt.layers.engram import EngramEmbedding, EngramHasher, shard_range
 from sglang.srt.layers.engram_staging import EngramPrivateStager
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -72,6 +73,27 @@ def _stager(embeds, threads: int, inline_tokens: int = 0) -> EngramPrivateStager
     # No pool when every gather runs inline: using it would fail.
     stager.pool = ThreadPoolExecutor(threads) if inline_tokens == 0 else None
     return stager
+
+
+class TestEngramPrivateConfig(CustomTestCase):
+    def test_private_defaults_and_explicit_values(self):
+        expected = EngramConfig("cpu_private", "none", "collective")
+        self.assertEqual(EngramConfig.from_dict({"placement": "cpu_private"}), expected)
+        self.assertEqual(
+            EngramConfig.from_dict(
+                {
+                    "placement": "cpu_private",
+                    "replication": "none",
+                    "lookup": "collective",
+                }
+            ),
+            expected,
+        )
+
+    def test_private_rejects_incompatible_options(self):
+        for key, value in (("replication", "per_node"), ("lookup", "peer_read")):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, value):
+                EngramConfig.from_dict({"placement": "cpu_private", key: value})
 
 
 class TestEngramPrivateLookup(CustomTestCase):

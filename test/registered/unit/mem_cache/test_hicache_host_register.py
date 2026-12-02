@@ -396,6 +396,19 @@ class TestHiCacheHostRegister(unittest.TestCase):
                     ],
                 )
 
+    def test_torch_pinned_pool_skips_manual_unregister(self):
+        buffer = torch.empty(8, dtype=torch.uint8)
+        with mock.patch.object(torch, "empty", return_value=buffer) as allocate:
+            pinned = alloc_with_pin_memory(
+                (8,), dtype=torch.uint8, device="cpu", pin_memory=True, allocator=None
+            )
+        allocate.assert_called_once_with(
+            (8,), dtype=torch.uint8, device="cpu", pin_memory=True
+        )
+        with mock.patch.object(torch.cuda, "cudart") as cudart:
+            _cuda_host_unregister(pinned)
+            cudart.assert_not_called()
+
     def test_unregister_releases_every_registered_chunk_once(self):
         gib = 1024**3
         base = 0x10000000

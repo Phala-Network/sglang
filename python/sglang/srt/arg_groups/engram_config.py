@@ -65,12 +65,4 @@ class EngramConfig:
             raise ValueError(
                 "--engram-config: replication 'per_node' needs placement 'cpu'."
             )
-        if config.placement == EngramPlacement.CPU_PRIVATE and config.lookup not in (
-            EngramLookup.AUTO,
-            EngramLookup.ALL_REDUCE,
-        ):
-            raise ValueError(
-                "--engram-config: placement 'cpu_private' sums the TP shards with an "
-                "all-reduce; lookup must be 'auto' or 'all_reduce'."
-            )
         return config

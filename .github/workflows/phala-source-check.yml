@@ -59,6 +59,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     env:
       BASE_IMAGE: ghcr.io/phala-network/sglang:phala-v0.5.23-1@sha256:fdf817319f25ec54ce6e84113337117f24f2dbf694b8e519e017bcbed86bc9e6
       IMAGE: ghcr.io/phala-network/sglang:phala-v0.5.23-2
@@ -132,6 +134,7 @@ jobs:
           PY
           echo 'hf help, hf download help and sglang serve help passed.'
       - name: Publish and verify the same image
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -169,5 +172,14 @@ jobs:
           docker pull "$IMAGE@$digest"
           test "$(docker image inspect --format '{{.Id}}' "$IMAGE@$digest")" = "$(cat "$RUNNER_TEMP/image-id")"
           printf 'Phala release image %s@%s\n' "$IMAGE" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      # Signs "this workflow at this tag built this digest". Check with:
+      #   gh attestation verify oci://ghcr.io/phala-network/sglang@<digest> -R Phala-Network/sglang
+      - name: Attest the image's build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/phala-network/sglang
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: false
 
 # Exact source replay runs in sglang-serving-patches' version export job.

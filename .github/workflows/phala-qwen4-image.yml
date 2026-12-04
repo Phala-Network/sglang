@@ -1,0 +1,110 @@
+name: Phala Qwen4 release image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phala-qwen4-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-qwen4:
+    if: github.ref == 'refs/tags/phala-qwen4-lora-1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      BASE_IMAGE: lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd
+      IMAGE: ghcr.io/phala-network/sglang:phala-qwen4-lora-1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify the immutable source release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq '.object.sha')" = "$GITHUB_SHA"
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName |
+            jq -e --arg tag "$GITHUB_REF_NAME" '.tagName == $tag and ((.isDraft or .isPrerelease) | not)'
+      - name: Make room for the pinned CUDA base
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Build from the pinned base
+        run: |
+          set -euo pipefail
+          docker pull "$BASE_IMAGE"
+          docker build --pull=false --network=none --file docker/phala/qwen4/Dockerfile \
+            --build-arg "RECIPE_REVISION=$GITHUB_SHA" --iidfile "$RUNNER_TEMP/image-id" --tag "$IMAGE" .
+      - name: Verify the installed source and CLI
+        run: |
+          set -euo pipefail
+          image_id=$(cat "$RUNNER_TEMP/image-id")
+          run=(docker run --rm --pull=never --network=none --env NVIDIA_VISIBLE_DEVICES=none)
+          "${run[@]}" --entrypoint hf "$image_id" download --help >/dev/null
+          "${run[@]}" --entrypoint sglang "$image_id" serve --help >/dev/null
+          "${run[@]}" -i --entrypoint python "$image_id" - <<'PY'
+          from hashlib import sha256
+          from importlib.util import find_spec
+          from pathlib import Path
+
+          path = Path(find_spec("sglang").origin).parent / "srt/models/qwen4_exp.py"
+          source = path.read_bytes()
+          assert sha256(source).hexdigest() == "0da1b9bbe3bee80660d0779cabf8165c6c265901e3b6e94d9849b45d23b520b2"
+          compile(source, str(path), "exec")
+          PY
+      - name: Publish and verify the same image
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq '.object.sha')" = "$GITHUB_SHA"
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName |
+            jq -e --arg tag "$GITHUB_REF_NAME" '.tagName == $tag and (.isDraft | not)'
+          python - <<'PY'
+          import json
+          import os
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          registry = "https://ghcr.io"
+          repo = "phala-network/sglang"
+          with urlopen(f"{registry}/token?scope=repository:{repo}:pull", timeout=20) as response:
+              token = json.load(response)["token"]
+          request = Request(f"{registry}/v2/{repo}/manifests/{os.environ['GITHUB_REF_NAME']}", headers={
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+          })
+          try:
+              with urlopen(request, timeout=20):
+                  raise RuntimeError("The immutable image tag already exists")
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+          PY
+          export DOCKER_CONFIG="$RUNNER_TEMP/qwen4-docker-auth"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE" | tee "$RUNNER_TEMP/push.log"
+          digest=$(sed -n 's/.*digest: \(sha256:[a-f0-9]\{64\}\) size:.*/\1/p' "$RUNNER_TEMP/push.log")
+          test -n "$digest"
+          docker pull "$IMAGE@$digest"
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE@$digest")" = "$(cat "$RUNNER_TEMP/image-id")"
+          printf 'Phala release image %s@%s\n' "$IMAGE" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the image's build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/phala-network/sglang
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: false

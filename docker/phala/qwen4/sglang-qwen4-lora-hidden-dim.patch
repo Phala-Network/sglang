@@ -1,0 +1,17 @@
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 120b9b5e..ddb7548c 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2569,6 +2569,12 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
+     hf_to_sglang_mapper = None
++    supported_lora_modules = Qwen3_5ForCausalLM.supported_lora_modules
++
++    def get_hidden_dim(self, module_name: str, layer_idx: int):
++        # LoRA buffer dims from the text model (o_proj, out_proj, shared-expert
++        # down_proj, ...), as Qwen3_5MoeForConditionalGeneration does.
++        return self.model.get_hidden_dim(module_name, layer_idx)
+ 
+     def should_apply_lora(self, module_name: str) -> bool:
+         return module_name.startswith("model.layers.")

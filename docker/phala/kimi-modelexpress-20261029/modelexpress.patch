@@ -1,7 +1,7 @@
 --- a/pyproject.toml
 +++ b/pyproject.toml
 @@ -7,7 +7,7 @@
- 
+
  [project]
  name = "modelexpress"
 -version = "0.8.0"
@@ -24,7 +24,7 @@
      "zstandard>=0.22.0",
 @@ -41,6 +39,8 @@
  ]
- 
+
  [project.optional-dependencies]
 +streaming = ["runai-model-streamer[azure,gcs,s3]>=0.17.0 ; sys_platform == 'linux'"]
 +instanttensor = ["instanttensor>=0.1.9 ; sys_platform == 'linux'"]
@@ -32,14 +32,14 @@
      "opentelemetry-api>=1.41.1",
      "opentelemetry-sdk>=1.41.1",
 @@ -84,10 +84,6 @@
- 
+
  [project.entry-points."vllm.general_plugins"]
  modelexpress = "modelexpress:register_modelexpress"
 -modelexpress_rl = "modelexpress_rl.inference.engines.vllm.registration:register"
 -
 -[project.entry-points."sglang.srt.plugins"]
 -modelexpress_rl = "modelexpress_rl.inference.engines.sglang.registration:register"
- 
+
  [tool.pytest.ini_options]
  markers = [
 --- a/modelexpress/engines/sglang/adapter.py
@@ -50,7 +50,7 @@
          self.target_device = torch.device(device_config.device)
 +        self.native_checkpoint_files: list[str] = []
          self.accelerator_backend = accelerator_backend_for(self.target_device)
- 
+
      def build_identity(self) -> p2p_pb2.SourceIdentity:
 @@ -205,10 +206,17 @@
          weights_iter = disk_loader._get_all_weights(self.model_config, result.model)
@@ -71,7 +71,7 @@
 +        # Cleanup must run after every rank finishes its selected strategy.
 +        # A barrier here would deadlock a native rank against an RDMA rank.
          return result
- 
+
      def reinit_for_retry(self, result: LoadResult) -> LoadResult:
 --- a/modelexpress/engines/sglang/loader.py
 +++ b/modelexpress/engines/sglang/loader.py
@@ -80,16 +80,16 @@
  )
  from .draft_weights import draft_tensor_namespace, draft_weight_adapter_for
 +from .checkpoint_cache import release_native_checkpoint_cache
- 
+
  logger = logging.getLogger("modelexpress.engines.sglang.loader")
- 
+
 @@ -313,6 +314,7 @@
              ctx.global_rank,
              total_time,
          )
 +        release_native_checkpoint_cache(ctx.adapter, self.load_config)
          return model.eval()
- 
+
      def _run_nixl_load(self, model: nn.Module, ctx: LoadContext) -> nn.Module:
 @@ -382,6 +384,7 @@
              )
@@ -98,7 +98,7 @@
 +            release_native_checkpoint_cache(ctx.adapter, self.load_config)
              return result.model.eval()
          self._ctx = ctx
- 
+
 @@ -470,6 +473,7 @@
                  )
                  ctx.tensors = tensors
@@ -113,7 +113,7 @@
          )
 +        release_native_checkpoint_cache(ctx.adapter, self.load_config)
          return result.model.eval()
- 
+
      def _find_transfer_engine_source(self, ctx: LoadContext):
 --- /dev/null
 +++ b/modelexpress/engines/sglang/checkpoint_cache.py
@@ -157,7 +157,7 @@
 @@ -561,6 +561,24 @@
      if raw == "" or raw.lower() in ("off", "0", "false", "no"):
          return None
- 
+
 +    if ";" in raw:
 +        # One semicolon-delimited group per CUDA device; commas within a
 +        # group select that rank's UCX devices (e.g. one HCA on each rail).

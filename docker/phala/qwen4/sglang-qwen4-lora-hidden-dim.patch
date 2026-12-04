@@ -12,6 +12,6 @@ index 120b9b5e..ddb7548c 100644
 +        # LoRA buffer dims from the text model (o_proj, out_proj, shared-expert
 +        # down_proj, ...), as Qwen3_5MoeForConditionalGeneration does.
 +        return self.model.get_hidden_dim(module_name, layer_idx)
- 
+
      def should_apply_lora(self, module_name: str) -> bool:
          return module_name.startswith("model.layers.")

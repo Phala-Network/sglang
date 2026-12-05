@@ -1719,10 +1719,8 @@ class Req(ReqDllmMixin):
 
     def __repr__(self):
         return (
-            f"Req(rid={self.rid}, "
-            f"input_ids={self.origin_input_ids}, output_ids={self.output_ids}, "
-            f"{self.grammar=}, "
-            f"{self.sampling_params=})"
+            f"Req(input_tokens={len(self.origin_input_ids)}, "
+            f"output_tokens={len(self.output_ids)}, has_grammar={self.grammar is not None})"
         )
 
 

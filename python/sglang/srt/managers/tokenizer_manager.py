@@ -2267,7 +2267,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     # Abort the request for disconnected requests (non-streaming, waiting queue)
                     self.abort_request(obj.rid)
                     # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
+                    raise RequestDisconnected(
                         f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
                     )
                 continue
@@ -2361,7 +2361,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     # Abort the request for disconnected requests (running)
                     self.abort_request(obj.rid)
                     # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
+                    raise RequestDisconnected(
                         f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
                     )
 
@@ -2788,10 +2788,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Abort the request if the client is disconnected.
         async def abort_request():
             await asyncio.sleep(2)
-            rids = [obj.rid] if obj.is_single else obj.rid
-            for rid in rids:
-                if rid in self.rid_to_state:
-                    self.abort_request(rid)
+            # A caller can reuse a completed RID during the grace period. Batch
+            # children are the same objects cached by __getitem__ at registration.
+            owners = (
+                (obj,)
+                if getattr(obj, "is_single", False)
+                else obj.__dict__.get("_sub_obj_cache", {}).values()
+            )
+            for owner in owners:
+                state = self.rid_to_state.get(owner.rid)
+                if state is not None and state.obj is owner:
+                    self.abort_request(owner.rid)
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)
@@ -4338,6 +4345,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "priority must be a signed 64-bit integer "
                 "between -9223372036854775808 and 9223372036854775807"
             )
+
+
+class RequestDisconnected(ValueError):
+    """The request's HTTP peer disconnected and its scheduler abort was sent."""
 
 
 class ServerStatus(Enum):

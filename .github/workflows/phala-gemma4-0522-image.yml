@@ -25,6 +25,7 @@ jobs:
     outputs:
       digest: ${{ steps.publish.outputs.digest }}
       engine: ${{ steps.source.outputs.engine }}
+      image_id: ${{ steps.publish.outputs.image_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -68,13 +69,13 @@ jobs:
           docker build --platform linux/amd64 --network=none --provenance=false \
             --file docker/phala/gemma4-0522/Dockerfile \
             --build-arg ENGINE_REVISION --build-arg "IMAGE_VERSION=$TAG" \
-            --metadata-file "$RUNNER_TEMP/build-metadata.json" --tag "$IMAGE" "$RUNNER_TEMP/gemma4-image"
+            --iidfile "$RUNNER_TEMP/image-id" --tag "$IMAGE" "$RUNNER_TEMP/gemma4-image"
           docker run --rm --pull=never --network=none --env NVIDIA_VISIBLE_DEVICES=none \
             --env PYTHONDONTWRITEBYTECODE=1 \
             --mount "type=bind,src=$RUNNER_TEMP/test_function_call_parser.py,dst=/tmp/test_function_call_parser.py,readonly" \
-            --entrypoint python3 "$IMAGE" \
+            --entrypoint python3 "$(cat "$RUNNER_TEMP/image-id")" \
             -m pytest -q -p no:cacheprovider /tmp/test_function_call_parser.py::TestGemma4Detector
-      - name: Publish and verify the tested image
+      - name: Publish the tested image
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -106,14 +107,10 @@ jobs:
           export DOCKER_CONFIG="$RUNNER_TEMP/gemma4-docker-auth"
           trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          config=$(jq -er '."containerimage.config.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/build-metadata.json")
           docker push "$IMAGE" | tee "$RUNNER_TEMP/push.log"
           digest=$(sed -n 's/.*digest: \(sha256:[a-f0-9]\{64\}\) size:.*/\1/p' "$RUNNER_TEMP/push.log")
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          test "$(docker buildx imagetools inspect "$IMAGE" --format '{{.Manifest.Digest}}')" = "$digest"
-          docker buildx imagetools inspect "$IMAGE@$digest" --raw |
-            jq -e --arg config "$config" '.config.digest == $config'
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          printf 'digest=%s\nimage_id=%s\n' "$digest" "$(cat "$RUNNER_TEMP/image-id")" >> "$GITHUB_OUTPUT"
   attest:
     needs: publish
     runs-on: ubuntu-24.04
@@ -122,7 +119,19 @@ jobs:
       contents: read
       id-token: write
       attestations: write
+    env:
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      ENGINE_REVISION: ${{ needs.publish.outputs.engine }}
     steps:
+      - name: Verify the published image matches the tested image
+        env:
+          IMAGE_ID: ${{ needs.publish.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          test "$(docker buildx imagetools inspect "$IMAGE" --format '{{.Manifest.Digest}}')" = "$DIGEST"
+          # Docker reports a config ID with the classic store and a manifest ID with containerd.
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --raw |
+            jq -e --arg id "$IMAGE_ID" --arg digest "$DIGEST" '.config.digest == $id or $digest == $id'
       - name: Attest the published digest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -132,8 +141,6 @@ jobs:
       - name: Verify the build provenance
         env:
           GH_TOKEN: ${{ github.token }}
-          DIGEST: ${{ needs.publish.outputs.digest }}
-          ENGINE_REVISION: ${{ needs.publish.outputs.engine }}
         run: |
           set -euo pipefail
           gh attestation verify "oci://ghcr.io/phala-network/sglang@$DIGEST" --repo "$GITHUB_REPOSITORY" \

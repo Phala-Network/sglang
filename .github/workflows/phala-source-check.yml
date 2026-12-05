@@ -6,6 +6,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      private_qualification:
+        description: Publish a qualified digest for the private B300 instance
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,7 +21,7 @@ concurrency:
 
 jobs:
   qualify:
-    if: github.ref_type != 'tag'
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && !inputs.private_qualification)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -45,8 +50,10 @@ jobs:
   release:
     if: >-
       github.repository == 'Phala-Network/sglang' && github.repository_id == '1324822097' &&
-      github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.0-phala-deepseek-v4.1-tp2-r2' &&
-      !github.event.release.draft && !github.event.release.prerelease
+      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.0-phala-deepseek-v4.1-tp2-r3' &&
+        !github.event.release.draft && !github.event.release.prerelease) ||
+       (github.event_name == 'workflow_dispatch' && inputs.private_qualification &&
+        github.ref == 'refs/heads/codex/sglang-v1.0.0-maintenance'))
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     permissions:
@@ -63,7 +70,7 @@ jobs:
       - *checkout
       - *upstream
       - &review
-        name: Verify the current tag and merged maintenance PR
+        name: Verify the source ref and qualified maintenance PR
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash "$RECIPE/review.sh"
@@ -90,8 +97,10 @@ jobs:
         run: |
           docker pull --platform linux/amd64 "$TEST_IMAGE"
           bash "$RECIPE/qualify.sh" "$TEST_IMAGE"
+          printf 'Qualified image `%s` at `%s` from `%s`\n' "$TEST_IMAGE" "$GITHUB_REF" "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
       - *review
       - name: Publish and pull back the matching release tag
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -100,7 +109,7 @@ jobs:
           docker pull --platform linux/amd64 "$PACKAGE:$GITHUB_REF_NAME"
           test "$(docker inspect --format '{{.Id}}' "$PACKAGE:$GITHUB_REF_NAME")" = "$(docker inspect --format '{{.Id}}' "$TEST_IMAGE")"
           printf 'Git tag `%s` • source `%s` • qualified OCI image `%s`\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" "$ref" >> "$GITHUB_STEP_SUMMARY"
-      - name: Attest the released registry digest
+      - name: Attest the qualified registry digest
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
         with:
           subject-name: ghcr.io/phala-network/sglang

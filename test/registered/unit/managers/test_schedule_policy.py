@@ -11,8 +11,9 @@ from sglang.srt.managers.schedule_policy import (
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -128,6 +129,82 @@ class TestSchedulePolicyHRRN(CustomTestCase):
         self.assertEqual(waiting_queue[0].rid, "a")
         self.assertEqual(waiting_queue[1].rid, "b")
         self.assertEqual(waiting_queue[2].rid, "c")
+
+    def test_priority_hrrn_server_args(self):
+        ServerArgs(
+            model_path="dummy",
+            served_model_name="dummy",
+            device="cpu",
+            chunked_prefill_size=-1,
+            schedule_policy="hrrn",
+            enable_priority_scheduling=True,
+            disable_priority_preemption=True,
+            default_priority_value=1,
+        ).check_server_args()
+
+    def test_calc_priority_hrrn_tiers_and_direction(self):
+        # At equal wait, partial cache hits reduce work and raise the ratio.
+        # A duplicate waits behind its peers even if it has no remaining work.
+        cold = _make_req("cold", "", range(100), priority=2)
+        warm = _make_req("warm", "", range(100), priority=2)
+        duplicate = _make_req("duplicate", "", range(100), priority=2)
+        default = _make_req("default", "", range(5), priority=1)
+        flex = _make_req("flex", "", range(1), priority=0)
+        queue = [cold, duplicate, default, warm, flex]
+        for req in queue:
+            req.arrival_processed_tokens = 0
+        warm.num_matched_prefix_tokens = 90
+        duplicate.num_matched_prefix_tokens = 100
+        default.num_matched_prefix_tokens = 5
+        for enabled, low_first, expected in (
+            (False, False, [default, flex, warm, cold, duplicate]),
+            (True, False, [warm, cold, duplicate, default, flex]),
+            (True, True, [flex, default, warm, cold, duplicate]),
+        ):
+            with self.subTest(enabled=enabled, low_first=low_first):
+                policy = SchedulePolicy(
+                    policy="hrrn",
+                    tree_cache=RadixCache.create_simulated(),
+                    enable_hierarchical_cache=True,
+                    enable_priority_scheduling=enabled,
+                    schedule_low_priority_values_first=low_first,
+                )
+                with patch.object(
+                    policy, "_compute_prefix_matches", return_value={duplicate.rid}
+                ):
+                    self.assertEqual(
+                        policy.calc_priority(queue, processed_tokens=1000), expected
+                    )
+                self.assertEqual(queue, [cold, duplicate, default, warm, flex])
+
+    def test_calc_priority_hrrn_large_queue_fcfs(self):
+        queue = [_make_req(str(i), "", [i], priority=i % 3) for i in range(129)]
+        for i, req in enumerate(queue):
+            req.time_stats.wait_queue_entry_time = float(i)
+        queue.reverse()  # Within each tier, distinguish FCFS from input order.
+        for enabled, low_first in ((False, False), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, low_first=low_first):
+                policy = SchedulePolicy(
+                    policy="hrrn",
+                    tree_cache=RadixCache.create_simulated(),
+                    enable_hierarchical_cache=True,
+                    enable_priority_scheduling=enabled,
+                    schedule_low_priority_values_first=low_first,
+                )
+                expected = queue
+                if enabled:
+                    sign = 1 if low_first else -1
+                    expected = sorted(
+                        queue, key=lambda r: (sign * r.priority, int(r.rid))
+                    )
+                with (
+                    published_topology(),
+                    patch.object(policy, "_compute_prefix_matches") as match,
+                ):
+                    self.assertEqual(
+                        policy.calc_priority(queue, processed_tokens=1000), expected
+                    )
+                match.assert_not_called()
 
 
 class TestShortestPrefillFirst(CustomTestCase):

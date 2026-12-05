@@ -35,6 +35,7 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
     supports_prefill_cuda_graph: bool = False
     # Supporting backends must handle both eager execution and decode CUDA graphs.
     supports_dp_attention: bool = False
+    supports_grouped_lora: bool = False
     # Kernels ignore lora_ranks and read stacked slice p at p * max_lora_rank;
     # the pool spaces stacked A at max_lora_rank and zeroes rank tails.
     uses_max_rank_spaced_lora_layout: bool = False
@@ -185,6 +186,16 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
              result with shape (s, output_dim)
         """
         pass
+
+    def run_grouped_lora(
+        self,
+        x: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        base_output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Add B[adapter, group] @ A[adapter] @ x[token, group] to base_output."""
+        raise NotImplementedError("Grouped LoRA projections require --lora-backend triton")
 
     def run_qkv_lora(
         self,

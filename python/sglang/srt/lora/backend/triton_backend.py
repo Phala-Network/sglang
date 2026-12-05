@@ -216,6 +216,8 @@ class TritonLoRABackend(BaseLoRABackend):
         **kwargs,
     ):
         super().__init__(max_loras_per_batch, device)
+        # XPU and UNO inherit batch preparation but use different execution paths.
+        self.supports_grouped_lora = self.name == "triton"
         # Merged-segment variant of batch_info; set alongside it in
         # prepare_lora_batch and cleared together in reset_batch_state.
         self.sgemm_batch_info: Optional[LoRABatchInfo] = None
@@ -302,6 +304,18 @@ class TritonLoRABackend(BaseLoRABackend):
         return sgemm_lora_b_fwd(
             x, weights, self._sgemm_info(pruned_batch_info), base_output
         )
+
+    def run_grouped_lora(
+        self,
+        x: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        base_output: torch.Tensor,
+    ) -> torch.Tensor:
+        # Every local group follows the same live token segments and permutation.
+        info = self._sgemm_info()
+        hidden = sgemm_lora_a_fwd(x, lora_a, info, grouped=True)
+        return sgemm_lora_b_fwd(hidden, lora_b, info, base_output, grouped=True)
 
     def run_qkv_lora(
         self,

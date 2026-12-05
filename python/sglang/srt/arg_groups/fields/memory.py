@@ -119,7 +119,7 @@ class Memory(msgspec.Struct):
     ] = "cache"
     hicache_ratio: A[
         Optional[float],
-        "The ratio of the size of host KV cache memory pool to the size of device pool. Defaults to 2.0 in cache mode, 1.2 in buffer_only mode, or 0.2 for backup-only host-pool decode retraction.",
+        "The ratio of the size of host KV cache memory pool to the size of device pool. DeepSeek V4 supports ratios below 1 for a smaller L2 cache. Defaults to 2.0 in cache mode, 1.2 in buffer_only mode, or 0.2 for backup-only host-pool decode retraction.",
     ] = None
     hicache_size: A[
         int,

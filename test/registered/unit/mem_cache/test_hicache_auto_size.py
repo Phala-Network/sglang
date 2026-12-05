@@ -8,9 +8,15 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.mem_cache import hicache_auto_size as sizing
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4StateBufferInfo
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.memory_pool_host import (
+    DeepSeekV4PagedHostPool,
+    DeepSeekV4StateHostPool,
+)
 from sglang.srt.mem_cache.pool_host import base
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -151,6 +157,38 @@ class TestHiCacheAutoSize(CustomTestCase):
             page_size=2,
         )
         self.assertEqual(sizing._estimate_hicache_bytes(params, None), 4096 + 1024)
+
+    def test_explicit_ratio_books_v4_pools_against_one_tp_rank_share(self):
+        page = torch.empty((2, 4096), dtype=torch.uint8)
+        state = DSV4StateBufferInfo(pages=page, ring_size=1, dtype=page.dtype)
+        host = dict(layout="page_first_direct", pin_memory=False)
+        pool = Mock(spec=DeepSeekV4TokenToKVPool, device=page.device)
+        params = Mock()
+        params.token_to_kv_pool_allocator.get_kvcache.return_value = pool
+        host_free = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 2 * (3 * 4096)
+        with (
+            get_context().override_server_args(
+                hicache_ratio=0.25, hicache_host_memory_fraction=None
+            ),
+            patch.object(base, "ranks_per_host", return_value=2),
+            patch.object(
+                base, "available_host_memory_bytes", return_value=host_free
+            ) as sample,
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(sizing, "get_parallel") as parallel,
+            patch.object(torch.distributed, "barrier") as barrier,
+        ):
+            barrier.side_effect = lambda **_: sample.assert_called_once()
+            with sizing.auto_size_hicache(params, None, enabled=True):
+                barrier.assert_called_once_with(group=parallel().world_group.cpu_group)
+                self.assertEqual(get_memory().hicache_ratio, 0.25)
+                swa = DeepSeekV4PagedHostPool("swa", [page], 4096, 2, 1, **host)
+                c4 = DeepSeekV4StateHostPool("c4_state", [state], 1, 1, **host)
+                self.assertEqual(swa.kv_buffer.nbytes + c4.kv_buffer.nbytes, 3 * 4096)
+                with self.assertRaisesRegex(ValueError, "V4 paged pool c128"):
+                    DeepSeekV4PagedHostPool("c128", [page], 4096, 1, 1, **host)
+            sample.assert_called_once()
+        self.assertIsNone(base._host_memory_budget.get())
 
     def test_default_ratio_fits_host_budget_and_pools_book_it(self):
         """With only --enable-hierarchical-cache the default ratio shrinks to the

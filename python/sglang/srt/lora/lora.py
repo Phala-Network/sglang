@@ -149,7 +149,7 @@ class LoRAAdapter(nn.Module):
 
         # Get normalized target modules for filtering
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
+            self.config.target_modules, self.base_model
         )
         for name, loaded_weight in loader._get_weights_iterator(
             DefaultModelLoader.Source(
@@ -164,7 +164,7 @@ class LoRAAdapter(nn.Module):
         from sglang.srt.lora.utils import get_normalized_target_modules
 
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
+            self.config.target_modules, self.base_model
         )
         for name, tensor in tensors.items():
             self._process_weight(name, tensor, normalized_target_modules)

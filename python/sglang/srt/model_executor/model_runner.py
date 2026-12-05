@@ -2127,6 +2127,12 @@ class ModelRunner:
                 and self.decode_cuda_graph_runner
                 and self.decode_cuda_graph_runner.can_run_graph(forward_batch)
             )
+            stager = self.ngram_embedding_manager.engram_stager
+            if stager is not None:
+                from sglang.srt.layers.engram_staging import EngramPrivateStager
+
+                if isinstance(stager, EngramPrivateStager):
+                    stager.stage_forward(forward_batch, replay=can_run_graph)
 
             if (
                 forward_batch.forward_mode.is_decode()

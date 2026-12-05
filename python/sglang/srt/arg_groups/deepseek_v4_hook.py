@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
+    EngramPlacement,
     EngramReplication,
     cols_per_rank,
 )
@@ -48,6 +49,11 @@ def _attention_is_tensor_parallel(cfg) -> bool:
     return attn_tp_size > 1
 
 
+def _lora_requested(cfg) -> bool:
+    # check_lora_server_args resolves a paths-only request later in startup.
+    return bool(cfg.enable_lora) or (cfg.enable_lora is None and bool(cfg.lora_paths))
+
+
 def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
     from sglang.srt.utils.device import is_sm100_supported
 
@@ -60,6 +66,8 @@ def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
         or cfg.kv_cache_dtype != "fp8_e4m3"
         # MegaAttention pads each rank to a 64-head tile under attention TP.
         or (cfg.disaggregation_mode == "null" and _attention_is_tensor_parallel(cfg))
+        # MegaAttention reads wq_b and wo_a weights directly.
+        or _lora_requested(cfg)
         or (layout.is_set() and layout.get().lower() not in ("auto", "v41", "v41_new"))
     ):
         return "flashmla"
@@ -77,6 +85,23 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
         return
     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
+    private = config.placement == EngramPlacement.CPU_PRIVATE
+    if private:
+        if not get_platform().is_cuda:
+            raise ValueError("--engram-config: placement 'cpu_private' needs CUDA.")
+        if (
+            cfg.attn_dp_size > 1
+            or cfg.attn_cp_size > 1
+            or cfg.enable_prefill_cp
+            or cfg.dcp_size > 1
+        ):
+            raise ValueError(
+                "--engram-config: cpu_private does not support DP or CP attention."
+            )
+        if cfg.enable_nvidia_megakernel:
+            raise ValueError(
+                "--engram-config: cpu_private cannot use --enable-nvidia-megakernel."
+            )
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
@@ -85,12 +110,13 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         raise ValueError(
             f"--engram-config: lookup {config.lookup!r} applies to DP attention on CUDA."
         )
-    if config.lookup == EngramLookup.ALL_TO_ALL:
+    if config.lookup == EngramLookup.ALL_TO_ALL or private:
         text_config = model_config_of(server_args).hf_text_config
         columns = text_config.engram_n_heads * (text_config.engram_max_ngram_size - 1)
         if cols_per_rank(columns, cfg.tp_size) is None:
+            option = "placement 'cpu_private'" if private else "lookup 'all_to_all'"
             raise ValueError(
-                f"--engram-config: lookup 'all_to_all' needs the {columns} hash "
+                f"--engram-config: {option} needs the {columns} hash "
                 f"columns to divide over --tp-size {cfg.tp_size}."
             )
     # One mapping per TP group, which its ranks open through /proc.
@@ -151,6 +177,10 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
             and cfg.device == "cuda"
             and is_sm100_supported()
         ), "--dsv4-attn-backend flashmla_mega requires DeepSeek-V4.1 on SM100/SM103."
+        if _lora_requested(cfg):
+            raise ValueError(
+                "--dsv4-attn-backend flashmla_mega does not support LoRA. Use flashmla."
+            )
 
     if cfg.dsv4_attn_backend == "trtllm":
         from sglang.srt.utils.device import is_sm100_supported
@@ -215,6 +245,8 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
 def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
     """Validate DeepSeek V4 context-parallel configuration."""
     cfg = resolving_view(server_args)
+    if cfg.enable_cp_decode_attn_tp and _lora_requested(cfg):
+        raise ValueError("DeepSeekV4 --enable-cp-decode-attn-tp does not support LoRA yet.")
     if not cfg.enable_prefill_cp:
         return
 
@@ -365,7 +397,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.disaggregation_mode == "prefill" and get_platform().is_hip,
             ),
             ("mixed prefill/decode", cfg.enable_mixed_chunk),
-            ("LoRA", cfg.enable_lora),
+            ("LoRA", _lora_requested(cfg)),
             ("radix sessions", cfg.enable_session_radix_cache),
         )
         for feature, enabled in incompatible:
@@ -426,6 +458,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     incompatible = (
+        # LoRA segments describe all extend rows, including rows trimmed by decoder replay.
+        ("LoRA", _lora_requested(cfg)),
         (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)

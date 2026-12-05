@@ -118,13 +118,25 @@ def auto_size_hicache(
 
     Resolution nulls the fraction for an explicit --hicache-ratio/--hicache-size.
     """
+    if not enabled:
+        yield
+        return
     fraction = get_memory().hicache_host_memory_fraction
-    if not enabled or fraction is None:
-        from sglang.srt.mem_cache.pool_host.rocm_budget import explicit_size_scope
+    if fraction is None:
+        pool = params.token_to_kv_pool_allocator.get_kvcache()
+        if isinstance(pool, DeepSeekV4TokenToKVPool):
+            allocator = get_allocator_class_from_storage(get_allocator_type())
+            budget = host_memory_budget_plain_hugetlb(allocator, pool.device)
+            # Sample each rank's share before any rank pins its first V4 sub-pool.
+            if torch.distributed.is_initialized():
+                torch.distributed.barrier(group=get_parallel().world_group.cpu_group)
+            with host_memory_budget_scope(budget):
+                yield
+        else:
+            from sglang.srt.mem_cache.pool_host.rocm_budget import explicit_size_scope
 
-        # gfx950 pins only its TTM share: book explicit sizes against it; else no-op
-        with explicit_size_scope(enabled):
-            yield
+            with explicit_size_scope(enabled):
+                yield
         return
     requested = get_memory().hicache_ratio
     device_bytes = _estimate_hicache_bytes(params, draft_plan)

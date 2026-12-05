@@ -183,6 +183,62 @@ def engram_gather(
 
 
 @triton.jit
+def _engram_private_kernel(
+    records,
+    out,
+    num_records,
+    n,
+    layer,
+    col_lo,
+    COLS: tl.constexpr,
+    LOCAL: tl.constexpr,
+    LAYERS: tl.constexpr,
+    RECORD: tl.constexpr,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    MXFP4: tl.constexpr,
+    ROWS: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    token, col = row // COLS, row % COLS - col_lo
+    owned = (row < n) & (token < num_records) & (col >= 0) & (col < LOCAL)
+    offset = ((token * LAYERS + layer) * LOCAL + col) * RECORD
+    base = records.to(tl.int64) + tl.where(owned, offset, 0)[:, None]
+    offs = tl.arange(0, DIM)[None, :]
+    values = _dequant_rows(
+        base,
+        base + (DIM // 2 if MXFP4 else DIM),
+        0,
+        offs,
+        owned[:, None],
+        DIM,
+        BLK,
+        E8M0_ZERO,
+        MXFP4,
+    )
+    tl.store(
+        out + row[:, None] * DIM + offs,
+        tl.where(owned[:, None], values, 0),
+        mask=(row < n)[:, None],
+    )
+
+
+def engram_dequant_private(records, layer, col_lo, out, block_size, mxfp4):
+    """Expand this layer's staged columns into the zero-filled TP reduction buffer."""
+    tokens, columns, dim = out.shape
+    capacity, layers, local, record = records.shape
+    n = tokens * columns
+    if n:
+        rows = _gather_rows_per_program()
+        _engram_private_kernel[(triton.cdiv(n, rows),)](
+            records, out, capacity, n, layer, col_lo,
+            COLS=columns, LOCAL=local, LAYERS=layers, RECORD=record,
+            DIM=dim, BLK=block_size, MXFP4=mxfp4, ROWS=rows, E8M0_ZERO=_E8M0_ZERO,
+        )
+
+
+@triton.jit
 def _engram_rows_to_token_major_kernel(
     src_ptr,
     dst_ptr,

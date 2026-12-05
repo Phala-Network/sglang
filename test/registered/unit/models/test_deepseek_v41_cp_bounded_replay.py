@@ -409,6 +409,8 @@ class TestCpBoundedReplayConfiguration(CustomTestCase):
         for backend in (Backend.DISABLED, Backend.BREAKABLE):
             cfg = SimpleNamespace(
                 enable_encoder_swa_bounded_replay=False,
+                enable_lora=False,
+                lora_paths=None,
                 dsv4_attn_backend="auto",
                 cuda_graph_config=SimpleNamespace(
                     prefill=SimpleNamespace(backend=backend)

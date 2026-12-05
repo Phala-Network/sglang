@@ -295,7 +295,6 @@ def _cuda_host_unregister_ranges(
 
 
 def _cuda_host_unregister(buffer: torch.Tensor) -> None:
-    cudart = torch.cuda.cudart()
     registered_ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
     if registered_ranges is None:
         # Compatibility for buffers registered before range metadata was added.
@@ -306,7 +305,7 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
         return
 
     remaining_ranges = _cuda_host_unregister_ranges(
-        cudart, registered_ranges, operation="host-pool destroy"
+        torch.cuda.cudart(), registered_ranges, operation="host-pool destroy"
     )
     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
     if not remaining_ranges:
@@ -538,6 +537,36 @@ def alloc_with_pin_memory(
     return buffer
 
 
+def _uses_cuda_host_alloc(
+    allocator: HostTensorAllocator | type[HostTensorAllocator],
+) -> bool:
+    # ROCm also reports the torch device type as "cuda". Storage allocators may
+    # own shared mappings or registered transfer buffers that cannot be replaced.
+    return (
+        torch.version.cuda is not None
+        and (allocator is HostTensorAllocator or type(allocator) is HostTensorAllocator)
+        and envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.get()
+    )
+
+
+def _alloc_cuda_host_memory(
+    dims: tuple,
+    dtype: torch.dtype,
+    device: str,
+    pin_memory: bool,
+    allocator: HostTensorAllocator,
+    registration_granularity_bytes: int | None = None,
+) -> torch.Tensor:
+    if _uses_cuda_host_alloc(allocator):
+        buffer = torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
+        # PyTorch owns the storage, including while per-layer views are live.
+        setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
+        return buffer
+    return alloc_with_host_register(
+        dims, dtype, device, pin_memory, allocator, registration_granularity_bytes
+    )
+
+
 def alloc_with_pin_memory_npu(
     dims: tuple,
     dtype: torch.dtype,
@@ -645,6 +674,7 @@ def make_kernel_ptr_table(
 ALLOC_MEMORY_FUNCS = defaultdict(
     lambda: alloc_with_host_register,
     {
+        "cuda": _alloc_cuda_host_memory,
         "npu": alloc_with_pin_memory_npu,
         "musa": alloc_with_pin_memory,
         "xpu": alloc_with_pin_memory_xpu,
@@ -652,7 +682,10 @@ ALLOC_MEMORY_FUNCS = defaultdict(
 )
 
 
-def device_uses_allocator(device: Union[str, torch.device]) -> bool:
+def device_uses_allocator(
+    device: Union[str, torch.device],
+    allocator: HostTensorAllocator | type[HostTensorAllocator],
+) -> bool:
     """Whether allocations for ``device`` go through the HostTensorAllocator.
 
     npu/musa allocate with torch.empty(pin_memory=True) and never see it.
@@ -664,4 +697,7 @@ def device_uses_allocator(device: Union[str, torch.device]) -> bool:
         key = device.type
     else:
         key = str(device).partition(":")[0]
-    return ALLOC_MEMORY_FUNCS[key] is alloc_with_host_register
+    alloc_func = ALLOC_MEMORY_FUNCS[key]
+    if alloc_func is _alloc_cuda_host_memory:
+        return not _uses_cuda_host_alloc(allocator)
+    return alloc_func is alloc_with_host_register

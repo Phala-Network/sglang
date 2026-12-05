@@ -317,7 +317,7 @@ class SchedulePolicy:
             for r in waiting_queue:
                 match_kv_cache(r, self.tree_cache)
 
-        if self.policy == CacheAgnosticPolicy.FCFS:
+        if policy == CacheAgnosticPolicy.FCFS:
             if self.enable_priority_scheduling:
                 SchedulePolicy._sort_by_priority_and_fcfs(
                     waiting_queue, self.priority_sign
@@ -334,7 +334,10 @@ class SchedulePolicy:
                 SchedulePolicy._sort_by_dfs_weight(waiting_queue, self.tree_cache)
             elif policy == CacheAwarePolicy.HRRN:
                 SchedulePolicy._sort_by_hrrn(
-                    waiting_queue, temporary_deprioritized, processed_tokens
+                    waiting_queue,
+                    temporary_deprioritized,
+                    processed_tokens,
+                    self.priority_sign if self.enable_priority_scheduling else 0,
                 )
             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
                 self._sort_by_shortest_prefill(
@@ -352,9 +355,7 @@ class SchedulePolicy:
             else:
                 raise ValueError(f"Unknown CacheAware Policy: {policy=}")
         else:
-            if policy == CacheAgnosticPolicy.FCFS:
-                pass
-            elif policy == CacheAgnosticPolicy.LOF:
+            if policy == CacheAgnosticPolicy.LOF:
                 SchedulePolicy._sort_by_longest_output(
                     waiting_queue,
                     self.enable_priority_scheduling,
@@ -701,8 +702,12 @@ class SchedulePolicy:
         waiting_queue: List[Req],
         temporary_deprioritized: Set[int],
         processed_tokens: int,
+        priority_sign: int = 0,
     ) -> None:
         """Highest Response Ratio Next, with token-based aging.
+
+        When enabled, priority tiers take precedence over all HRRN decisions,
+        including fully cached and temporarily deprioritized requests.
 
         Equivalence with classic HRRN when throughput is constant:
             ratio = 1 + wait_sec / est_prefill_time
@@ -730,7 +735,12 @@ class SchedulePolicy:
             ratio_delta = waited_tokens / uncached
             return (-ratio_delta, rid)
 
-        waiting_queue.sort(key=_key)
+        if priority_sign:
+            waiting_queue.sort(
+                key=lambda r: ((r.priority or 0) * priority_sign, _key(r))
+            )
+        else:
+            waiting_queue.sort(key=_key)
 
     @staticmethod
     def _sort_by_dfs_weight(

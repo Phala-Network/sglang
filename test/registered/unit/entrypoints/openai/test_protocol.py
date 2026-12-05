@@ -263,6 +263,44 @@ class TestChatCompletionRequest(CustomTestCase):
             {"thinking": True, "enable_thinking": True},
         )
 
+    def test_openrouter_reasoning_visibility_precedence(self):
+        messages = [{"role": "user", "content": "Hello"}]
+        cases = (
+            ({"include_reasoning": False}, True, None),
+            ({"include_reasoning": True}, False, True),
+            ({"reasoning": {"exclude": True}}, True, None),
+            ({"include_reasoning": False, "reasoning": {"exclude": False}}, False, None),
+            ({"include_reasoning": True, "reasoning": {"enabled": False}}, False, False),
+            ({"include_reasoning": True, "reasoning_effort": "none"}, False, False),
+        )
+        for fields, hidden, thinking in cases:
+            with self.subTest(fields=fields):
+                request = ChatCompletionRequest(messages=messages, **fields)
+                self.assertIs(request.reasoning_exclude, hidden)
+                self.assertIs((request.chat_template_kwargs or {}).get("thinking"), thinking)
+                self.assertNotIn("reasoning_exclude", request.model_dump())
+        for fields in (
+            {"include_reasoning": "false", "reasoning": {"exclude": True}},
+            {"reasoning": {"exclude": "true"}},
+            {"reasoning": {"exclude": None}},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                ChatCompletionRequest(messages=messages, **fields)
+
+    def test_openrouter_reasoning_toggle_preserves_explicit_false(self):
+        messages = [{"role": "user", "content": "Hello"}]
+        for field in ("enabled", "enable"):
+            with self.subTest(field=field):
+                request = ChatCompletionRequest(
+                    messages=messages, reasoning={field: False}
+                )
+                self.assertEqual(
+                    request.chat_template_kwargs,
+                    {"thinking": False, "enable_thinking": False},
+                )
+        unspecified = ChatCompletionRequest(messages=messages, reasoning={})
+        self.assertIsNone(unspecified.chat_template_kwargs)
+
     def test_chat_completion_reasoning_effort_high_enables_thinking(self):
         """Top-level reasoning_effort='high' enables thinking."""
         messages = [{"role": "user", "content": "Hello"}]

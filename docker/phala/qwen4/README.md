@@ -1,11 +1,11 @@
 # Phala Qwen4 LoRA image
 
-`phala-qwen4-lora-2` layers two LoRA patches over the upstream Qwen4 preview
+`phala-qwen4-lora-2` layers LoRA patches over the upstream Qwen4 preview
 image. The base is
 `lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd`
 and reports engine revision `cd1dc2840977f9a39c731442f09fcee9cabd2225`.
 The image revision label identifies the recipe and patches. The Dockerfile
-applies both patches at build time with zero fuzz and checks the source hashes
+applies the patches at build time with zero fuzz and checks the source hashes
 before and after patching.
 
 S1 is the Qwen4 experiment's `sglang-qwen4-lora-hidden-dim.patch` from
@@ -29,6 +29,10 @@ floating-point rounding. At TP > 1 it also distributes across the rank-local
 partials. The pinned engine's Qwen4 gated residual boundaries do not install
 deferred MoE finalize, so the site receives a tensor. The separate TP4 fused
 decode path is gated off whenever LoRA is enabled.
+
+When a base-only decode graph is recorded, adapter-free batches can replay it
+without preparing dense LoRA metadata. Routed-expert LoRA keeps preparing its
+metadata.
 
 Use the [Phala release procedure](../../../PHALA_REPOSITORY.md) and the
 [single-layer v0.5.23-2 precedent](https://github.com/Phala-Network/sglang/releases/tag/phala-v0.5.23-2).

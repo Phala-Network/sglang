@@ -2,8 +2,10 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -20,7 +22,11 @@ class _InactiveSkippingBackend:
     def reset_batch_state(self):
         self.batch_info = None
 
+    def init_cuda_graph_batch_info(self, **kwargs):
+        pass
+
     def prepare_lora_batch(self, *args, **kwargs):
+        self.batch_info = SimpleNamespace()
         self.prepare_called = True
 
 
@@ -33,6 +39,31 @@ class TestUnoInactiveLoRABatch(CustomTestCase):
 
         manager.prepare_lora_batch(forward_batch)
 
+        self.assertIsNone(backend.batch_info)
+        self.assertFalse(backend.prepare_called)
+
+    def test_base_decode_replay_clears_routing_but_adapter_capture_prepares_it(self):
+        backend = _InactiveSkippingBackend()
+        backend.skip_inactive_lora_batches = False
+        backend.is_moe_lora = False
+        manager = LoRAManager.__new__(LoRAManager)
+        manager.lora_backend = backend
+        manager.enable_dp_attention = False
+        manager.max_loras_per_batch = 1
+        manager.memory_pool = SimpleNamespace(uid_to_buffer_id={})
+        manager.init_cuda_graph_batch_info(1, 1, nolora_graph=True)
+        batch = SimpleNamespace(
+            lora_ids=[None], batch_size=1, forward_mode=ForwardMode.DECODE
+        )
+
+        with patch(
+            "sglang.srt.lora.lora_manager.get_is_capture_mode", return_value=True
+        ):
+            manager.prepare_lora_batch(batch)
+        self.assertFalse(backend.batch_info.has_active_lora)
+
+        backend.prepare_called = False
+        manager.prepare_lora_batch(batch)
         self.assertIsNone(backend.batch_info)
         self.assertFalse(backend.prepare_called)
 

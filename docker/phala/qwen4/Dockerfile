@@ -34,3 +34,18 @@ RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-moe-output-lora.pat
     rm -f python/sglang/srt/arg_groups/fields/__pycache__/lora.*.pyc \
           python/sglang/srt/lora/__pycache__/layers.*.pyc \
           python/sglang/srt/lora/__pycache__/utils.*.pyc
+
+RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-nolora-decode-batch.patch,target=/tmp/nolora-decode.patch \
+    set -eu; \
+    cd /sgl-workspace/sglang; \
+    printf '%s\n' \
+        '9705d26ca93e8d1de1b768ea4c9158dd1df3611a27ff423b7b4c5b993c228a59  python/sglang/srt/lora/lora_manager.py' \
+        '3abc297f772027f3b173dcaf3748ec813ddcc43e80fc9614f6c7c7a92ee32fab  python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py' \
+        | sha256sum -c -; \
+    patch --batch --forward --fuzz=0 -p1 < /tmp/nolora-decode.patch; \
+    printf '%s\n' \
+        '26169952b2bd4d87f091489f142811cf568836ee622569cf7a296c6e67feb6da  python/sglang/srt/lora/lora_manager.py' \
+        '206e5a3e5f386e3ebf72b0a83b546353ea74138a5b3d848696d9ffd3d229d657  python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py' \
+        | sha256sum -c -; \
+    rm -f python/sglang/srt/lora/__pycache__/lora_manager.*.pyc \
+          python/sglang/srt/model_executor/runner/__pycache__/decode_cuda_graph_runner.*.pyc

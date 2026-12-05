@@ -1,0 +1,149 @@
+name: Phala Gemma4 0.5.22 release image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phala-gemma4-0522-image
+  cancel-in-progress: false
+
+env:
+  TAG: phala-v0.5.22-grammar-sampling-20261205
+  IMAGE: ghcr.io/phala-network/sglang:phala-v0.5.22-grammar-sampling-20261205
+
+jobs:
+  publish:
+    if: github.repository == 'Phala-Network/sglang' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+      engine: ${{ steps.source.outputs.engine }}
+      image_id: ${{ steps.publish.outputs.image_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: docker/phala/gemma4-0522
+      - name: Export reviewed source from the immutable release
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isImmutable,isPrerelease,tagName |
+            jq -e --arg tag "$TAG" '.tagName == $tag and .isImmutable and ((.isDraft or .isPrerelease) | not)'
+          engine=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object | select(.type == "commit") | .sha')
+          [[ "$engine" =~ ^[a-f0-9]{40}$ ]]
+          detector=python/sglang/srt/function_call/gemma4_detector.py
+          tests=test/registered/unit/function_call/test_function_call_parser.py
+          gh api "repos/$GITHUB_REPOSITORY/compare/584be3b90ee5cadad895c6c216d7d476836171c9...$engine" |
+            jq -e --arg detector "$detector" --arg tests "$tests" \
+              '.status == "ahead" and ([.files[].filename] | sort) == ([$detector, $tests] | sort)'
+          context="$RUNNER_TEMP/gemma4-image"
+          mkdir -p "$context"
+          gh api --method GET -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/$detector" -f "ref=$engine" > "$context/gemma4_detector.py"
+          gh api --method GET -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/$tests" -f "ref=$engine" > "$RUNNER_TEMP/test_function_call_parser.py"
+          printf '%s\n' \
+            "8f61f1487060bbf5986cbd02306436b59c10017d2e51599e52b96115050a964f  $context/gemma4_detector.py" \
+            "8200c35b03ca892fb61c00fe5102b4d9b36762464d5a16ec4d5968baf2b41d55  $RUNNER_TEMP/test_function_call_parser.py" |
+            sha256sum --check
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
+      - name: Make room for the pinned CUDA base
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Build and test the image
+        env:
+          ENGINE_REVISION: ${{ steps.source.outputs.engine }}
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --network=none --provenance=false \
+            --file docker/phala/gemma4-0522/Dockerfile \
+            --build-arg ENGINE_REVISION --build-arg "IMAGE_VERSION=$TAG" \
+            --iidfile "$RUNNER_TEMP/image-id" --tag "$IMAGE" "$RUNNER_TEMP/gemma4-image"
+          docker run --rm --pull=never --network=none --env NVIDIA_VISIBLE_DEVICES=none \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --mount "type=bind,src=$RUNNER_TEMP/test_function_call_parser.py,dst=/tmp/test_function_call_parser.py,readonly" \
+            --entrypoint python3 "$(cat "$RUNNER_TEMP/image-id")" \
+            -m pytest -q -p no:cacheprovider /tmp/test_function_call_parser.py::TestGemma4Detector
+      - name: Publish the tested image
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENGINE_REVISION: ${{ steps.source.outputs.engine }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha')" = "$ENGINE_REVISION"
+          python3 - <<'PY'
+          import json
+          import os
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          registry = "https://ghcr.io"
+          repo = "phala-network/sglang"
+          with urlopen(f"{registry}/token?scope=repository:{repo}:pull", timeout=20) as response:
+              token = json.load(response)["token"]
+          request = Request(f"{registry}/v2/{repo}/manifests/{os.environ['TAG']}", headers={
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+          })
+          try:
+              with urlopen(request, timeout=20):
+                  raise RuntimeError("The immutable image tag already exists")
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+          PY
+          export DOCKER_CONFIG="$RUNNER_TEMP/gemma4-docker-auth"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE" | tee "$RUNNER_TEMP/push.log"
+          digest=$(sed -n 's/.*digest: \(sha256:[a-f0-9]\{64\}\) size:.*/\1/p' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'digest=%s\nimage_id=%s\n' "$digest" "$(cat "$RUNNER_TEMP/image-id")" >> "$GITHUB_OUTPUT"
+  attest:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      ENGINE_REVISION: ${{ needs.publish.outputs.engine }}
+    steps:
+      - name: Verify the published image matches the tested image
+        env:
+          IMAGE_ID: ${{ needs.publish.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          test "$(docker buildx imagetools inspect "$IMAGE" --format '{{.Manifest.Digest}}')" = "$DIGEST"
+          # Docker reports a config ID with the classic store and a manifest ID with containerd.
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --raw |
+            jq -e --arg id "$IMAGE_ID" --arg digest "$DIGEST" '.config.digest == $id or $digest == $id'
+      - name: Attest the published digest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/phala-network/sglang
+          subject-digest: ${{ needs.publish.outputs.digest }}
+          push-to-registry: false
+      - name: Verify the build provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://ghcr.io/phala-network/sglang@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/phala-gemma4-0522-image.yml" \
+            --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+          printf 'Image %s@%s\n\nEngine %s\n' "$IMAGE" "$DIGEST" "$ENGINE_REVISION" >> "$GITHUB_STEP_SUMMARY"

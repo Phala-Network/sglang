@@ -1,9 +1,13 @@
 name: Phala v0.5.23 source checks
 
 on:
+  push:
+    tags:
+      - 'phala-v0.5.23-dsv41-native-1'
   pull_request:
     paths:
       - 'python/sglang/**'
+      - 'docker/phala/v0.5.23/**'
       - 'test/**'
       - '.github/workflows/**'
   workflow_dispatch:
@@ -13,7 +17,7 @@ permissions:
 
 concurrency:
   group: phala-v0523-source-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   source-static:
@@ -24,7 +28,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Read the fixed official base
@@ -179,31 +183,43 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    env:
+    env: &native-env
       PACKAGE: ghcr.io/phala-network/sglang
       BASE_IMAGE: ghcr.io/phala-network/sglang@sha256:4452607c9de00352c518f7d8fed31069ac159fd434aeed2925d8cbfe1b70cebb
       RECIPE: docker/phala/v0.5.23/dsv41_image.py
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - &checkout-native
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Verify the registry image against the pinned base and committed overlay
-        id: image
+      - &prepare-native
+        name: Fetch the source baseline and pinned native image
         shell: bash
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin 1c9a64c947af8fd05cf2a813111d919e3e682146
           # Ephemeral runner space for the 72-layer CUDA base.
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-          ref="$PACKAGE:dsv41-tp2-native-${GITHUB_SHA:0:12}"
           docker pull --quiet "$BASE_IMAGE"
+      - name: Resolve the branch qualification image
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="$PACKAGE:dsv41-tp2-native-${GITHUB_SHA:0:12}"
           docker pull --quiet "$ref"
           image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref")
-          digest=${image#"$PACKAGE@"}
+          echo "TEST_IMAGE=$image" >> "$GITHUB_ENV"
+      - &verify-native
+        name: Verify the installed filesystem and configuration against Git and the pinned base
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=${TEST_IMAGE#"$PACKAGE@"}
           python3 "$RECIPE" verify "$digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "TEST_IMAGE=$PACKAGE@$digest" >> "$GITHUB_ENV"
-      - name: Run native DeepSeek entry points and CPU contracts in the installed image
+      - &test-native
+        name: Run native DeepSeek entry points and CPU contracts in the installed image
         shell: bash
         run: |
           set -euo pipefail
@@ -222,10 +238,77 @@ jobs:
             -v "$GITHUB_WORKSPACE/docker/phala/v0.5.23/dsv41-models/test_prepare_models.py:/opt/phala/dsv41/test_prepare_models.py:ro" \
             --entrypoint python "$TEST_IMAGE" -m unittest -v test_prepare_models
           echo "Linux CPU qualification passed for $TEST_IMAGE at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-      - name: Attest the reproduced image and qualification source
+      - &attest-native
+        name: Attest the verified native image digest
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
         with:
           subject-name: ghcr.io/phala-network/sglang
           subject-digest: ${{ steps.image.outputs.digest }}
+
+  release-dsv41-native:
+    if: >-
+      github.repository == 'Phala-Network/sglang' && github.event_name == 'push' &&
+      github.ref == 'refs/tags/phala-v0.5.23-dsv41-native-1' && github.event.created && !github.event.deleted && !github.event.forced
+    needs: source-static
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+      packages: write
+      id-token: write
+      attestations: write
+    env: *native-env
+    steps:
+      - *checkout-native
+      - name: Require the reviewed PR merge on the maintenance branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          maintenance=codex/sglang-v0.5.23-maintenance
+          gh api "repos/$GITHUB_REPOSITORY/pulls/131" |
+            jq -e --arg commit "$GITHUB_SHA" --arg base "$maintenance" '
+              .merged == true and .base.ref == $base and .merge_commit_sha == $commit'
+          gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...${maintenance//\//%2F}?per_page=1" |
+            jq -e '.status == "ahead" or .status == "identical"'
+      - &check-native-tag
+        name: Confirm the release tag still resolves to the checked-out commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - *prepare-native
+      - name: Install crane from its pinned upstream release archive
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl -fsSLo crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.20.7/go-containerregistry_Linux_x86_64.tar.gz
+          echo '8ef3564d264e6b5ca93f7b7f5652704c4dd29d33935aff6947dd5adefd05953e  crane.tar.gz' | sha256sum --check --strict
+          mkdir crane-bin
+          tar -xzf crane.tar.gz -C crane-bin crane
+          echo "$RUNNER_TEMP/crane-bin" >> "$GITHUB_PATH"
+      - name: Build from tagged Git objects, publish by digest and pull the result
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image=$(python3 "$RECIPE" publish)
+          digest=${image#"$PACKAGE@"}
+          [[ "$image" == "$PACKAGE@$digest" && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker pull --quiet "$image"
+          echo "TEST_IMAGE=$image" >> "$GITHUB_ENV"
+      - *verify-native
+      - *test-native
+      - *check-native-tag
+      - *attest-native
 
 # Exact source replay runs in sglang-serving-patches' version export job.

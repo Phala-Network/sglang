@@ -2,8 +2,13 @@
 
 From the repo, fetch BASE_COMMIT and run ``python <this file> layer delta.tar``
 for the reproducible OCI layer. ``publish`` uses crane's registry credentials
-and publishes by digest. ``verify`` compares locally pulled Linux images with
-that layer, the pinned base layers, and the source's expected container config.
+and writes the resulting package@sha256 reference to stdout. It only pushes
+by digest. ``verify`` compares locally pulled Linux images with that layer,
+the pinned base layers, and the source's expected container config.
+
+After PR #131 merges, the phala-source-check.yml workflow runs this recipe on
+creation of the Git tag phala-v0.5.23-dsv41-native-1 at the merge commit.
+Its job summary identifies the qualified digest for the workload's image pin.
 """
 
 import argparse

@@ -49,3 +49,12 @@ RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-nolora-decode-batch
         | sha256sum -c -; \
     rm -f python/sglang/srt/lora/__pycache__/lora_manager.*.pyc \
           python/sglang/srt/model_executor/runner/__pycache__/decode_cuda_graph_runner.*.pyc
+
+RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-gdn-fused-in-proj.patch,target=/tmp/gdn-in-proj.patch \
+    set -eu; \
+    cd /sgl-workspace/sglang; \
+    model=python/sglang/srt/models/qwen3_5.py; \
+    printf '%s  %s\n' adb096436a9785929f267d43be22f31e37b7fcc1cbd907914b63549548c063f1 "$model" | sha256sum -c -; \
+    patch --batch --forward --fuzz=0 -p1 < /tmp/gdn-in-proj.patch; \
+    printf '%s  %s\n' 5d8fa10df4348dc1e4023c58f05b29519bb49a9ab896c49005545b0fe0638aec "$model" | sha256sum -c -; \
+    rm -f python/sglang/srt/models/__pycache__/qwen3_5.*.pyc

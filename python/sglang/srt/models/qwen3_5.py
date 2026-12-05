@@ -77,6 +77,7 @@ from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -104,7 +105,6 @@ from sglang.srt.models.utils import (
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
-    get_lora,
     get_parallel,
     get_stream,
 )
@@ -671,10 +671,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         so weight reload and dtype checks still see them."""
         if not _is_cuda or self._fused_in_proj_weight is not None:
             return
-        if get_lora().enable_lora or get_lora().lora_paths:
-            # LoRA wraps the individual Linear modules; the fused GEMM would
-            # bypass their adapters.
-            return
         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
         if not (
             isinstance(qkvz.quant_method, UnquantizedLinearMethod)
@@ -702,6 +698,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         if (
             self._fused_in_proj_weight is not None
+            # LoRA wraps the projections after loading. The fused GEMM
+            # would bypass either wrapped projection's adapter.
+            and not isinstance(self.in_proj_qkvz, BaseLayerWithLoRA)
+            and not isinstance(self.in_proj_ba, BaseLayerWithLoRA)
             and hidden_states.dtype == torch.bfloat16
             # Measured on cuBLAS above ~1k rows:
             # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.

@@ -70,6 +70,7 @@ jobs:
               "lora/lora_manager.py": "26169952b2bd4d87f091489f142811cf568836ee622569cf7a296c6e67feb6da",
               "lora/utils.py": "2e1a5d4c6fb76eaa424ff89bca61cd183a78dccb0bb55d2887aa8f3569f2c769",
               "model_executor/runner/decode_cuda_graph_runner.py": "206e5a3e5f386e3ebf72b0a83b546353ea74138a5b3d848696d9ffd3d229d657",
+              "models/qwen3_5.py": "5d8fa10df4348dc1e4023c58f05b29519bb49a9ab896c49005545b0fe0638aec",
               "models/qwen4_exp.py": "cd336018061ec5b0813f4dedf4a0f224021d9ff2c49afc6500fe493ed873faa1",
           }
           for name, expected in hashes.items():

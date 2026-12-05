@@ -1,0 +1,56 @@
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -107,6 +107,7 @@
+ from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+ from sglang.srt.layers.utils.layer_list import make_pp_layers
+ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
++from sglang.srt.lora.layers import BaseLayerWithLoRA
+ from sglang.srt.model_executor.cuda_graph_config import (
+     Backend,
+     Phase,
+@@ -136,7 +137,6 @@
+ from sglang.srt.runtime_context import (
+     get_exec,
+     get_forward,
+-    get_lora,
+     get_model,
+     get_parallel,
+     get_stream,
+@@ -744,10 +744,6 @@
+             and self.config.model_type not in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
+         ):
+             return
+-        if get_lora().enable_lora or get_lora().lora_paths:
+-            # LoRA wraps the individual Linear modules; the fused GEMM would
+-            # bypass their adapters.
+-            return
+         if _use_aiter and not get_bool_env_var("SGLANG_QWEN35_PACKED_IN_PROJ", "True"):
+             return
+         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
+@@ -852,8 +848,16 @@
+             )
+         )
+ 
++    def _use_fused_in_proj(self) -> bool:
++        # LoRA wraps in_proj_qkvz / in_proj_ba after loading when an adapter
++        # targets them; the fused GEMM would bypass their adapters.
++        return self._fused_in_proj_weight is not None and not (
++            isinstance(self.in_proj_qkvz, BaseLayerWithLoRA)
++            or isinstance(self.in_proj_ba, BaseLayerWithLoRA)
++        )
++
+     def _forward_input_proj(self, hidden_states: torch.Tensor):
+-        if _use_aiter and self._fused_in_proj_weight is not None:
++        if _use_aiter and self._use_fused_in_proj():
+             # Unquantized BF16 projections consume the bf16 side of the fused
+             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
+             # projections. Measured on MI355X the packed GEMM only pays off for
+@@ -900,7 +904,7 @@
+ 
+         if (
+             not _use_aiter
+-            and self._fused_in_proj_weight is not None
++            and self._use_fused_in_proj()
+             and hidden_states.dtype == torch.bfloat16
+             # Measured on cuBLAS above ~1k rows:
+             # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.

@@ -34,6 +34,10 @@ When a base-only decode graph is recorded, adapter-free batches can replay it
 without preparing dense LoRA metadata. Routed-expert LoRA keeps preparing its
 metadata.
 
+Gated DeltaNet also keeps its fused input projection when LoRA targets
+other modules. A LoRA wrapper on either input projection selects the
+separate projections.
+
 Use the [Phala release procedure](../../../PHALA_REPOSITORY.md) and the
 [single-layer v0.5.23-2 precedent](https://github.com/Phala-Network/sglang/releases/tag/phala-v0.5.23-2).
 

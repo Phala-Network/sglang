@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.arg_groups import deepseek_v4_hook
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.lora.layers import ColumnParallelLinearWithLoRA
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,

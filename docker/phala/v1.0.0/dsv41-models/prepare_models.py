@@ -5,10 +5,9 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import stat
-
+from pathlib import Path
 
 # Generated from `git ls-tree -r` at the two revisions in the lock after
 # `git fsck --strict`. Rows are [payload bytes, SHA-256]. For LFS blobs the
@@ -65,8 +64,11 @@ def hub_download(repo_id, revision, filename, destination):
     from huggingface_hub import hf_hub_download
 
     path = hf_hub_download(
-        repo_id=repo_id, revision=revision, filename=filename,
-        local_dir=destination, token=False,
+        repo_id=repo_id,
+        revision=revision,
+        filename=filename,
+        local_dir=destination,
+        token=False,
     )
     return Path(path)
 
@@ -79,7 +81,11 @@ def check_entries(target, files, device):
         directories.update(target / p for p in Path(name).parents)
 
     for path, is_dir in contents(target, device):
-        listed = path in directories if is_dir else path.relative_to(target).as_posix() in files
+        listed = (
+            path in directories
+            if is_dir
+            else path.relative_to(target).as_posix() in files
+        )
         if not listed:
             raise ValueError(f"unlisted model entry: {path}")
     return directories
@@ -138,10 +144,12 @@ def prepare(root, models, download=hub_download, *, verify_only=False):
                 pass
             shutil.rmtree(scratch)
         scratch.mkdir(mode=0o700)
-        os.environ.update(HF_HOME=str(scratch / "hub-home"),
-                          HF_HUB_CACHE=str(scratch / "hub-cache"),
-                          HF_XET_CACHE=str(scratch / "xet-cache"),
-                          HF_ASSETS_CACHE=str(scratch / "assets-cache"))
+        os.environ.update(
+            HF_HOME=str(scratch / "hub-home"),
+            HF_HUB_CACHE=str(scratch / "hub-cache"),
+            HF_XET_CACHE=str(scratch / "xet-cache"),
+            HF_ASSETS_CACHE=str(scratch / "assets-cache"),
+        )
         try:
             pending = []
             for name in names:
@@ -165,7 +173,10 @@ def prepare(root, models, download=hub_download, *, verify_only=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, required=True)
-    parser.add_argument("--verify-only", action="store_true",
-                        help="verify both published models on a read-only volume")
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="verify both published models on a read-only volume",
+    )
     args = parser.parse_args()
     prepare(args.model_dir, inventory(), verify_only=args.verify_only)

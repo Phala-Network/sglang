@@ -113,7 +113,9 @@ class TestAcceptTailParity(CustomTestCase):
         accepted = cols[:, :-1] < graph.correct_len[:, None]
         expected[:, :-1] = torch.where(accepted, draft_tokens, 0)
         expected.scatter_(
-            1, graph.correct_len.long()[:, None], graph.bonus.to(expected.dtype)[:, None]
+            1,
+            graph.correct_len.long()[:, None],
+            graph.bonus.to(expected.dtype)[:, None],
         )
         self.assertTrue(torch.equal(graph.out_tokens, expected))
         self.assertEqual(

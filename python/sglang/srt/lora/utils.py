@@ -521,7 +521,9 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
             leaf_name = parts[-1]
             parent_qualified_name = ".".join(parts[-2:])
             if parent_qualified_name in (
-                DSA_INDEXER_LORA_NAMES | PRESERVED_LORA_TARGET_NAMES | {"self_attn.wq_b"}
+                DSA_INDEXER_LORA_NAMES
+                | PRESERVED_LORA_TARGET_NAMES
+                | {"self_attn.wq_b"}
             ):
                 raw_names.add(parent_qualified_name)
             elif leaf_name in dsa_indexer_leaf_names:

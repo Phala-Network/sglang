@@ -347,7 +347,11 @@ class EngramHasher(nn.Module):
         )
 
     def forward(
-        self, input_ids: torch.Tensor, forward_batch: ForwardBatch, *, commit: bool = True
+        self,
+        input_ids: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        commit: bool = True,
     ) -> torch.Tensor:
         """Use commit=False to peek at a batch's rows before the forward updates history."""
         assert self.history is not None, "EngramHasher.init_history was not called"
@@ -1383,7 +1387,9 @@ class EngramEmbedding(nn.Module):
         self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
 
     def _init_private_table(self, layer_id: int, tp_rank: int):
-        assert self._cols_per_rank is not None and self.lookup == EngramLookup.ALL_REDUCE
+        assert (
+            self._cols_per_rank is not None and self.lookup == EngramLookup.ALL_REDUCE
+        )
         self.col_lo = tp_rank * self._cols_per_rank
         record = self.row_bytes + self.dim // FP8_BLOCK_SIZE
         size = self.rows * record
@@ -1870,7 +1876,9 @@ class Engram(nn.Module):
                 and torch.cuda.is_current_stream_capturing()
                 and not is_in_breakable_cuda_graph()
             ):
-                raise RuntimeError("cpu_private Engram needs eager or breakable prefill")
+                raise RuntimeError(
+                    "cpu_private Engram needs eager or breakable prefill"
+                )
             return self.embed.private_lookup(hash_ids, self.layer_hash_index, staged)
         if staged is not None:
             return self.embed.dequant_staged(

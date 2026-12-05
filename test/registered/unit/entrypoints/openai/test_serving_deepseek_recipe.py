@@ -192,7 +192,9 @@ class TestHandlerRequestSemantics(CustomTestCase):
     def test_hidden_reasoning_preserves_answer_and_usage(self):
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 
-        chat = _serving(self, self.tokenizer, default_chat_template_kwargs={"thinking": True})
+        chat = _serving(
+            self, self.tokenizer, default_chat_template_kwargs={"thinking": True}
+        )
         base = "deepseek/deepseek-v4.1-flash-1017"
         messages = [{"role": "user", "content": "hi"}]
         raw = "private plan</think>Hello"
@@ -201,8 +203,11 @@ class TestHandlerRequestSemantics(CustomTestCase):
         ids = self.tokenizer.encode(raw, add_special_tokens=False) + [eos]
         finish = {"type": "stop", "matched": eos}
         meta = dict(
-            id="chat", prompt_tokens=4, reasoning_tokens=len(reasoning_ids),
-            completion_tokens=len(ids), finish_reason=finish,
+            id="chat",
+            prompt_tokens=4,
+            reasoning_tokens=len(reasoning_ids),
+            completion_tokens=len(ids),
+            finish_reason=finish,
         )
         result = {"text": raw, "output_ids": ids, "meta_info": meta}
 
@@ -219,20 +224,36 @@ class TestHandlerRequestSemantics(CustomTestCase):
                     },
                 }
                 async for chunk in chat._generate_stream_content(
-                    content=event, index=0, request=request, created=0,
-                    stream_offsets={}, reasoning_parser_dict={}, parser_dict=parsers,
-                    has_tool_calls={}, choice_logprobs=None, finish_reason_type=end,
-                    continuous_usage_stats=True, prompt_tokens={}, reasoning_tokens={},
+                    content=event,
+                    index=0,
+                    request=request,
+                    created=0,
+                    stream_offsets={},
+                    reasoning_parser_dict={},
+                    parser_dict=parsers,
+                    has_tool_calls={},
+                    choice_logprobs=None,
+                    finish_reason_type=end,
+                    continuous_usage_stats=True,
+                    prompt_tokens={},
+                    reasoning_tokens={},
                     completion_tokens={},
                 ):
                     frames.append(json.loads(chunk.removeprefix("data: ")))
             return frames
 
         for model in (base, base + ":unc"):
-            for fields in ({"include_reasoning": False}, {"reasoning": {"exclude": True}}):
+            for fields in (
+                {"include_reasoning": False},
+                {"reasoning": {"exclude": True}},
+            ):
                 with self.subTest(model=model, fields=fields):
-                    request = ChatCompletionRequest(model=model, messages=messages, **fields)
-                    self.assertTrue(chat._process_messages(request, False).require_reasoning)
+                    request = ChatCompletionRequest(
+                        model=model, messages=messages, **fields
+                    )
+                    self.assertTrue(
+                        chat._process_messages(request, False).require_reasoning
+                    )
                     response = chat._build_chat_response(request, [result], created=0)
                     choice = response.choices[0]
                     self.assertIsNone(choice.message.reasoning_content)
@@ -240,16 +261,23 @@ class TestHandlerRequestSemantics(CustomTestCase):
                     self.assertEqual(choice.finish_reason, "stop")
                     self.assertEqual(response.usage.completion_tokens, len(ids))
                     self.assertEqual(
-                        response.usage.completion_tokens_details.reasoning_tokens, len(reasoning_ids)
+                        response.usage.completion_tokens_details.reasoning_tokens,
+                        len(reasoning_ids),
                     )
                     request.stream = True
                     frames = asyncio.run(stream(request))
                     deltas = [frame["choices"][0]["delta"] for frame in frames]
-                    self.assertTrue(all(d.get("reasoning_content") is None for d in deltas))
-                    self.assertEqual("".join(d.get("content") or "" for d in deltas), "Hello")
+                    self.assertTrue(
+                        all(d.get("reasoning_content") is None for d in deltas)
+                    )
+                    self.assertEqual(
+                        "".join(d.get("content") or "" for d in deltas), "Hello"
+                    )
                     self.assertEqual(frames[-1]["usage"]["completion_tokens"], len(ids))
                     self.assertEqual(
-                        frames[-1]["usage"]["completion_tokens_details"]["reasoning_tokens"],
+                        frames[-1]["usage"]["completion_tokens_details"][
+                            "reasoning_tokens"
+                        ],
                         len(reasoning_ids),
                     )
 

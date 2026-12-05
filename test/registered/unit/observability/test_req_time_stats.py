@@ -54,7 +54,9 @@ class TestSchedulerRequestDiagnostics(CustomTestCase):
         req.cached_tokens = 1
         req.prefill_attempt_count = 1
         req.has_log_time_stats = False
-        req.time_stats = rts.SchedulerReqTimeStats(disagg_mode=rts.DisaggregationMode.NULL)
+        req.time_stats = rts.SchedulerReqTimeStats(
+            disagg_mode=rts.DisaggregationMode.NULL
+        )
 
         self.assertEqual(
             repr([req]), "[Req(input_tokens=2, output_tokens=1, has_grammar=True)]"
@@ -65,8 +67,15 @@ class TestSchedulerRequestDiagnostics(CustomTestCase):
         self.assertEqual(len(captured.records), 1)
         message = captured.records[0].getMessage()
         for field in (
-            "rid=correlation-id", "input_len=2", "cached_input_len=1", "output_len=1",
-            "attempts=1", "type=unified", "queue_duration=", "forward_duration=", "entry_time=",
+            "rid=correlation-id",
+            "input_len=2",
+            "cached_input_len=1",
+            "output_len=1",
+            "attempts=1",
+            "type=unified",
+            "queue_duration=",
+            "forward_duration=",
+            "entry_time=",
         ):
             self.assertIn(field, message)
         for payload in ("7654321", "7654322", "7654323", "private-schema-marker"):

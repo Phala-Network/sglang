@@ -900,7 +900,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 reasoning_parser is not None
                 and not request.reasoning_exclude
                 and wire.ends_reasoning(
-                    index, reasoning_parser.detector, reasoning_text, finishing=finishing
+                    index,
+                    reasoning_parser.detector,
+                    reasoning_text,
+                    finishing=finishing,
                 )
             ):
                 yield build_sse_content(

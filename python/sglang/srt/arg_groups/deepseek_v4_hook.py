@@ -246,7 +246,9 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
     """Validate DeepSeek V4 context-parallel configuration."""
     cfg = resolving_view(server_args)
     if cfg.enable_cp_decode_attn_tp and _lora_requested(cfg):
-        raise ValueError("DeepSeekV4 --enable-cp-decode-attn-tp does not support LoRA yet.")
+        raise ValueError(
+            "DeepSeekV4 --enable-cp-decode-attn-tp does not support LoRA yet."
+        )
     if not cfg.enable_prefill_cp:
         return
 

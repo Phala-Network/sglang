@@ -195,7 +195,9 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
         base_output: torch.Tensor,
     ) -> torch.Tensor:
         """Add B[adapter, group] @ A[adapter] @ x[token, group] to base_output."""
-        raise NotImplementedError("Grouped LoRA projections require --lora-backend triton")
+        raise NotImplementedError(
+            "Grouped LoRA projections require --lora-backend triton"
+        )
 
     def run_qkv_lora(
         self,

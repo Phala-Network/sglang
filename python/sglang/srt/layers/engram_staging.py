@@ -81,12 +81,17 @@ class EngramRowStager:
             body = getattr(model, "model", model)
             late = getattr(body, "late_layer_start", None)
             if late is not None and any(
-                getattr(layer, "engram", None) is not None for layer in body.layers[late:]
+                getattr(layer, "engram", None) is not None
+                for layer in body.layers[late:]
             ):
-                raise ValueError("cpu_private Engram layers must precede the decoder SWA replay tail")
+                raise ValueError(
+                    "cpu_private Engram layers must precede the decoder SWA replay tail"
+                )
             # Positional lookup requires the same ordering as the model's hash output.
             if [m.layer_hash_index for m in engrams] != list(range(len(engrams))):
-                raise ValueError("cpu_private needs all Engram layers on the same pipeline stage")
+                raise ValueError(
+                    "cpu_private needs all Engram layers on the same pipeline stage"
+                )
             graph_bs = get_exec().graph.cuda_graph_config.decode.bs or [1]
             capacity = max(graph_bs) * (max_speculative_num_draft_tokens() or 1)
             return EngramPrivateStager(hasher, embeds, device, capacity)
@@ -197,13 +202,17 @@ class EngramPrivateStager(EngramRowStager):
             == (self.col_lo, self.cols, self.record)
             for e in embeds
         )
-        starts = torch.tensor([e.row_start for e in embeds], device="cpu").view(1, -1, 1)
+        starts = torch.tensor([e.row_start for e in embeds], device="cpu").view(
+            1, -1, 1
+        )
         self.row_starts = {"cpu": starts, device.type: starts.to(device)}
         self.threads = envs.SGLANG_ENGRAM_PRIVATE_GATHER_THREADS.get()
         self.inline_tokens = envs.SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS.get()
         self.pool = ThreadPoolExecutor(self.threads)
         self.copy_stream = torch.cuda.Stream(device)
-        self.static = torch.zeros(self._shape(capacity), dtype=torch.uint8, device=device)
+        self.static = torch.zeros(
+            self._shape(capacity), dtype=torch.uint8, device=device
+        )
         # Keep host buffers pageable on confidential GPUs. The scheduler and
         # forward own separate buffers. Fence each H2D before reusing its source.
         self._host = {}
@@ -229,7 +238,9 @@ class EngramPrivateStager(EngramRowStager):
                 (hi - lo) * self.cols, self.record, dtype=torch.uint8, device="cpu"
             )
             for layer, e in enumerate(self.embeds):
-                torch.index_select(e.records, 0, local[lo:hi, layer].reshape(-1), out=tmp)
+                torch.index_select(
+                    e.records, 0, local[lo:hi, layer].reshape(-1), out=tmp
+                )
                 out[lo:hi, layer].copy_(tmp.view(hi - lo, self.cols, self.record))
 
         starts = range(0, n, step)

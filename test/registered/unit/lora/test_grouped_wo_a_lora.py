@@ -109,7 +109,9 @@ def test_grouped_lora_matches_token_and_group_reference(mode):
         rows, rank = slice(start, start + length), ranks[slot]
         if rank:
             for group in range(groups):
-                hidden = (x_cpu[rows, group].float() @ a[slot, :rank].float().T).to(dtype)
+                hidden = (x_cpu[rows, group].float() @ a[slot, :rank].float().T).to(
+                    dtype
+                )
                 delta = hidden.float() @ b[slot, group, :, :rank].float().T
                 expected[rows, group] += (delta * scales[slot]).to(dtype)
         start += length

@@ -232,9 +232,21 @@ def engram_dequant_private(records, layer, col_lo, out, block_size, mxfp4):
     if n:
         rows = _gather_rows_per_program()
         _engram_private_kernel[(triton.cdiv(n, rows),)](
-            records, out, capacity, n, layer, col_lo,
-            COLS=columns, LOCAL=local, LAYERS=layers, RECORD=record,
-            DIM=dim, BLK=block_size, MXFP4=mxfp4, ROWS=rows, E8M0_ZERO=_E8M0_ZERO,
+            records,
+            out,
+            capacity,
+            n,
+            layer,
+            col_lo,
+            COLS=columns,
+            LOCAL=local,
+            LAYERS=layers,
+            RECORD=record,
+            DIM=dim,
+            BLK=block_size,
+            MXFP4=mxfp4,
+            ROWS=rows,
+            E8M0_ZERO=_E8M0_ZERO,
         )
 
 

@@ -78,7 +78,9 @@ class TestBadInputIsClientError(CustomTestCase):
         )
         for media in (malformed_png, Image.open(io.BytesIO(malformed_png))):
             with self.subTest(media_type=type(media).__name__):
-                with self.assertRaisesRegex(ValueError, "Could not load client image") as ctx:
+                with self.assertRaisesRegex(
+                    ValueError, "Could not load client image"
+                ) as ctx:
                     _StubProcessor._load_single_item(media, Modality.IMAGE)
                 self.assertIsInstance(ctx.exception.__context__.__cause__, OSError)
                 self.assertTrue(ctx.exception.__suppress_context__)
@@ -126,16 +128,22 @@ class TestServerFaultStaysServerError(CustomTestCase):
     def test_image_source_os_error(self):
         with patch(
             "sglang.srt.multimodal.media_io.get_image_bytes",
-            side_effect=OSError(errno.EMFILE, "too many open files", "private-image.png"),
+            side_effect=OSError(
+                errno.EMFILE, "too many open files", "private-image.png"
+            ),
         ):
             with self.assertRaisesRegex(RuntimeError, f"errno={errno.EMFILE}") as ctx:
-                _StubProcessor._load_single_item("file:///private-image.png", Modality.IMAGE)
+                _StubProcessor._load_single_item(
+                    "file:///private-image.png", Modality.IMAGE
+                )
         self.assertNotIn("private-image.png", str(ctx.exception))
 
     def test_os_failure_during_pil_decode_stays_server_error(self):
         image = Image.new("RGB", (1, 1))
         with (
-            patch.object(image, "load", side_effect=OSError(errno.ENOMEM, "allocation failed")),
+            patch.object(
+                image, "load", side_effect=OSError(errno.ENOMEM, "allocation failed")
+            ),
             self.assertRaisesRegex(RuntimeError, f"errno={errno.ENOMEM}"),
         ):
             _StubProcessor._load_single_item(image, Modality.IMAGE)
@@ -161,7 +169,7 @@ class _LoaderStub(_StubProcessor):
 
 class TestImageFailurePrivacy(CustomTestCase):
     def test_fetch_failure_keeps_signed_url_out_of_logs_and_error(self):
-        from sglang.srt.multimodal.multimodal_processor_mixin import logger
+        from sglang.srt.utils import logger
 
         processor = object.__new__(_LoaderStub)
         secret = "private-signature-sentinel"
@@ -180,7 +188,11 @@ class TestImageFailurePrivacy(CustomTestCase):
             try:
                 asyncio.run(
                     processor._load_media_lists(
-                        [url], None, None, audio_sample_rate=None, discard_alpha_channel=True
+                        [url],
+                        None,
+                        None,
+                        audio_sample_rate=None,
+                        discard_alpha_channel=True,
                     )
                 )
             except ValueError:

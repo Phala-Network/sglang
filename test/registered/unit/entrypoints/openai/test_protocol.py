@@ -269,15 +269,25 @@ class TestChatCompletionRequest(CustomTestCase):
             ({"include_reasoning": False}, True, None),
             ({"include_reasoning": True}, False, True),
             ({"reasoning": {"exclude": True}}, True, None),
-            ({"include_reasoning": False, "reasoning": {"exclude": False}}, False, None),
-            ({"include_reasoning": True, "reasoning": {"enabled": False}}, False, False),
+            (
+                {"include_reasoning": False, "reasoning": {"exclude": False}},
+                False,
+                None,
+            ),
+            (
+                {"include_reasoning": True, "reasoning": {"enabled": False}},
+                False,
+                False,
+            ),
             ({"include_reasoning": True, "reasoning_effort": "none"}, False, False),
         )
         for fields, hidden, thinking in cases:
             with self.subTest(fields=fields):
                 request = ChatCompletionRequest(messages=messages, **fields)
                 self.assertIs(request.reasoning_exclude, hidden)
-                self.assertIs((request.chat_template_kwargs or {}).get("thinking"), thinking)
+                self.assertIs(
+                    (request.chat_template_kwargs or {}).get("thinking"), thinking
+                )
                 self.assertNotIn("reasoning_exclude", request.model_dump())
         for fields in (
             {"include_reasoning": "false", "reasoning": {"exclude": True}},

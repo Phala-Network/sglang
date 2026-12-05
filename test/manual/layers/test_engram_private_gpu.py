@@ -1,6 +1,6 @@
 """Check TD-private Engram against full device tables on a real TP2 process group.
 
-    torchrun --standalone --nproc-per-node=2 test/manual/layers/test_engram_private_gpu.py
+torchrun --standalone --nproc-per-node=2 test/manual/layers/test_engram_private_gpu.py
 """
 
 import os
@@ -38,17 +38,25 @@ def validate(mxfp4, device):
         weight, scale = tables[i]
         out = embeds[i].new_rows(ids)
         engram_gather(
-            weight.data_ptr(), scale.data_ptr(), ids.contiguous().view(-1),
-            out.view(-1, LAYOUT.head_dim), LAYOUT.head_dim, FP8_BLOCK_SIZE,
-            row_hi=weight.shape[0], mxfp4=mxfp4,
+            weight.data_ptr(),
+            scale.data_ptr(),
+            ids.contiguous().view(-1),
+            out.view(-1, LAYOUT.head_dim),
+            LAYOUT.head_dim,
+            FP8_BLOCK_SIZE,
+            row_hi=weight.shape[0],
+            mxfp4=mxfp4,
         )
         return out
 
     # Host-known extend records and their event cross the scheduler/forward streams.
     tokens = [2, 5, 7, 3]
     extend = SimpleNamespace(
-        forward_mode=ForwardMode.EXTEND, reqs=[SimpleNamespace(full_untruncated_fill_ids=tokens)],
-        prefix_lens=[0], extend_lens=[len(tokens)], encoder_swa_reset=None,
+        forward_mode=ForwardMode.EXTEND,
+        reqs=[SimpleNamespace(full_untruncated_fill_ids=tokens)],
+        prefix_lens=[0],
+        extend_lens=[len(tokens)],
+        encoder_swa_reset=None,
     )
     staged = stager.stage(extend)
     windows = stager._windows(extend)
@@ -56,8 +64,8 @@ def validate(mxfp4, device):
     for i, e in enumerate(embeds):
         padded_ids = torch.zeros(7, ids.shape[-1], dtype=ids.dtype, device=device)
         result = e.private_lookup(padded_ids, i, staged)
-        assert torch.equal(result[:len(tokens)], reference(i, ids[:, i].to(device)))
-        assert not result[len(tokens):].any()
+        assert torch.equal(result[: len(tokens)], reference(i, ids[:, i].to(device)))
+        assert not result[len(tokens) :].any()
 
     # DSPARK gamma=5 verifies six tokens per request, including the bonus token.
     for mode, width in ((ForwardMode.DECODE, 1), (ForwardMode.TARGET_VERIFY, 6)):
@@ -79,9 +87,12 @@ def validate(mxfp4, device):
             n = bs * width
             inp = (torch.arange(n, device=device) + 1 + step * 3) % 16
             batch = SimpleNamespace(
-                input_ids=inp, req_pool_indices=torch.arange(bs, device=device),
+                input_ids=inp,
+                req_pool_indices=torch.arange(bs, device=device),
                 positions=torch.arange(n, device=device) % width + 7,
-                forward_mode=mode, engram_staged_rows=None, ragged_verify_layout=None,
+                forward_mode=mode,
+                engram_staged_rows=None,
+                ragged_verify_layout=None,
                 out_cache_loc=torch.arange(1, n + 1, device=device),
                 spec_info=SimpleNamespace(draft_token_num=width),
             )
@@ -91,7 +102,11 @@ def validate(mxfp4, device):
             expected_ids = hasher(inp, batch)
             graph.replay()
             for i, rows in enumerate(output):
-                assert torch.equal(rows[:n], reference(i, expected_ids[:, i])), (mode, bs, i)
+                assert torch.equal(rows[:n], reference(i, expected_ids[:, i])), (
+                    mode,
+                    bs,
+                    i,
+                )
     stager.pool.shutdown()
 
 
@@ -109,7 +124,9 @@ def main():
             validate(mxfp4, device)
         torch.cuda.synchronize(device)
         if rank == 0:
-            print("TP2 cpu_private Engram passed FP8 and MXFP4 eager and CUDA graph comparisons")
+            print(
+                "TP2 cpu_private Engram passed FP8 and MXFP4 eager and CUDA graph comparisons"
+            )
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()

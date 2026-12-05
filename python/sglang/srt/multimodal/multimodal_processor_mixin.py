@@ -243,7 +243,9 @@ class MultimodalProcessorMixin:
             cause = type(e).__name__
             if isinstance(e, requests.HTTPError) and e.response is not None:
                 cause += f", status={e.response.status_code}"
-            raise ValueError(f"Could not load client {modality.name.lower()} ({cause})") from None
+            raise ValueError(
+                f"Could not load client {modality.name.lower()} ({cause})"
+            ) from None
         except Exception as e:
             # Keep the failing loader's stack and OS error number for operators,
             # without logging the input filename or exception arguments.

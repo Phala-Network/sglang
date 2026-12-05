@@ -40,9 +40,16 @@ def _model(group):
     model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(
-        num_hidden_layers=1, hidden_size=16, q_lora_rank=12, head_dim=4,
-        num_attention_heads=4, o_groups=2, o_lora_rank=4,
-        n_shared_experts=1, n_routed_experts=4, moe_intermediate_size=10,
+        num_hidden_layers=1,
+        hidden_size=16,
+        q_lora_rank=12,
+        head_dim=4,
+        num_attention_heads=4,
+        o_groups=2,
+        o_lora_rank=4,
+        n_shared_experts=1,
+        n_routed_experts=4,
+        moe_intermediate_size=10,
     )
     model.model = nn.Module()
     layer = nn.Module()
@@ -100,34 +107,54 @@ def test_pinned_adapter_loads_into_rank_local_buffers(tmp_path, rank):
             b.chunk(2, dim=0)[rank] if target == "wq_b" else b,
         )
     adapter = LoRAAdapter(
-        "unc", config, model.config,
+        "unc",
+        config,
+        model.config,
         LoadConfig(model_loader_extra_config={"enable_multithread_load": False}),
-        manager.lora_backend, model,
+        manager.lora_backend,
+        model,
     )
     if rank == 0:
         save_file(weights, str(tmp_path / "adapter_model.safetensors"))
         loader_config = SimpleNamespace(
-            weight_loader_disable_mmap=False, weight_loader_prefetch_checkpoints=False,
-            weight_loader_prefetch_num_threads=1, weight_loader_drop_cache_after_load=False,
+            weight_loader_disable_mmap=False,
+            weight_loader_prefetch_checkpoints=False,
+            weight_loader_prefetch_num_threads=1,
+            weight_loader_drop_cache_after_load=False,
         )
         with (
             patch("sglang.srt.model_loader.loader.get_server_args", return_value=None),
-            patch("sglang.srt.model_loader.loader.get_model", return_value=loader_config),
+            patch(
+                "sglang.srt.model_loader.loader.get_model", return_value=loader_config
+            ),
         ):
             adapter.initialize_weights()
     else:
         adapter.initialize_weights_from_tensors(weights)
 
     parallel = SimpleNamespace(
-        tp_size=2, tp_rank=rank, attn_tp_size=2,
-        moe_ep_size=2, moe_ep_rank=rank, moe_tp_size=1, moe_tp_rank=0,
+        tp_size=2,
+        tp_rank=rank,
+        attn_tp_size=2,
+        moe_ep_size=2,
+        moe_ep_rank=rank,
+        moe_tp_size=1,
+        moe_tp_rank=0,
     )
     with patch("sglang.srt.lora.mem_pool.get_parallel", return_value=parallel):
         pool = LoRAMemoryPool(
-            base_hf_config=model.config, max_loras_per_batch=1, dtype=torch.float32,
-            max_lora_rank=45, target_modules=manager.target_modules, base_model=model,
-            eviction_policy="lru", lora_added_tokens_size=0, lora_layer_ids=[0],
-            has_embed_tokens_lora=False, has_lm_head_lora=False, strict_loading=True,
+            base_hf_config=model.config,
+            max_loras_per_batch=1,
+            dtype=torch.float32,
+            max_lora_rank=45,
+            target_modules=manager.target_modules,
+            base_model=model,
+            eviction_policy="lru",
+            lora_added_tokens_size=0,
+            lora_layer_ids=[0],
+            has_embed_tokens_lora=False,
+            has_lm_head_lora=False,
+            strict_loading=True,
         )
     assert pool.can_support(config)
     assert pool.A_buffer.keys() == pool.B_buffer.keys() == targets
@@ -143,7 +170,8 @@ def test_checkpoint_aliases_and_indexer_namespace():
         DeepseekV4ForCausalLM,
     ) == {"gate_up_proj", "down_proj"}
     assert get_normalized_target_modules(["wq_b", "indexer.wq_b", "attn.wq_b"]) == {
-        "indexer.wq_b", "wq_b",
+        "indexer.wq_b",
+        "wq_b",
     }
 
 

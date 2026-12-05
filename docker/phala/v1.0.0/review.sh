@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+# Invoked with Bash by the tag workflow.
 set -euo pipefail
 maintenance=codex/sglang-v1.0.0-maintenance
 [[ $(git rev-parse 'HEAD^{commit}') == "$GITHUB_SHA" ]]

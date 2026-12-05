@@ -1,7 +1,5 @@
-#!/usr/bin/env bash
-# Run from a committed checkout with Docker on Linux/amd64. An already pulled
-# official base is sufficient for the local build. Release CI supplies the
-# digest reference of the image built by the same Git-object context recipe.
+# Run `bash docker/phala/v1.0.0/qualify.sh` from a committed Linux/amd64 checkout.
+# Release CI supplies the already published manifest digest as its single argument.
 set -euo pipefail
 recipe=docker/phala/v1.0.0
 rev=$(git rev-parse 'HEAD^{commit}')
@@ -88,7 +86,11 @@ tokenizer="$tmp/hub/models--${model/\//--}/snapshots/$tokenizer_rev/tokenizer.js
 mkdir -p "$(dirname "$tokenizer")"
 curl --fail --silent --show-error --location "https://huggingface.co/$model/resolve/$tokenizer_rev/tokenizer.json" -o "$tokenizer"
 printf '%s  %s\n' c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b "$tokenizer" | sha256sum --check --status
+# The vendor image ships the NVIDIA user-space driver. CPU runners have no
+# host driver mount, but loading the extension still resolves libcuda.so.1.
+vendor_ld_path=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$base" | sed -n 's/^LD_LIBRARY_PATH=//p')
 tests=("${run[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixtures/hub:ro"
+       -e "LD_LIBRARY_PATH=/usr/local/cuda/compat${vendor_ld_path:+:$vendor_ld_path}"
        -e HF_HUB_CACHE=/fixtures/hub -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider)
 "${tests[@]}" "${cpu_files[@]}" \
   entrypoints/test_ready.py::TestHealthProbeCleanup \

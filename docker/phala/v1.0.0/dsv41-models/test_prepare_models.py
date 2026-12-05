@@ -1,8 +1,8 @@
 import hashlib
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from prepare_models import inventory, prepare
@@ -16,12 +16,20 @@ class PrepareModelsTest(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
-        self.files = {"base": {"processor/code.py": b"source", "weights": b"weights"},
-                      "unc": {"adapter": b"adapter"}}
+        self.files = {
+            "base": {"processor/code.py": b"source", "weights": b"weights"},
+            "unc": {"adapter": b"adapter"},
+        }
         self.models = {
-            key: {"repo_id": key, "revision": key + "-revision", "files": {
-                name: (len(data), hashlib.sha256(data).hexdigest()) for name, data in files.items()
-            }} for key, files in self.files.items()
+            key: {
+                "repo_id": key,
+                "revision": key + "-revision",
+                "files": {
+                    name: (len(data), hashlib.sha256(data).hexdigest())
+                    for name, data in files.items()
+                },
+            }
+            for key, files in self.files.items()
         }
         self.downloaded = []
 
@@ -54,7 +62,9 @@ class PrepareModelsTest(unittest.TestCase):
         self.downloaded.clear()
         self.run_prepare()
         self.assertEqual(self.downloaded, [("unc", "adapter")])
-        self.assertEqual((self.root / "base/processor/code.py").stat().st_mode & 0o777, 0o444)
+        self.assertEqual(
+            (self.root / "base/processor/code.py").stat().st_mode & 0o777, 0o444
+        )
         self.assertEqual((self.root / "unc").stat().st_mode & 0o777, 0o555)
         self.assertEqual((self.root / "unc/adapter").read_bytes(), b"adapter")
         self.downloaded.clear()

@@ -105,8 +105,14 @@ class TestHealthProbeCleanup(unittest.IsolatedAsyncioTestCase):
         event_loop.sleep = tick
         request = SimpleNamespace(url=SimpleNamespace(path="/health_generate"))
         with (
-            patch.object(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager)),
-            patch.object(http_server, "get_disagg", return_value=SimpleNamespace(disaggregation_mode="null")),
+            patch.object(
+                http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager)
+            ),
+            patch.object(
+                http_server,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
             patch.object(http_server, "HEALTH_CHECK_TIMEOUT", 1),
             patch.object(http_server, "asyncio", event_loop),
             patch.object(http_server, "time", clock),
@@ -137,7 +143,9 @@ class TestHealthProbeCleanup(unittest.IsolatedAsyncioTestCase):
             await self.run_probe(cancel=True)
 
     async def test_disconnected_probe_does_not_count_as_heartbeat(self):
-        result = await self.run_probe(error=http_server.RequestDisconnected("probe closed"))
+        result = await self.run_probe(
+            error=http_server.RequestDisconnected("probe closed")
+        )
         self.assertEqual(result, (503, ServerStatus.UnHealthy))
 
     async def test_engine_error_surfaces_even_with_heartbeat(self):

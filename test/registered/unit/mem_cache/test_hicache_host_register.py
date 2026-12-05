@@ -459,7 +459,9 @@ class TestHiCacheHostRegister(unittest.TestCase):
                     base._hugetlb_supported(source, torch.device("cuda:1"))
                 )
 
-    @unittest.skipUnless(torch.version.cuda and torch.cuda.is_available(), "requires CUDA")
+    @unittest.skipUnless(
+        torch.version.cuda and torch.cuda.is_available(), "requires CUDA"
+    )
     def test_v4_cuda_host_alloc_views_survive_pool_destroy(self):
         pages = torch.arange(16, dtype=torch.uint8, device="cuda").reshape(2, 8)
         state = DSV4StateBufferInfo(pages=pages, ring_size=1, dtype=pages.dtype)
@@ -476,7 +478,9 @@ class TestHiCacheHostRegister(unittest.TestCase):
                 view.copy_(pages, non_blocking=True)
                 pool.destroy()
                 self.assertTrue(view.is_pinned())
-                self.assertTrue(torch.equal(view.to(pages.device, non_blocking=True), pages))
+                self.assertTrue(
+                    torch.equal(view.to(pages.device, non_blocking=True), pages)
+                )
 
     def test_cuda_host_alloc_preserves_registration_and_storage_allocators(self):
         for enabled, cuda_version, allocator_type in (

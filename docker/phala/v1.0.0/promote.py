@@ -11,20 +11,32 @@ from urllib.request import Request, urlopen
 
 from image import TAG
 
-
 repo = "phala-network/sglang"
 registry = "https://ghcr.io"
 digest = sys.argv[1]
-if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or os.environ["GITHUB_REF"] != f"refs/tags/{TAG}":
+if (
+    not re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
+    or os.environ["GITHUB_REF"] != f"refs/tags/{TAG}"
+):
     raise ValueError("Expected the release tag and a full manifest digest")
 auth = f"{os.environ['GITHUB_ACTOR']}:{os.environ['GH_TOKEN']}".encode()
-request = Request(f"{registry}/token?service=ghcr.io&scope=repository:{repo}:pull,push",
-                  headers={"Authorization": "Basic " + base64.b64encode(auth).decode()})
+request = Request(
+    f"{registry}/token?service=ghcr.io&scope=repository:{repo}:pull,push",
+    headers={"Authorization": "Basic " + base64.b64encode(auth).decode()},
+)
 with urlopen(request, timeout=30) as response:
     token = json.load(response)["token"]
-headers = {"Authorization": f"Bearer {token}", "Accept": ", ".join((
-    "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json",
-    "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"))}
+headers = {
+    "Authorization": f"Bearer {token}",
+    "Accept": ", ".join(
+        (
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+            "application/vnd.oci.image.index.v1+json",
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+        )
+    ),
+}
 url = f"{registry}/v2/{repo}/manifests/"
 
 
@@ -38,18 +50,32 @@ def manifest(ref):
 
 
 observed, data, media_type = manifest(digest)
-if observed != digest or media_type not in ("application/vnd.oci.image.manifest.v1+json",
-                                           "application/vnd.docker.distribution.manifest.v2+json"):
+if observed != digest or media_type not in (
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+):
     raise ValueError("Expected the verified single-platform manifest")
 try:
     existing = manifest(TAG)[0]
 except HTTPError as err:
-    if err.code != 404 or not any(e["code"] == "MANIFEST_UNKNOWN" for e in json.load(err)["errors"]):
+    if err.code != 404 or not any(
+        e["code"] == "MANIFEST_UNKNOWN" for e in json.load(err)["errors"]
+    ):
         raise
-    request = Request(url + TAG, data=data, method="PUT", headers={**headers, "Content-Type": media_type})
+    request = Request(
+        url + TAG,
+        data=data,
+        method="PUT",
+        headers={**headers, "Content-Type": media_type},
+    )
     with urlopen(request, timeout=30) as response:
-        if response.status != 201 or response.headers["Docker-Content-Digest"] != digest:
-            raise ValueError("GHCR did not confirm publication of the verified manifest")
+        if (
+            response.status != 201
+            or response.headers["Docker-Content-Digest"] != digest
+        ):
+            raise ValueError(
+                "GHCR did not confirm publication of the verified manifest"
+            )
 else:
     if existing != digest:
         raise ValueError(f"Refusing to replace {TAG}@{existing} with {digest}")

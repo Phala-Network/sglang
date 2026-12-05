@@ -463,7 +463,29 @@ class TestHiCacheHostRegister(unittest.TestCase):
         torch.version.cuda and torch.cuda.is_available(), "requires CUDA"
     )
     def test_v4_cuda_host_alloc_views_survive_pool_destroy(self):
+        from cuda.bindings import runtime
+
+        def cuda_memory_type(tensor):
+            status, attrs = runtime.cudaPointerGetAttributes(
+                tensor.untyped_storage().data_ptr()
+            )
+            self.assertEqual(status, runtime.cudaError_t.cudaSuccess)
+            return attrs.type
+
         pages = torch.arange(16, dtype=torch.uint8, device="cuda").reshape(2, 8)
+        control = torch.empty(
+            pages.shape, dtype=pages.dtype, device="cpu", pin_memory=True
+        )
+        expected_type = cuda_memory_type(control)
+        # On confidential B300 GPUs, CUDA classifies PyTorch's requested
+        # pinned host storage as Managed. On conventional CUDA it is Host.
+        self.assertIn(
+            expected_type,
+            (
+                runtime.cudaMemoryType.cudaMemoryTypeHost,
+                runtime.cudaMemoryType.cudaMemoryTypeManaged,
+            ),
+        )
         state = DSV4StateBufferInfo(pages=pages, ring_size=1, dtype=pages.dtype)
         with (
             envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.override(True),
@@ -474,13 +496,14 @@ class TestHiCacheHostRegister(unittest.TestCase):
                 DeepSeekV4StateHostPool("state", [state], 2, 1, "page_first_direct"),
             )
             for pool in pools:
-                view = pool.kv_buffer.view_as(pages)
-                view.copy_(pages, non_blocking=True)
-                pool.destroy()
-                self.assertTrue(view.is_pinned())
-                self.assertTrue(
-                    torch.equal(view.to(pages.device, non_blocking=True), pages)
-                )
+                with self.subTest(pool=pool.pool_name):
+                    view = pool.kv_buffer.view_as(pages)
+                    view.copy_(pages, non_blocking=True)
+                    pool.destroy()
+                    self.assertEqual(cuda_memory_type(view), expected_type)
+                    self.assertTrue(
+                        torch.equal(view.to(pages.device, non_blocking=True), pages)
+                    )
 
     def test_cuda_host_alloc_preserves_registration_and_storage_allocators(self):
         for enabled, cuda_version, allocator_type in (

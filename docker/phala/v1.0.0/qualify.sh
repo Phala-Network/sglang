@@ -20,6 +20,7 @@ else
 fi
 python3 "$recipe/image.py" verify "$image" | tee -a "$summary"
 run=(docker run --rm --runtime=runc --network=none --pull=never --cpus=2 --memory=6g --pids-limit=384
+     -e OMP_NUM_THREADS=2 -e MKL_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=2 -e RAYON_NUM_THREADS=2
      -e NVIDIA_VISIBLE_DEVICES=none -e PYTHONDONTWRITEBYTECODE=1 -e HF_HUB_OFFLINE=1)
 "${run[@]}" --entrypoint python "$base" -c '
 from importlib.metadata import version

@@ -6,6 +6,8 @@ output is bf16 computed as fp32(row) * 2**(exp - 127) then rounded once, which i
 the arithmetic of the torch lookup it replaces.
 """
 
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
@@ -25,6 +27,8 @@ def _engram_gather_kernel(
     row_hi,
     DIM: tl.constexpr,
     BLK: tl.constexpr,
+    W_STRIDE: tl.constexpr,
+    S_STRIDE: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     HAS_DST: tl.constexpr,
 ):
@@ -38,10 +42,8 @@ def _engram_gather_kernel(
     w = w_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
     s = s_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
     offs = tl.arange(0, DIM)
-    vals = tl.load(w + local * DIM + offs, mask=owned, other=0.0).to(tl.float32)
-    exps = tl.load(s + local * (DIM // BLK) + offs // BLK, mask=owned, other=0).to(
-        tl.int32
-    )
+    vals = tl.load(w + local * W_STRIDE + offs, mask=owned, other=0.0).to(tl.float32)
+    exps = tl.load(s + local * S_STRIDE + offs // BLK, mask=owned, other=0).to(tl.int32)
     # 2**(e - 127) from the exponent bits: exact, no exp2 rounding or denormal flush.
     scale = (exps << 23).to(tl.float32, bitcast=True)
     scale = tl.where(exps == 0, E8M0_ZERO, scale)
@@ -59,6 +61,7 @@ def engram_gather(
     row_lo: int = 0,
     row_hi: int = 2**62,
     sort_ids: bool = False,
+    row_stride: Optional[int] = None,
 ) -> torch.Tensor:
     """Gather rows ``ids`` ([N] int) into ``out`` ([N, dim] bf16, contiguous).
 
@@ -69,6 +72,9 @@ def engram_gather(
     ``sort_ids`` reads the rows in address order and writes each to its original
     position. Random rows of a host table larger than the GPU's translation reach
     miss on nearly every row; sorted, neighbouring programs share a page.
+
+    ``row_stride`` (bytes) reads interleaved records instead: row i's fp8 bytes at
+    ``weight_ptr + i * row_stride`` and its scales at ``scale_ptr + i * row_stride``.
     """
     assert dim > 0 and dim & (dim - 1) == 0 and block_size > 0, (dim, block_size)
     assert dim % block_size == 0, (dim, block_size)
@@ -92,6 +98,8 @@ def engram_gather(
             row_hi,
             DIM=dim,
             BLK=block_size,
+            W_STRIDE=row_stride or dim,
+            S_STRIDE=row_stride or dim // block_size,
             E8M0_ZERO=_E8M0_ZERO,
             HAS_DST=dst is not None,
         )

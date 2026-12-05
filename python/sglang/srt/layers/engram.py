@@ -37,6 +37,13 @@ from sglang.kernels.ops.embeddings.engram_hash import (
     engram_hash_ids_and_commit,
 )
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+from sglang.srt.arg_groups.engram_config import (
+    EngramConfig,
+    EngramLookup,
+    EngramPlacement,
+    EngramReplication,
+    cols_per_rank,
+)
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.cuda_wrapper import (
     find_loaded_library,
@@ -64,7 +71,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
-from sglang.srt.runtime_context import get_model, get_parallel, get_serving
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_serving
 from sglang.srt.utils import add_prefix, is_cuda, is_gfx95_supported, is_hip
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
@@ -325,8 +332,10 @@ class EngramHasher(nn.Module):
         )
 
     def forward(
-        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch, commit: bool = True
     ) -> torch.Tensor:
+        """``commit=False`` leaves the history as it is: the hash ids of a forward
+        computed ahead of it (EngramPrivateStager)."""
         assert self.history is not None, "EngramHasher.init_history was not called"
         n = self.max_ngram_size
         num_tokens = input_ids.shape[0]
@@ -335,7 +344,8 @@ class EngramHasher(nn.Module):
             # A DP-attention idle batch carries pad rows; nothing reads its hashes.
             return self.new_hash_ids(input_ids).zero_()
         if (
-            mode.is_extend()
+            commit
+            and mode.is_extend()
             and not mode.is_target_verify()
             and envs.SGLANG_OPT_ENGRAM_EXTEND_HASH.get()
             and _cuda_kernels(input_ids)
@@ -399,8 +409,10 @@ class EngramHasher(nn.Module):
             commit_rows = torch.where(lens > 0, req_slots, self.pad_row)
             commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
 
+        if not commit:
+            commit_rows = None
         if _cuda_kernels(input_ids):
-            if kmode == MODE_DECODE:
+            if kmode == MODE_DECODE and commit_rows is not None:
                 # out_cache_loc 0 marks the CUDA-graph padded rows that must not commit.
                 assert forward_batch.out_cache_loc is not None
                 return engram_hash_ids_and_commit(
@@ -682,23 +694,22 @@ def _registered_device_ptr(host_ptr: int) -> int:
 
 
 class _HostTable:
-    """Host-memory backing for one engram table ('shared' or 'per_rank' layout).
+    """Host-memory backing for one engram table: one shard per rank, or with
+    replication per_node one whole table shared by the TP group.
 
     Lives for the whole process: the mapping, the memfd and the cudaHostRegister
     pin are never released because the table is read by every forward.
     """
 
-    def __init__(self, layout: str, nbytes: int, name: str, group):
-        if layout not in ("shared", "per_rank"):
-            raise ValueError(
-                f"Invalid SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT={layout!r}; expected "
-                "'shared' or 'per_rank'"
-            )
-        self.layout = layout
+    def __init__(
+        self, replication: str, nbytes: int, name: str, group, register: bool = True
+    ):
+        self.replication = replication
         self.nbytes = nbytes
         self.group = group
         self.dirty = False
-        if layout == "shared":
+        per_node = replication == EngramReplication.PER_NODE
+        if per_node:
             self.fd = self._open_shared_fd(nbytes, name)
             self.mm = mmap.mmap(
                 self.fd,
@@ -717,15 +728,19 @@ class _HostTable:
         # Advisory before the first touch: pages are allocated huge at fault time.
         self.mm.madvise(mmap.MADV_HUGEPAGE)
         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
-        if layout == "per_rank":
+        if not per_node:
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the 512 MiB huge-page faults fall back, so empty them first.
             _drop_page_cache_once("before pre-faulting the per-rank shard")
             np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
-        if layout == "shared":
+        if per_node:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
+        self.device_ptr = None
+        if not register:
+            # TD-private memory: the GPU cannot map it; the CPU reads it.
+            return
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
@@ -774,10 +789,11 @@ class _HostTable:
         if not self.dirty:
             return
         self.dirty = False
-        if self.layout == "shared":
+        per_node = self.replication == EngramReplication.PER_NODE
+        if per_node:
             self.group.barrier()
         mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
-        if self.layout == "per_rank" and huge_kb < mapped_kb * 0.98:
+        if not per_node and huge_kb < mapped_kb * 0.98:
             # The loader's own reads refilled the page cache; empty it again so the
             # collapse can find contiguous memory.
             drop_checkpoint_page_cache()
@@ -785,12 +801,12 @@ class _HostTable:
             mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
         pct = 100.0 * huge_kb / mapped_kb if mapped_kb else 0.0
         msg = (
-            f"engram host table {label}: layout={self.layout}, "
+            f"engram host table {label}: replication={self.replication}, "
             f"{mapped_kb / 2**10:.0f} MiB resident, {huge_kb / 2**10:.0f} MiB in huge pages "
             f"({pct:.0f}%)"
         )
         if huge_kb == 0:
-            knob = "shmem_enabled" if self.layout == "shared" else "enabled"
+            knob = "shmem_enabled" if per_node else "enabled"
             logger.warning(
                 "%s. No huge pages: expect ~10x slower lookups (one TLB miss per row); "
                 "transparent_hugepage/%s is '%s'",
@@ -800,14 +816,6 @@ class _HostTable:
             )
         else:
             logger.info(msg)
-
-
-@functools.cache
-def _warn_host_table_ignored() -> None:
-    logger.warning(
-        "SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS takes precedence: the engram tables "
-        "stay in device memory and SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE is ignored"
-    )
 
 
 class _PeerShards:
@@ -986,9 +994,9 @@ class EngramEmbedding(nn.Module):
     """One layer's fp8 hash table with e8m0 block scales, dequantized on lookup.
 
     Rows are sharded over the TP group in device memory, aligned to the hash
-    columns where they divide evenly (`shard_range`); with
-    SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE they live in host memory instead, as
-    one shared copy or one shard per rank (see _HostTable). Loading is sharded
+    columns where they divide evenly (`shard_range`); --engram-config can read
+    the peers' shards in place or keep the rows in host memory instead, as one
+    shard per rank or one copy per node (see _HostTable). Loading is sharded
     in every layout: a rank writes only its own row range.
     """
 
@@ -1011,19 +1019,24 @@ class EngramEmbedding(nn.Module):
         self._sort_host_reads = False
         self.staged_by_scheduler = False
         self.peer: Optional[_PeerShards] = None
-        if (
-            envs.SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS.get()
-            and self.tp_size > 1
-            and is_cuda()
-        ):
-            if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get() and tp_rank == 0:
-                _warn_host_table_ignored()
+        # placement cpu_private: [rows, dim + scales] records in host memory the GPU
+        # cannot read, and the device records of the running forward (set by
+        # EngramPrivateStager).
+        self.records: Optional[torch.Tensor] = None
+        self.private_records: Optional[torch.Tensor] = None
+        self.private_static: Optional[torch.Tensor] = None
+        # Resolved by server args (_resolve_engram_config); None before that.
+        config = get_exec().offload.engram_config or EngramConfig()
+        self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
+        if config.lookup == EngramLookup.PEER_READ and self.tp_size > 1:
             self.peer = _PeerShards(self.rows, dim, get_parallel().tp_group)
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
-        elif envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():
-            self._init_host_table(num_embeddings, dim, layer_id)
+        elif config.placement == EngramPlacement.CPU_PRIVATE:
+            self._init_private_table(dim, layer_id)
+        elif config.placement == EngramPlacement.CPU:
+            self._init_host_table(num_embeddings, dim, layer_id, config.replication)
         else:
             self.weight = nn.Parameter(
                 torch.empty(self.rows, dim, dtype=torch.float8_e4m3fn),
@@ -1038,13 +1051,15 @@ class EngramEmbedding(nn.Module):
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
 
-    def _init_host_table(self, num_embeddings: int, dim: int, layer_id: int):
-        layout = envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
-        n = num_embeddings if layout == "shared" else self.rows
+    def _init_host_table(
+        self, num_embeddings: int, dim: int, layer_id: int, replication: str
+    ):
+        per_node = replication == EngramReplication.PER_NODE
+        n = num_embeddings if per_node else self.rows
         w_bytes = n * dim
         s_bytes = n * (dim // FP8_BLOCK_SIZE)
         self.host_table = _HostTable(
-            layout,
+            replication,
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
             f"sglang_engram_{layer_id}",
             get_parallel().tp_group,
@@ -1058,9 +1073,95 @@ class EngramEmbedding(nn.Module):
         self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
         self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
 
+    def _init_private_table(self, dim: int, layer_id: int):
+        """This rank's shard as interleaved records (fp8 row, then its e8m0
+        scales) in unregistered host memory, so one copy moves a row with its
+        scales. A rank owns whole hash columns (cols_per_rank)."""
+        assert self._cols_per_rank is not None, "cpu_private needs whole columns"
+        assert get_parallel().attn_dp_size == 1 and get_parallel().attn_cp_size == 1
+        record = dim + dim // FP8_BLOCK_SIZE
+        self.host_table = _HostTable(
+            EngramReplication.NONE,
+            max(1, self.rows * record),
+            f"sglang_engram_{layer_id}",
+            get_parallel().tp_group,
+            register=False,
+        )
+        self.records = self.host_table.bytes[: self.rows * record].view(
+            self.rows, record
+        )
+        self.weight = nn.Parameter(
+            self.records[:, :dim].view(torch.float8_e4m3fn), requires_grad=False
+        )
+        self.scale = nn.Parameter(
+            self.records[:, dim:].view(torch.float8_e8m0fnu), requires_grad=False
+        )
+        self.col_lo = get_parallel().tp_rank * self._cols_per_rank
+
+    @property
+    def private(self) -> bool:
+        return self.records is not None
+
+    def private_lookup(
+        self,
+        hash_ids: torch.Tensor,
+        layer: int,
+        staged: Optional[tuple[torch.Tensor, torch.cuda.Event]],
+    ) -> torch.Tensor:
+        """Rows [*hash_ids.shape, dim] from the staged records [>= T, layers,
+        cols_per_rank, record] of this rank's columns, summed over the TP shards.
+        ``staged`` is the scheduler's copy of an extend batch, else the records
+        staged for this forward; a captured graph reads the static buffer, which
+        stage_forward fills before every replay."""
+        if staged is not None:
+            records, copied = staged
+            stream = torch.cuda.current_stream()
+            stream.wait_event(copied)
+            records.record_stream(stream)
+        elif hash_ids.is_cuda and torch.cuda.is_current_stream_capturing():
+            records = self.private_static
+        else:
+            records = self.private_records
+        num_tokens, columns = hash_ids.shape
+        num_layers, k, record = records.shape[1:]
+        col = torch.arange(columns, device=hash_ids.device) - self.col_lo
+        tok = torch.arange(num_tokens, device=hash_ids.device).unsqueeze(-1)
+        # Record of (token, layer, owned column), -1 (a zero row) for the others.
+        idx = torch.where(
+            (col >= 0) & (col < k), (tok * num_layers + layer) * k + col, -1
+        )
+        out = self.new_rows(hash_ids)
+        if _cuda_kernels(hash_ids):
+            engram_gather(
+                records.data_ptr(),
+                records.data_ptr() + self.dim,
+                idx.view(-1),
+                out.view(-1, self.dim),
+                self.dim,
+                FP8_BLOCK_SIZE,
+                row_hi=records.numel() // record,
+                row_stride=record,
+            )
+        else:
+            flat = records.reshape(-1, record)
+            # Tokens past the staged ones (graph padding) read zero rows, as above.
+            absent = (idx < 0) | (idx >= flat.shape[0])
+            flat = flat[idx.masked_fill(absent, 0)]
+            rows = flat[..., : self.dim].view(torch.float8_e4m3fn).float()
+            scales = flat[..., self.dim :].view(torch.float8_e8m0fnu).float()
+            values = rows.unflatten(-1, (-1, FP8_BLOCK_SIZE)) * scales.unsqueeze(-1)
+            out = values.flatten(-2).to(torch.bfloat16)
+            out = out.masked_fill(absent.unsqueeze(-1), 0)
+        if self.tp_size > 1:
+            out = self._reduce_owned_rows(out)
+        return out
+
     @property
     def _shared(self) -> bool:
-        return self.host_table is not None and self.host_table.layout == "shared"
+        return (
+            self.host_table is not None
+            and self.host_table.replication == EngramReplication.PER_NODE
+        )
 
     @property
     def shared_host_table_without_ats(self) -> bool:
@@ -1082,6 +1183,15 @@ class EngramEmbedding(nn.Module):
         rows = slice(self.row_start, self.row_start + self.rows)
         if self._shared:
             param.data[rows].copy_(loaded_weight[rows])
+        elif self.private:
+            # The records interleave rows and scales, so the destination is strided:
+            # a whole-shard copy would stage a shard-sized contiguous host buffer.
+            step = 1 << 20
+            for lo in range(0, self.rows, step):
+                hi = min(lo + step, self.rows)
+                param.data[lo:hi].copy_(
+                    loaded_weight[self.row_start + lo : self.row_start + hi]
+                )
         else:
             param.data.copy_(loaded_weight[rows])
         if self.host_table is not None:
@@ -1378,6 +1488,17 @@ class Engram(nn.Module):
     ) -> torch.Tensor:
         """The rows the scheduler staged for this batch, else the table lookup."""
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
+        if self.embed.private:
+            # The scheduler stages extend rows per batch, so only an eager forward
+            # or a breakable graph's eager segment can read them.
+            assert not (
+                hash_ids.is_cuda
+                and torch.cuda.is_current_stream_capturing()
+                and forward_batch is not None
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and not is_in_breakable_cuda_graph()
+            ), "cpu_private engram tables need the breakable (or no) prefill graph"
+            return self.embed.private_lookup(hash_ids, self.layer_hash_index, staged)
         if staged is not None:
             return self.embed.dequant_staged(
                 *staged[self.layer_hash_index], hash_ids.shape

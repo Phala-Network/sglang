@@ -220,7 +220,6 @@ def _cuda_host_unregister_ranges(
 
 
 def _cuda_host_unregister(buffer: torch.Tensor) -> None:
-    cudart = torch.cuda.cudart()
     registered_ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
     if registered_ranges is None:
         # Compatibility for buffers registered before range metadata was added.
@@ -231,7 +230,7 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
         return
 
     remaining_ranges = _cuda_host_unregister_ranges(
-        cudart, registered_ranges, operation="host-pool destroy"
+        torch.cuda.cudart(), registered_ranges, operation="host-pool destroy"
     )
     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
 
@@ -362,6 +361,8 @@ def alloc_with_pin_memory(
     Allocate tensor using PyTorch's built-in pin_memory flag.
     """
     buffer = torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
+    # PyTorch owns this allocation. There are no manual registrations to undo.
+    setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
     return buffer
 
 
@@ -458,3 +459,5 @@ ALLOC_MEMORY_FUNCS = defaultdict(
         "xpu": alloc_with_pin_memory_xpu,
     },
 )
+if envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.get():
+    ALLOC_MEMORY_FUNCS["cuda"] = alloc_with_pin_memory

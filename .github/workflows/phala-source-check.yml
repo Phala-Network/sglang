@@ -23,6 +23,7 @@ jobs:
       - &checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
       - &upstream
@@ -44,7 +45,7 @@ jobs:
   release:
     if: >-
       github.repository == 'Phala-Network/sglang' && github.repository_id == '1324822097' &&
-      github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.0-phala-deepseek-v4.1-tp2-r1' &&
+      github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.0-phala-deepseek-v4.1-tp2-r2' &&
       !github.event.release.draft && !github.event.release.prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 105

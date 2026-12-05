@@ -17,12 +17,16 @@ pr=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pul
     select(length == 1) | .[0]')
 number=$(jq -r '.number' <<<"$pr")
 head=$(jq -er '.head.sha' <<<"$pr")
+branch=$(jq -er '.head.ref' <<<"$pr")
+# A merged PR's run can have an empty pull_requests array. The immutable
+# source tree is the input to qualification and must also be the tagged tree.
+[[ $(git rev-parse "$head^{tree}") == $(git rev-parse "$GITHUB_SHA^{tree}") ]]
 gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/phala-source-check.yml/runs" \
   -f event=pull_request -f head_sha="$head" -f per_page=100 |
-  jq -e --arg head "$head" --argjson pr "$number" --arg repo "$GITHUB_REPOSITORY" '
-    any(.workflow_runs[]; .head_sha == $head and .conclusion == "success" and
-        .path == ".github/workflows/phala-source-check.yml" and .head_repository.full_name == $repo and
-        any(.pull_requests[]; .number == $pr))' >/dev/null
+  jq -e --arg head "$head" --arg branch "$branch" --arg repo "$GITHUB_REPOSITORY" '
+    any(.workflow_runs[]; .event == "pull_request" and .head_sha == $head and
+        .head_branch == $branch and .head_repository.full_name == $repo and
+        .path == ".github/workflows/phala-source-check.yml" and .conclusion == "success")' >/dev/null
 decision=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json reviewDecision --jq '.reviewDecision // ""')
 case "$decision" in
   ''|APPROVED) ;;

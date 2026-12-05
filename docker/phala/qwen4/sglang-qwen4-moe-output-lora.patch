@@ -1,0 +1,146 @@
+diff --git a/python/sglang/srt/arg_groups/fields/lora.py b/python/sglang/srt/arg_groups/fields/lora.py
+index 4be6bd8a3..a075831e6 100644
+--- a/python/sglang/srt/arg_groups/fields/lora.py
++++ b/python/sglang/srt/arg_groups/fields/lora.py
+@@ -24,6 +24,7 @@ SUPPORTED_LORA_TARGET_MODULES = [
+     "k_proj",
+     "v_proj",
+     "o_proj",
++    "out_proj",
+     "q_a_proj",
+     "kv_a_proj_with_mqa",
+     "q_b_proj",
+@@ -35,6 +36,7 @@ SUPPORTED_LORA_TARGET_MODULES = [
+     "self_attn.gate_proj",
+     "up_proj",
+     "down_proj",
++    "ffn_out",
+     "qkv_proj",
+     "gate_up_proj",
+     "embed_tokens",
+diff --git a/python/sglang/srt/lora/layers.py b/python/sglang/srt/lora/layers.py
+index 72527bf5f..f4fc4a0ab 100644
+--- a/python/sglang/srt/lora/layers.py
++++ b/python/sglang/srt/lora/layers.py
+@@ -1006,6 +1006,48 @@ class ReplicatedLinearWithLoRA(BaseLayerWithLoRA):
+         return B
+ 
+ 
++class IdentityWithLoRA(BaseLayerWithLoRA):
++    """Apply a replicated LoRA delta to the producer's output buffer."""
++
++    def set_lora_info(self, A_buffer: torch.Tensor, B_buffer: torch.Tensor):
++        self.lora_a, self.lora_b = A_buffer, B_buffer
++        self.lora_offsets = (0, B_buffer.shape[-2])
++        self._output_offset_cpu = torch.tensor(
++            self.lora_offsets, dtype=torch.int32, device="cpu"
++        )
++        self._output_offset = self._output_offset_cpu.to(B_buffer.device)
++        self.set_lora = True
++
++    def apply_lora(self, base_output: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
++        lora_a_output = self.lora_backend.run_lora_a_sgemm(x, self.lora_a)
++        return self.lora_backend.run_lora_b_sgemm(
++            x=lora_a_output,
++            weights=self.lora_b,
++            output_offset=self._output_offset,
++            output_offset_cpu=self._output_offset_cpu,
++            base_output=base_output,
++        )
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        if not self.lora_active:
++            return x
++        return self.lora_backend.forward_with_base(
++            self,
++            x,
++            lambda: x,
++            self.lora_a,
++            self.lora_b,
++            self._output_offset,
++            self.lora_offsets,
++        )
++
++    def slice_lora_a_weights(self, A: torch.Tensor):
++        return A
++
++    def slice_lora_b_weights(self, B: torch.Tensor):
++        return B
++
++
+ class FusedMoEWithLoRA(BaseLayerWithLoRA):
+     """
+     Wrapper around FusedMoE that integrates LoRA into the MoE computation.
+@@ -1443,6 +1485,7 @@ def get_lora_layer(
+         ParallelLMHead: ParallelLMHeadWithLoRA,
+         VocabParallelEmbedding: VocabParallelEmbeddingWithLoRA,
+         ReplicatedLinear: ReplicatedLinearWithLoRA,
++        nn.Identity: IdentityWithLoRA,
+         QKVParallelLinear: QKVParallelLinearWithLoRA,
+         MergedColumnParallelLinear: MergedColumnParallelLinearWithLoRA,
+         ColumnParallelLinear: ColumnParallelLinearWithLoRA,
+diff --git a/python/sglang/srt/lora/utils.py b/python/sglang/srt/lora/utils.py
+index 72184469d..03600c2cb 100644
+--- a/python/sglang/srt/lora/utils.py
++++ b/python/sglang/srt/lora/utils.py
+@@ -417,6 +417,7 @@ REPLICATED_LINEAR_LORA_NAMES = [
+     "fused_qkv_a_proj_with_mqa",
+     "fc1_latent_proj",
+     "fc2_latent_proj",
++    "ffn_out",
+     *DSA_INDEXER_LORA_NAMES,
+ ]
+ # Attention-projection LoRA modules shard on the attention-TP group, which
+@@ -453,6 +454,7 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
+         "up_proj",
+         "gate_up_proj",
+         "down_proj",
++        "ffn_out",
+         "fc1_latent_proj",
+         "fc2_latent_proj",
+         "embed_tokens",
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index ddb7548c6..c33779f3c 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1813,6 +1813,7 @@ class Qwen4ExpLayerExtensionMixin:
+     ) -> None:
+         self.hc_count = config.hc_count
+         self.hidden_size = config.hidden_size
++        self.ffn_out = nn.Identity()
+         self.ple = None
+         self._ple_forward_batch = None
+         self._ple_batch = None
+@@ -2032,7 +2033,9 @@ class Qwen4ExpLayerExtensionMixin:
+                     )
+             else:
+                 hidden_states = self.mlp(hidden_states)
+-        return ffn_exit.finish(hidden_states)
++        # The routed and shared experts are combined here. A remaining TP sum
++        # commutes with the replicated linear transform.
++        return ffn_exit.finish(self.ffn_out(hidden_states))
+ 
+ 
+ class Qwen4ExpLinearDecoderLayer(
+@@ -2329,6 +2332,12 @@ ALL_DECODER_LAYER_TYPES = {
+ 
+ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+     decoder_layer_types = ALL_DECODER_LAYER_TYPES
++    supported_lora_modules = [*Qwen3_5ForCausalLM.supported_lora_modules, "ffn_out"]
++
++    def get_hidden_dim(self, module_name: str, layer_idx: int):
++        if module_name == "ffn_out":
++            return self.hidden_size, self.hidden_size
++        return super().get_hidden_dim(module_name, layer_idx)
+ 
+     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
+         if not self.pp_group.is_first_rank:
+@@ -2569,7 +2578,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
+     hf_to_sglang_mapper = None
+-    supported_lora_modules = Qwen3_5ForCausalLM.supported_lora_modules
++    supported_lora_modules = Qwen4ExpModel.supported_lora_modules
+ 
+     def get_hidden_dim(self, module_name: str, layer_idx: int):
+         # LoRA buffer dims from the text model (o_proj, out_proj, shared-expert

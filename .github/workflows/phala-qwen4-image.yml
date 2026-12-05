@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   release-qwen4:
-    if: github.ref == 'refs/tags/phala-qwen4-lora-1'
+    if: github.ref == 'refs/tags/phala-qwen4-lora-2'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -22,7 +22,7 @@ jobs:
       attestations: write
     env:
       BASE_IMAGE: lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd
-      IMAGE: ghcr.io/phala-network/sglang:phala-qwen4-lora-1
+      IMAGE: ghcr.io/phala-network/sglang:phala-qwen4-lora-2
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -45,23 +45,43 @@ jobs:
           docker pull "$BASE_IMAGE"
           docker build --pull=false --network=none --file docker/phala/qwen4/Dockerfile \
             --build-arg "RECIPE_REVISION=$GITHUB_SHA" --iidfile "$RUNNER_TEMP/image-id" --tag "$IMAGE" .
-      - name: Verify the installed source and CLI
+      - name: Verify the installed source, CLI and CPU LoRA behavior
         run: |
           set -euo pipefail
           image_id=$(cat "$RUNNER_TEMP/image-id")
           run=(docker run --rm --pull=never --network=none --env NVIDIA_VISIBLE_DEVICES=none)
+          args=(--model-path dummy --enable-lora --lora-backend triton_v2
+                --max-lora-rank 1 --lora-target-modules o_proj out_proj ffn_out)
           "${run[@]}" --entrypoint hf "$image_id" download --help >/dev/null
           "${run[@]}" --entrypoint sglang "$image_id" serve --help >/dev/null
-          "${run[@]}" -i --entrypoint python "$image_id" - <<'PY'
+          "${run[@]}" --entrypoint sglang "$image_id" serve --model-type llm --dry-run "${args[@]}"
+          "${run[@]}" -i --entrypoint python "$image_id" - "${args[@]}" <<'PY'
+          import sys
           from hashlib import sha256
           from importlib.util import find_spec
           from pathlib import Path
 
-          path = Path(find_spec("sglang").origin).parent / "srt/models/qwen4_exp.py"
-          source = path.read_bytes()
-          assert sha256(source).hexdigest() == "0da1b9bbe3bee80660d0779cabf8165c6c265901e3b6e94d9849b45d23b520b2"
-          compile(source, str(path), "exec")
+          from sglang.srt.server_args import prepare_server_args
+
+          root = Path(find_spec("sglang").origin).parent / "srt"
+          hashes = {
+              "arg_groups/fields/lora.py": "686dedad2177f7636b97d0b1cf00cc37e83edbe7053a9e7e516c6fad1fba0280",
+              "lora/layers.py": "f1ffeaa1191d6638b3784bd01cf6892c2097bebf5d409881c52e7d3462db8177",
+              "lora/utils.py": "2e1a5d4c6fb76eaa424ff89bca61cd183a78dccb0bb55d2887aa8f3569f2c769",
+              "models/qwen4_exp.py": "cd336018061ec5b0813f4dedf4a0f224021d9ff2c49afc6500fe493ed873faa1",
+          }
+          for name, expected in hashes.items():
+              path = root / name
+              source = path.read_bytes()
+              assert sha256(source).hexdigest() == expected, f"Unexpected content in {path}"
+              compile(source, str(path), "exec")
+
+          args = prepare_server_args(sys.argv[1:])
+          assert set(args.lora_target_modules) == {"o_proj", "out_proj", "ffn_out"}
+          assert args.lora_backend == "triton_v2"
+          assert args.moe_runner_backend == "auto"
           PY
+          "${run[@]}" -i --entrypoint python "$image_id" - -v < test/manual/lora/test_qwen4_ffn_out_lora.py
       - name: Publish and verify the same image
         id: publish
         env:

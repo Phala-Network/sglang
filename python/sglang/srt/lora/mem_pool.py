@@ -259,7 +259,9 @@ class LoRAMemoryPool:
                 return False
             if config.lora_added_tokens_size > self.lora_added_tokens_size:
                 return False
-            target_module_names = get_normalized_target_modules(config.target_modules)
+            target_module_names = get_normalized_target_modules(
+                config.target_modules, self.base_model
+            )
             if "all" in target_module_names:
                 return True
             return target_module_names.issubset(self.target_modules)
@@ -373,7 +375,12 @@ class LoRAMemoryPool:
         # commit to allocating 4D per-expert LoRA buffers.
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
-        return any(isinstance(m, FusedMoE) for m in base_model.modules())
+        should_apply = getattr(base_model, "should_apply_lora", None)
+        return any(
+            isinstance(unwrap_lora_layer(module), FusedMoE)
+            and (should_apply is None or should_apply(name))
+            for name, module in base_model.named_modules()
+        )
 
     def _get_num_local_experts(self, base_model: torch.nn.Module) -> int:
         """Resident factor count; new MoE LoRA providers use EP-local factors."""

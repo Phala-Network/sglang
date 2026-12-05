@@ -32,7 +32,7 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -184,6 +184,7 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
 )
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.tokenizer_manager import (
+    RequestDisconnected,
     ServerStatus,
     TokenizerManager,
     get_tokenizer_worker_class,
@@ -812,35 +813,54 @@ async def health_generate(request: Request) -> Response:
             rid=rid, input_ids=[0], sampling_params=sampling_params, log_metrics=False
         )
 
+    manager = _global_state.tokenizer_manager
+
     async def gen():
-        async for _ in _global_state.tokenizer_manager.generate_request(gri, request):
-            break
+        try:
+            async with aclosing(manager.generate_request(gri, request)) as responses:
+                async for _ in responses:
+                    break
+        except RequestDisconnected:
+            logger.debug("Health probe %s disconnected", rid)
 
     task = asyncio.create_task(gen())
-
-    # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
     tic = time.time()
-    while time.time() < tic + HEALTH_CHECK_TIMEOUT:
-        await asyncio.sleep(1)
-        if _global_state.tokenizer_manager.last_receive_tstamp > tic:
-            task.cancel()
-            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
-            return Response(status_code=200)
+    try:
+        while time.time() < tic + HEALTH_CHECK_TIMEOUT:
+            await asyncio.sleep(1)
+            if task.done():
+                task.result()
+            # Any scheduler heartbeat suffices, even while the probe is queued.
+            if manager.last_receive_tstamp > tic:
+                manager.server_status = ServerStatus.Up
+                return Response(status_code=200)
 
-    task.cancel()
-    tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
-    last_receive_time = time.strftime(
-        "%H:%M:%S", time.localtime(_global_state.tokenizer_manager.last_receive_tstamp)
-    )
-    logger.error(
-        f"Health check failed. Server couldn't get a response from detokenizer for last "
-        f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
-        f"last_heartbeat time: {last_receive_time}"
-    )
-    _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
-    _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
-    return Response(status_code=503)
+        tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
+        last_receive_time = time.strftime(
+            "%H:%M:%S", time.localtime(manager.last_receive_tstamp)
+        )
+        logger.error(
+            f"Health check failed. Server couldn't get a response from detokenizer for last "
+            f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
+            f"last_heartbeat time: {last_receive_time}"
+        )
+        manager.server_status = ServerStatus.UnHealthy
+        return Response(status_code=503)
+    finally:
+        if not task.done():
+            task.cancel()
+        try:
+            await asyncio.gather(task, return_exceptions=True)
+            if not task.cancelled():
+                task.result()  # A failure while closing is also an engine fault.
+        finally:
+            # Completed requests already removed their state. In multi-worker mode
+            # abort_request would broadcast even for a RID the worker no longer owns.
+            if rid in manager.rid_to_state:
+                try:
+                    manager.abort_request(rid)
+                finally:
+                    manager.rid_to_state.pop(rid, None)
 
 
 @app.get("/get_model_info")

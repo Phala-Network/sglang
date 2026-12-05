@@ -814,7 +814,9 @@ class LoRAManager:
             )
             target_modules = self.target_modules
         elif target_modules:
-            self.target_modules = get_normalized_target_modules(target_modules)
+            self.target_modules = get_normalized_target_modules(
+                target_modules, self.base_model
+            )
         else:
             self.target_modules = set()
 
@@ -858,7 +860,7 @@ class LoRAManager:
                 )
 
             adapter_target_modules = get_normalized_target_modules(
-                config.target_modules
+                config.target_modules, self.base_model
             )
 
             if target_modules is not None:
@@ -1054,6 +1056,7 @@ class LoRAManager:
 
         self.embed_tokens_module: Optional[BaseLayerWithLoRA] = None
         self.lm_head_module: Optional[BaseLayerWithLoRA] = None
+        grouped_modules = getattr(self.base_model, "grouped_lora_modules", ())
 
         # When tie_word_embeddings=True, lm_head is the same Python object as
         # embed_tokens. PyTorch's named_modules() deduplicates by object identity,
@@ -1159,6 +1162,14 @@ class LoRAManager:
                 layer_id = get_layer_id(module_name)
                 if layer_id is None:
                     continue
+                if (
+                    parts[-1] in grouped_modules
+                    and not self.lora_backend.supports_grouped_lora
+                ):
+                    raise ValueError(
+                        f"{module_name} is a grouped projection and requires "
+                        "--lora-backend triton"
+                    )
                 self.lora_modules[layer_id][module_name] = self.set_lora_module(
                     module_name, module
                 )

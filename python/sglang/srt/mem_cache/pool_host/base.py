@@ -147,7 +147,7 @@ def _hugetlb_supported(
     return (
         allocator is not None
         and device is not None
-        and device_uses_allocator(device)
+        and device_uses_allocator(device, allocator)
         and allocator.supports_hugetlb()
     )
 
@@ -545,8 +545,8 @@ class HostKVCache(abc.ABC):
 
         Large cudaHostRegister'd buffers are otherwise unpinned by the kernel
         during SIGKILL reclaim, which can stall teardown in uninterruptible
-        sleep for tens of seconds. Idempotent. (Only the host_register path
-        needs this; npu/musa pin_memory buffers are freed by torch.)
+        sleep for tens of seconds. Idempotent. PyTorch releases its own pinned
+        allocations when their last storage reference is dropped.
         """
         if getattr(self, "_destroyed", False):
             return

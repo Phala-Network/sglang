@@ -8,7 +8,8 @@ from typing import Any, Dict, Optional
 class EngramPlacement:
     GPU = "gpu"
     CPU = "cpu"
-    ALL = (GPU, CPU)
+    CPU_PRIVATE = "cpu_private"
+    ALL = (GPU, CPU, CPU_PRIVATE)
 
 
 class EngramReplication:
@@ -66,6 +67,15 @@ class EngramConfig:
                 f"--engram-config: invalid {', '.join(invalid)}; choices: {choices}"
             )
         config = cls(**raw)
+        if config.placement == EngramPlacement.CPU_PRIVATE:
+            if config.replication != EngramReplication.NONE:
+                raise ValueError(
+                    f"--engram-config: cpu_private cannot use replication {config.replication!r}."
+                )
+            if config.lookup not in (EngramLookup.AUTO, EngramLookup.ALL_REDUCE):
+                raise ValueError(
+                    f"--engram-config: cpu_private cannot use lookup {config.lookup!r}."
+                )
         if config.replication == EngramReplication.GROUP_SHARDS:
             if config.lookup not in (EngramLookup.AUTO, EngramLookup.PEER_READ):
                 raise ValueError(

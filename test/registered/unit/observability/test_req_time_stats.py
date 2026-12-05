@@ -41,6 +41,47 @@ def _meta_info(stats: rts.SchedulerReqTimeStats) -> dict:
     return _round_trip(stats.to_output_time_stats()).to_meta_info()
 
 
+class TestSchedulerRequestDiagnostics(CustomTestCase):
+    def test_watchdog_repr_and_unified_time_stats_exclude_payload(self):
+        from sglang.srt.managers.schedule_batch import Req, logger
+
+        req = Req.__new__(Req)
+        req.rid = "correlation-id"
+        req.origin_input_ids = [7654321, 7654322]
+        req.output_ids = [7654323]
+        req.grammar = req.sampling_params = "private-schema-marker"
+        req.bootstrap_room = None
+        req.cached_tokens = 1
+        req.prefill_attempt_count = 1
+        req.has_log_time_stats = False
+        req.time_stats = rts.SchedulerReqTimeStats(
+            disagg_mode=rts.DisaggregationMode.NULL
+        )
+
+        self.assertEqual(
+            repr([req]), "[Req(input_tokens=2, output_tokens=1, has_grammar=True)]"
+        )
+        with self.assertLogs(logger, level="INFO") as captured:
+            req.log_time_stats()
+            req.log_time_stats()
+        self.assertEqual(len(captured.records), 1)
+        message = captured.records[0].getMessage()
+        for field in (
+            "rid=correlation-id",
+            "input_len=2",
+            "cached_input_len=1",
+            "output_len=1",
+            "attempts=1",
+            "type=unified",
+            "queue_duration=",
+            "forward_duration=",
+            "entry_time=",
+        ):
+            self.assertIn(field, message)
+        for payload in ("7654321", "7654322", "7654323", "private-schema-marker"):
+            self.assertNotIn(payload, message)
+
+
 class TestOutputTimeStatsKeepUnsetStamps(CustomTestCase):
     def test_unset_stamp_stays_unset(self):
         stats = rts.SchedulerReqTimeStats(enable_metrics=True)

@@ -24,6 +24,8 @@ def _sgemm_lora_a_kernel(
     w_stride_2,
     output_stride_0,
     output_stride_1,
+    x_group_stride,
+    output_group_stride,
     # Information on sequence lengths,ranks and weight id
     seg_lens,
     seg_indptr,
@@ -32,6 +34,7 @@ def _sgemm_lora_a_kernel(
     sorted_token_ids,
     # Meta parameters
     SORTED_BY_ADAPTER: tl.constexpr,
+    GROUPED: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -77,6 +80,12 @@ def _sgemm_lora_a_kernel(
     pid_n = pid % num_pid_n
     if pid_s * BLOCK_S >= seg_len:
         return
+
+    if GROUPED:
+        # Groups share the adapter's A matrix and the token routing.
+        group = tl.program_id(2)
+        x += group * x_group_stride
+        output += group * output_group_stride
 
     # Create pointers for the first block of x and weights[batch_id]
     # The pointers will be advanced as we move in the K direction
@@ -124,20 +133,22 @@ def sgemm_lora_a_fwd(
     weights: torch.Tensor,
     batch_info: LoRABatchInfo,
     stack_num: int = 1,
+    *,
+    grouped: bool = False,
 ) -> torch.Tensor:
-    # x: (s, input_dim)
+    # x: (s, input_dim) or (s, groups, input_dim) for a grouped projection
     # weights: (num_lora, stack_num * r, input_dim)
-    # output: (s, stack_num * r)
+    # output: (*x.shape[:-1], stack_num * r)
     # stack_num: run_qkv_lora: 3, run_gate_up_lora: 2
     # when called by run_qkv_lora, the weights.shape[-2] will be 3 * r
     # input_dim is much larger than r
 
-    assert x.is_contiguous()
+    assert grouped or x.is_contiguous()
     assert weights.is_contiguous()
-    assert len(x.shape) == 2
+    assert x.ndim == (3 if grouped else 2)
     assert len(weights.shape) == 3
 
-    S = x.shape[0]
+    groups = x.shape[1] if grouped else 1
     R = weights.shape[-2]
     K = weights.shape[-1]
     assert x.shape[-1] == K
@@ -150,11 +161,12 @@ def sgemm_lora_a_fwd(
     grid = (
         triton.cdiv(batch_info.max_len, BLOCK_S) * triton.cdiv(R, BLOCK_R),
         batch_info.bs,
+        groups,
     )
 
     sorted_by_adapter = batch_info.permutation is not None
 
-    output = torch.empty((S, R), device=x.device, dtype=x.dtype)
+    output = torch.empty((*x.shape[:-1], R), device=x.device, dtype=x.dtype)
     _sgemm_lora_a_kernel[grid](
         x,
         weights,
@@ -163,18 +175,21 @@ def sgemm_lora_a_fwd(
         K,
         stack_num,
         x.stride(0),
-        x.stride(1),
+        x.stride(-1),
         weights.stride(0),
         weights.stride(1),
         weights.stride(2),
         output.stride(0),
-        output.stride(1),
+        output.stride(-1),
+        x.stride(1) if grouped else 0,
+        output.stride(1) if grouped else 0,
         batch_info.seg_lens,
         batch_info.seg_indptr,
         batch_info.weight_indices,
         batch_info.lora_ranks,
         batch_info.permutation,
         sorted_by_adapter,
+        grouped,
         BLOCK_S,
         BLOCK_R,
         BLOCK_K,

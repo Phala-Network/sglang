@@ -11,7 +11,9 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 import asyncio
 import base64
 import binascii
+import errno
 import io
+import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
@@ -77,19 +79,21 @@ class TestBadInputIsClientError(CustomTestCase):
         for media in (malformed_png, Image.open(io.BytesIO(malformed_png))):
             with self.subTest(media_type=type(media).__name__):
                 with self.assertRaisesRegex(
-                    ValueError, "Could not decode image"
+                    ValueError, "Could not load client image"
                 ) as ctx:
                     _StubProcessor._load_single_item(media, Modality.IMAGE)
-                self.assertIsInstance(ctx.exception.__cause__.__cause__, OSError)
+                self.assertIsInstance(ctx.exception.__context__.__cause__, OSError)
+                self.assertTrue(ctx.exception.__suppress_context__)
 
     def test_decompression_bomb_image(self):
         # 15000 x 15000 is above twice Image.MAX_IMAGE_PIXELS, so Pillow refuses it
         # in Image.open, before decoding; a 1-bit PNG of that size is about 27 KB.
         buf = io.BytesIO()
         Image.new("1", (15000, 15000)).save(buf, format="PNG")
-        with self.assertRaisesRegex(ValueError, "decompression bomb") as ctx:
+        with self.assertRaisesRegex(ValueError, "DecompressionBombError") as ctx:
             _StubProcessor._load_single_item(buf.getvalue(), Modality.IMAGE)
-        self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
+        self.assertIsInstance(ctx.exception.__context__, Image.DecompressionBombError)
+        self.assertTrue(ctx.exception.__suppress_context__)
 
     def test_undecodable_audio_bytes(self):
         # soundfile raises LibsndfileError, a RuntimeError -- not a ValueError.
@@ -124,10 +128,25 @@ class TestServerFaultStaysServerError(CustomTestCase):
     def test_image_source_os_error(self):
         with patch(
             "sglang.srt.multimodal.media_io.get_image_bytes",
-            side_effect=OSError("too many open files"),
+            side_effect=OSError(
+                errno.EMFILE, "too many open files", "private-image.png"
+            ),
         ):
-            with self.assertRaisesRegex(RuntimeError, "too many open files"):
-                _StubProcessor._load_single_item("file:///image.png", Modality.IMAGE)
+            with self.assertRaisesRegex(RuntimeError, f"errno={errno.EMFILE}") as ctx:
+                _StubProcessor._load_single_item(
+                    "file:///private-image.png", Modality.IMAGE
+                )
+        self.assertNotIn("private-image.png", str(ctx.exception))
+
+    def test_os_failure_during_pil_decode_stays_server_error(self):
+        image = Image.new("RGB", (1, 1))
+        with (
+            patch.object(
+                image, "load", side_effect=OSError(errno.ENOMEM, "allocation failed")
+            ),
+            self.assertRaisesRegex(RuntimeError, f"errno={errno.ENOMEM}"),
+        ):
+            _StubProcessor._load_single_item(image, Modality.IMAGE)
 
 
 class TestClientMediaExceptions(CustomTestCase):
@@ -146,6 +165,44 @@ class TestClientMediaExceptions(CustomTestCase):
 class _LoaderStub(_StubProcessor):
     async def process_mm_data_async(self, *args, **kwargs):
         raise NotImplementedError
+
+
+class TestImageFailurePrivacy(CustomTestCase):
+    def test_fetch_failure_keeps_signed_url_out_of_logs_and_error(self):
+        from sglang.srt.utils import logger
+
+        processor = object.__new__(_LoaderStub)
+        secret = "private-signature-sentinel"
+        url = f"https://media.example/image?signature={secret}"
+        response = requests.Response()
+        response.status_code = 403
+        fetch_error = requests.HTTPError(f"403 for {url}", response=response)
+        with (
+            ThreadPoolExecutor(max_workers=1) as processor.io_executor,
+            patch(
+                "sglang.srt.multimodal.media_io.get_mm_http_session",
+                return_value=_session_raising(fetch_error),
+            ),
+            self.assertLogs(logger, level="INFO") as logs,
+        ):
+            try:
+                asyncio.run(
+                    processor._load_media_lists(
+                        [url],
+                        None,
+                        None,
+                        audio_sample_rate=None,
+                        discard_alpha_channel=True,
+                    )
+                )
+            except ValueError:
+                error = traceback.format_exc()
+            else:
+                self.fail("the failed fetch must reject the request")
+        self.assertIn("HTTPError, status=403", error)
+        self.assertIn("index=0", "\n".join(logs.output))
+        self.assertNotIn(secret, error)
+        self.assertNotIn(secret, "\n".join(logs.output))
 
 
 class TestPlaceholderMismatchIsClientError(CustomTestCase):

@@ -31,6 +31,12 @@ Notes:
 - Besides configuring `--hicache-storage-backend` at startup, SGLang also supports **runtime attach/detach** of the HiCache storage backend (no restart required) via HTTP admin endpoints. See [Runtime Attach/Detach HiCache Storage Backend](./hicache_storage_runtime_attach_detach).
 - Hybrid Mamba/GDN/KDA models keep a second host pool for recurrent states next to host KV. It is sized from the device Mamba pool (by `--hicache-ratio`, or by the device-byte split of `--hicache-size`), so with a small `--max-mamba-cache-size` it holds far fewer states than host KV holds requests and fills first. When it is full, its LRU drops the oldest states, and a prefix whose KV is still on host cannot be matched again until a request recomputes it. Watch `sglang:hicache_host_mamba_used_states` against `sglang:hicache_host_mamba_total_states`, and raise the ratio if the pool runs full.
 
+### CUDA confidential computing
+
+Set `SGLANG_HICACHE_CUDA_HOST_ALLOC=1` before starting SGLang to allocate native CUDA HiCache host tensors with PyTorch. Keep PyTorch's `pinned_use_cuda_host_register` at its default (`False`) so pinned allocations use `cudaHostAlloc`. PyTorch manages their lifetime, including views held by in-flight transfers. This option uses ordinary host RAM. Storage-specific allocators such as `shm` continue to own their buffers.
+
+For a DeepSeek V4 L1/L2 deployment, leave `--hicache-storage-backend` unset. A smaller L2 can use `--hicache-host-memory-mode cache --hicache-ratio 0.25 --hicache-io-backend direct --hicache-mem-layout page_first_direct --hicache-write-policy write_through_selective`. An explicit ratio fixes the requested capacity. At startup, each rank takes a snapshot of its host memory share before any rank starts allocating host pools. V4 paged and state pools charge their mappings against the same share. Leave headroom for rounding in PyTorch's pinned allocator and for other workloads.
+
 ## Key Configurations with Storage Backends Enabled
 
 ### Host Pool Sizing

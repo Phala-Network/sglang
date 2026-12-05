@@ -868,7 +868,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 request,
                 finish_reason_type,
             )
-            if reasoning_text:
+            if reasoning_text and request.reasoning_exclude:
+                remaining_logprobs = None
+            elif reasoning_text:
                 usage = None
                 if continuous_usage_stats:
                     usage = UsageProcessor.calculate_token_usage(
@@ -894,11 +896,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 remaining_logprobs = None
 
             reasoning_parser = reasoning_parser_dict.get(index)
-            if reasoning_parser is not None and wire.ends_reasoning(
-                index,
-                reasoning_parser.detector,
-                reasoning_text,
-                finishing=finishing,
+            if (
+                reasoning_parser is not None
+                and not request.reasoning_exclude
+                and wire.ends_reasoning(
+                    index,
+                    reasoning_parser.detector,
+                    reasoning_text,
+                    finishing=finishing,
+                )
             ):
                 yield build_sse_content(
                     omit_null_reasoning=wire.omit_null_delta,
@@ -1023,6 +1029,9 @@ class OpenAIServingChat(OpenAIServingBase):
         """Validate that the input is valid."""
         if not request.messages:
             return "Messages cannot be empty."
+
+        if request.reasoning_exclude and not request.separate_reasoning:
+            return "Reasoning output exclusion requires separate_reasoning=true."
 
         if (
             request.chat_template_kwargs
@@ -2609,6 +2618,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             ""
                             if self.reasoning_parser == "k2_horizon"
                             and request.separate_reasoning
+                            and not request.reasoning_exclude
                             else None
                         ),
                     )
@@ -3046,7 +3056,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     # Only K2 templates replay empty reasoning; other parsers report None.
                     reasoning_content=(
                         reasoning_text
-                        if reasoning_text or self.reasoning_parser == "k2_horizon"
+                        if not request.reasoning_exclude
+                        and (reasoning_text or self.reasoning_parser == "k2_horizon")
                         else None
                     ),
                 ),

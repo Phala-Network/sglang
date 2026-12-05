@@ -3,6 +3,7 @@ import concurrent.futures
 from contextlib import contextmanager
 from typing import Any, List, Optional, Tuple
 
+import requests
 import torch
 
 from sglang.srt.multimodal.media_io import (
@@ -237,15 +238,23 @@ class MultimodalProcessorMixin:
                 return load_audio(data, audio_sample_rate)
 
         except CLIENT_MEDIA_EXCEPTIONS as e:
-            data_str = str(data)
-            if len(data_str) > 100:
-                data_str = data_str[:100] + "..."
-            raise ValueError(f"Error while loading data {data_str}: {e}") from e
+            # Both the source and fetch/decode errors may contain an entire data
+            # URI or a signed URL. Downstream handlers log and return this error.
+            cause = type(e).__name__
+            if isinstance(e, requests.HTTPError) and e.response is not None:
+                cause += f", status={e.response.status_code}"
+            raise ValueError(
+                f"Could not load client {modality.name.lower()} ({cause})"
+            ) from None
         except Exception as e:
-            data_str = str(data)
-            if len(data_str) > 100:
-                data_str = data_str[:100] + "..."
-            raise RuntimeError(f"Error while loading data {data_str}: {e}") from e
+            # Keep the failing loader's stack and OS error number for operators,
+            # without logging the input filename or exception arguments.
+            cause = type(e).__name__
+            if isinstance(e, OSError) and e.errno is not None:
+                cause += f", errno={e.errno}"
+            raise RuntimeError(
+                f"Failed to load {modality.name.lower()} ({cause})"
+            ).with_traceback(e.__traceback__) from None
 
     @staticmethod
     def _get_preprocessed_input_format(data):

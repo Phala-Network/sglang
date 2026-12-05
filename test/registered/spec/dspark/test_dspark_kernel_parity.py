@@ -107,14 +107,24 @@ def _case_build_out_tokens(tc):
     for cl_dtype in (torch.int32, torch.int64):
         # Bonus insertion swept through every position 0..gamma.
         cl = (torch.arange(bs, device=DEVICE) % (gamma + 1)).to(cl_dtype)
-        tc._parity(
+        draft_tokens = _ri(1, VOCAB, (bs, gamma))
+        pos = torch.arange(gamma + 1, device=DEVICE)[None, :]
+        draft_tokens.masked_fill_(pos[:, :gamma] >= cl[:, None], VOCAB + 10_000)
+        bonus = _ri(1, VOCAB, (bs,))
+        got, _ = tc._parity(
             dspark_verify_window.BuildOutTokens,
-            draft_tokens=_ri(0, VOCAB, (bs, gamma)),
+            draft_tokens=draft_tokens,
             correct_len=cl,
-            bonus=_ri(0, VOCAB, (bs,)),
+            bonus=bonus,
             verify_num_draft_tokens=gamma + 1,
             gamma=gamma,
         )
+        # Every slot can reach a vocab-sized lookup, including rejected positions.
+        tc.assertTrue(((got >= 0) & (got < VOCAB)).all().item())
+        tc.assertTrue((got[pos > cl[:, None]] == 0).all().item())
+        tc._eq(got.gather(1, cl.long()[:, None]).flatten(), bonus)
+        keep = pos[:, :gamma] < cl[:, None]
+        tc._eq(got[:, :gamma][keep], draft_tokens[keep])
 
 
 def _case_build_ragged_verify_window(tc):
@@ -148,9 +158,14 @@ def _case_cap_correct_len(tc):
     torch.manual_seed(6)
     bs, nd = 64, 6
     verify_lens = _ri(1, nd + 1, (bs,), torch.int32)
+    verify_lens[::2] = 0  # Padded graph rows still feed the bonus gather.
     for cl_dtype in (torch.int32, torch.int64):
         cl = (torch.arange(bs, device=DEVICE) % (nd + 1)).to(cl_dtype)
-        tc._parity(dspark_accept.CapCorrectLen, correct_len=cl, verify_lens=verify_lens)
+        (capped, trim), _ = tc._parity(
+            dspark_accept.CapCorrectLen, correct_len=cl, verify_lens=verify_lens
+        )
+        tc.assertTrue((capped[::2] == 0).all().item())
+        tc._eq(trim[::2], cl[::2])
 
 
 def _case_causal_swa_page_indices(tc):

@@ -50,6 +50,8 @@ Guidelines:
 
 For CUDA confidential computing with a native L2 host pool, set `SGLANG_HICACHE_CUDA_HOST_ALLOC=1` before starting SGLang. HiCache then requests pinned host memory from PyTorch. Use PyTorch's default `pinned_use_cuda_host_register=False` so its pinned allocator uses `cudaHostAlloc`. Leave `--hicache-storage-backend` unset for L1 and L2 only.
 
+DeepSeek V4 keeps an explicit `--hicache-ratio` unchanged. Before host pool construction, each rank takes its share of the available host memory. The V4 paged and state pools charge their tensor bytes against that share and raise a startup error if the next pool exceeds it. Leave additional headroom for PyTorch's pinned allocator and other processes.
+
 ### Memory Layout Optimization
 
 ```bash Command

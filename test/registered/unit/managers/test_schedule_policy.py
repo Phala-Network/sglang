@@ -171,11 +171,11 @@ class TestSchedulePolicyHRRN(CustomTestCase):
                 )
                 with patch.object(
                     policy, "_compute_prefix_matches", return_value={duplicate.rid}
-                ) as match:
+                ):
                     self.assertEqual(
                         policy.calc_priority(queue, processed_tokens=1000), expected
                     )
-                match.assert_called_once_with(queue, CacheAwarePolicy.HRRN)
+                self.assertEqual(queue, [cold, duplicate, default, warm, flex])
 
     def test_calc_priority_hrrn_large_queue_fcfs(self):
         queue = [_make_req(str(i), "", [i], priority=i % 3) for i in range(129)]

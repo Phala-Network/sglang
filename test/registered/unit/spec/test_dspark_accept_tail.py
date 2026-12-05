@@ -106,6 +106,13 @@ class TestAcceptTailParity(CustomTestCase):
             self.assertTrue(
                 torch.equal(got[field].cpu().long(), value.cpu().long()), field
             )
+        # A vocab lookup can consume the whole graph output, including its tail.
+        cols = torch.arange(STRIDE)[None, :]
+        expected = torch.zeros_like(graph.out_tokens)
+        accepted = cols[:, :-1] < graph.correct_len[:, None]
+        expected[:, :-1] = torch.where(accepted, draft_tokens, 0)
+        expected.scatter_(1, graph.correct_len[:, None], graph.bonus[:, None])
+        self.assertTrue(torch.equal(graph.out_tokens, expected))
         self.assertEqual(
             [site for site, _ in graph_sync.calls],
             [SpecTpSyncSite.DSPARK_ACCEPT_GRAPH] * 3,

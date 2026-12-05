@@ -19,6 +19,11 @@ RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-lora-hidden-dim.pat
 RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-moe-output-lora.patch,target=/tmp/s2.patch \
     set -eu; \
     cd /sgl-workspace/sglang; \
+    printf '%s\n' \
+        'dae52b4b8528a7632e6afd461dc0e428262c721beb013d2f9c41aec7bb3bb02d  python/sglang/srt/arg_groups/fields/lora.py' \
+        'b467ac56f560c6dbec312303f9114bb9ccc8d9ed43856d0e2647821b3a354508  python/sglang/srt/lora/layers.py' \
+        '260e850c35e87d63b1caac863325c01554670ededcc20db102b1421fa0e754c0  python/sglang/srt/lora/utils.py' \
+        | sha256sum -c -; \
     patch --batch --forward --fuzz=0 -p1 < /tmp/s2.patch; \
     printf '%s\n' \
         '686dedad2177f7636b97d0b1cf00cc37e83edbe7053a9e7e516c6fad1fba0280  python/sglang/srt/arg_groups/fields/lora.py' \

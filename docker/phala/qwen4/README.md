@@ -5,8 +5,8 @@ image. The base is
 `lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd`
 and reports engine revision `cd1dc2840977f9a39c731442f09fcee9cabd2225`.
 The image revision label identifies the recipe and patches. The Dockerfile
-applies both patches at build time with zero fuzz and checks the resulting
-source hashes.
+applies both patches at build time with zero fuzz and checks the source hashes
+before and after patching.
 
 S1 is the Qwen4 experiment's `sglang-qwen4-lora-hidden-dim.patch` from
 [phala-models-compose](https://github.com/Phala-Network/phala-models-compose/tree/cc14fb8/research/qwen4-35b-a3b-uncensored).
@@ -19,14 +19,16 @@ per-request dense LoRA backend. For the rank-1 edit, set
 attention factors and put `A = bᵀ` and `B = −αb` at each `ffn_out`.
 Keep the default MoE runner.
 
+The supported configuration is TP1 with DP attention and sequence parallelism
+(SP) disabled. TP > 1, DP attention, and SP remain untested.
+
 With router and shared-expert gate weights fixed for a given layer input,
 `I − αbbᵀ` distributes across the weighted expert sum. Applying it to the
 combined output gives the same edit in real arithmetic, with different
 floating-point rounding. At TP > 1 it also distributes across the rank-local
 partials. The pinned engine's Qwen4 gated residual boundaries do not install
 deferred MoE finalize, so the site receives a tensor. The separate TP4 fused
-decode path is gated off whenever LoRA is enabled. GPU qualification targets
-TP1.
+decode path is gated off whenever LoRA is enabled.
 
 Use the [Phala release procedure](../../../PHALA_REPOSITORY.md) and the
 [single-layer v0.5.23-2 precedent](https://github.com/Phala-Network/sglang/releases/tag/phala-v0.5.23-2).

@@ -204,6 +204,7 @@ class TestHandlerRequestSemantics(CustomTestCase):
         finish = {"type": "stop", "matched": eos}
         meta = dict(
             id="chat",
+            weight_version="default",
             prompt_tokens=4,
             reasoning_tokens=len(reasoning_ids),
             completion_tokens=len(ids),

@@ -1,22 +1,48 @@
 # Phala Qwen4 LoRA image
 
-`phala-qwen4-lora-1` layers the Qwen4 multimodal LoRA dimension fix (S1)
-over the upstream Qwen4 preview image. The base is
+`phala-qwen4-lora-2` layers LoRA patches over the upstream Qwen4 preview
+image. The base is
 `lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd`
 and reports engine revision `cd1dc2840977f9a39c731442f09fcee9cabd2225`.
-The image revision label identifies this recipe and the S1 patch. The Dockerfile
-checks both the input and resulting Qwen4 source bytes and applies S1 during
-the image build.
+The image revision label identifies the recipe and patches. The Dockerfile
+applies the patches at build time with zero fuzz and checks the source hashes
+before and after patching.
 
 S1 is the Qwen4 experiment's `sglang-qwen4-lora-hidden-dim.patch` from
 [phala-models-compose](https://github.com/Phala-Network/phala-models-compose/tree/cc14fb8/research/qwen4-35b-a3b-uncensored).
 It delegates LoRA module support and buffer dimensions to the Qwen text model.
 
+S2 adds `ffn_out` at the output of each decoder FFN, before the residual
+write-back. The identity site carries no base parameters and uses the existing
+per-request dense LoRA backend. For the rank-1 edit, set
+`target_modules` to `["o_proj", "out_proj", "ffn_out"]`, use the existing
+attention factors and put `A = bᵀ` and `B = −αb` at each `ffn_out`.
+Keep the default MoE runner.
+
+The supported configuration is TP1 with DP attention and sequence parallelism
+(SP) disabled. TP > 1, DP attention, and SP remain untested.
+
+With router and shared-expert gate weights fixed for a given layer input,
+`I − αbbᵀ` distributes across the weighted expert sum. Applying it to the
+combined output gives the same edit in real arithmetic, with different
+floating-point rounding. At TP > 1 it also distributes across the rank-local
+partials. The pinned engine's Qwen4 gated residual boundaries do not install
+deferred MoE finalize, so the site receives a tensor. The separate TP4 fused
+decode path is gated off whenever LoRA is enabled.
+
+When a base-only decode graph is recorded, adapter-free batches can replay it
+without preparing dense LoRA metadata. Routed-expert LoRA keeps preparing its
+metadata.
+
+Gated DeltaNet also keeps its fused input projection when LoRA targets
+other modules. A LoRA wrapper on either input projection selects the
+separate projections.
+
 Use the [Phala release procedure](../../../PHALA_REPOSITORY.md) and the
 [single-layer v0.5.23-2 precedent](https://github.com/Phala-Network/sglang/releases/tag/phala-v0.5.23-2).
 
 1. Merge the reviewed recipe, then create the immutable lightweight source tag
-   `phala-qwen4-lora-1` at that commit. Publish a GitHub Release with the source
+   `phala-qwen4-lora-2` at that commit. Publish a GitHub Release with the source
    inputs above.
 2. Dispatch `phala-qwen4-image.yml` at that tag. The job builds offline from the
    pinned base, checks the installed source and CLI, publishes to GHCR, and
@@ -24,5 +50,6 @@ Use the [Phala release procedure](../../../PHALA_REPOSITORY.md) and the
 3. Record the workflow run and resulting `tag@sha256` in the Release. Pin the
    exact digest in Compose and qualify it on the B300 canary.
 
-The workflow's checks run without a model or GPU. Decoder, adapter and ingress
+The workflow checks the installed sources, serve arguments and CPU LoRA
+behavior without a model or GPU. Decoder, adapter, throughput and ingress
 acceptance remain canary gates.

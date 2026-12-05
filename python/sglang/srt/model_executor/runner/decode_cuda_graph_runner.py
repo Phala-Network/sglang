@@ -376,6 +376,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.lora_manager.init_cuda_graph_batch_info(
                 max_bs_in_cuda_graph=self.max_bs,
                 num_tokens_per_req=self.captured_req_width,
+                nolora_graph=self.record_nolora_graph,
             )
 
         enable_mamba_track = (

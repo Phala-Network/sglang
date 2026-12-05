@@ -8,6 +8,8 @@ repos:
       - id: check-symlinks
       - id: destroyed-symlinks
       - id: trailing-whitespace
+        # Unified diffs use a space to mark blank context lines.
+        exclude: '^docker/phala/.*\.patch$'
       - id: end-of-file-fixer
       - id: check-yaml
         args: [--allow-multiple-documents]

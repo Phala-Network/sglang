@@ -47,6 +47,10 @@ from sglang.srt.lora.utils import (
 )
 from sglang.srt.managers.io_struct import LoRAUpdateOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_lora_variant,
+    get_is_capture_mode,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_lora,
@@ -100,6 +104,7 @@ class LoRAManager:
 
         self.eviction_policy = get_lora().lora_eviction_policy
         self.enable_dp_attention: bool = get_parallel().enable_dp_attention
+        self.nolora_decode_graph_reads_no_lora_batch = False
         self._experts_shared_outer_override: Optional[bool] = (
             get_lora().experts_shared_outer_loras
         )
@@ -124,7 +129,10 @@ class LoRAManager:
         )
 
     def init_cuda_graph_batch_info(
-        self, max_bs_in_cuda_graph: int, num_tokens_per_req: int
+        self,
+        max_bs_in_cuda_graph: int,
+        num_tokens_per_req: int,
+        nolora_graph: bool = False,
     ):
         """Phase 2 of LoRA CUDA graph init: dense LoRA batch metadata.
 
@@ -132,6 +140,11 @@ class LoRAManager:
         Phase 1 (MoE buffers) is handled earlier via init_cuda_graph_moe_buffers().
         """
         self.max_bs_in_cuda_graph = max_bs_in_cuda_graph
+        self.nolora_decode_graph_reads_no_lora_batch = (
+            nolora_graph
+            and not self.enable_dp_attention
+            and not self.lora_backend.is_moe_lora
+        )
         self.lora_backend.init_cuda_graph_batch_info(
             max_bs_in_cuda_graph=max_bs_in_cuda_graph,
             num_tokens_per_req=num_tokens_per_req,
@@ -456,20 +469,28 @@ class LoRAManager:
         # routing for their adapted forwards and want all-base batches to run
         # through the plain model path.  Clear any routing retained by the
         # preceding adapted forward before inspecting CUDA-graph metadata.
-        if self.lora_backend.skip_inactive_lora_batches and not any(
-            uid is not None for uid in forward_batch.lora_ids
+        has_active_lora = any(uid is not None for uid in forward_batch.lora_ids)
+        if not has_active_lora and self.lora_backend.skip_inactive_lora_batches:
+            self.reset_lora_batch()
+            return
+
+        use_cuda_graph = (
+            hasattr(self, "max_bs_in_cuda_graph")
+            and forward_batch.batch_size <= self.max_bs_in_cuda_graph
+            and forward_batch.forward_mode.is_cuda_graph()
+        )
+        # Capture the base-only graph without dense LoRA kernels. Prepare
+        # metadata for the adapter graph, even though capture uses empty IDs.
+        if (
+            not has_active_lora
+            and self.nolora_decode_graph_reads_no_lora_batch
+            and use_cuda_graph
+            and (not get_is_capture_mode() or get_capture_lora_variant() == "nolora")
         ):
             self.reset_lora_batch()
             return
 
-        # set up batch info shared by all lora modules
-        bs = forward_batch.batch_size
-
-        use_cuda_graph = (
-            hasattr(self, "max_bs_in_cuda_graph")
-            and bs <= self.max_bs_in_cuda_graph
-            and forward_batch.forward_mode.is_cuda_graph()
-        )
+        # Set up batch info shared by all LoRA modules.
         # Eligible extend batches refresh the static prefill batch info in
         # place so captured kernels read current values at replay.
         use_prefill_cuda_graph = not use_cuda_graph and self.can_use_prefill_cuda_graph(

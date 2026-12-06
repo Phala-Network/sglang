@@ -1,6 +1,6 @@
 # Phala Qwen4 LoRA image
 
-`phala-qwen4-lora-2` layers LoRA patches over the upstream Qwen4 preview
+`phala-qwen4-lora-3` layers LoRA patches over the upstream Qwen4 preview
 image. The base is
 `lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd`
 and reports engine revision `cd1dc2840977f9a39c731442f09fcee9cabd2225`.
@@ -34,6 +34,12 @@ When a base-only decode graph is recorded, adapter-free batches can replay it
 without preparing dense LoRA metadata. Routed-expert LoRA keeps preparing its
 metadata.
 
+Fix3 reuses the packed decode metadata and token mapping when batch size,
+adapter slots, ranks, scalings, and captured request width are unchanged. It
+rebinds the Python batch state on a hit and invalidates the cache after adapter
+slot, load, unload, or graph-buffer changes. Capture and attention-DP paths
+always prepare metadata.
+
 Gated DeltaNet also keeps its fused input projection when LoRA targets
 other modules. A LoRA wrapper on either input projection selects the
 separate projections.
@@ -42,7 +48,7 @@ Use the [Phala release procedure](../../../PHALA_REPOSITORY.md) and the
 [single-layer v0.5.23-2 precedent](https://github.com/Phala-Network/sglang/releases/tag/phala-v0.5.23-2).
 
 1. Merge the reviewed recipe, then create the immutable lightweight source tag
-   `phala-qwen4-lora-2` at that commit. Publish a GitHub Release with the source
+   `phala-qwen4-lora-3` at that commit. Publish a GitHub Release with the source
    inputs above.
 2. Dispatch `phala-qwen4-image.yml` at that tag. The job builds offline from the
    pinned base, checks the installed source and CLI, publishes to GHCR, and
@@ -53,3 +59,19 @@ Use the [Phala release procedure](../../../PHALA_REPOSITORY.md) and the
 The workflow checks the installed sources, serve arguments and CPU LoRA
 behavior without a model or GPU. Decoder, adapter, throughput and ingress
 acceptance remain canary gates.
+
+The release commands are run after the PR is merged at the merge commit.
+
+```bash
+repo=Phala-Network/sglang
+merge_sha=<merge-commit-sha>
+tag=phala-qwen4-lora-3
+git fetch origin main
+git tag "$tag" "$merge_sha"
+git push origin "$tag"
+gh release create "$tag" --repo "$repo" --title "$tag" --notes "Qwen4 LoRA decode metadata reuse"
+gh workflow run phala-qwen4-image.yml --repo "$repo" --ref "$tag"
+digest=sha256:<published-image-digest>
+gh attestation verify "oci://ghcr.io/phala-network/sglang@$digest" \
+  --repo "$repo" --source-ref "refs/tags/$tag"
+```

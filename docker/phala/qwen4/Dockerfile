@@ -4,7 +4,7 @@ FROM lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee9977
 ARG RECIPE_REVISION
 LABEL org.opencontainers.image.source="https://github.com/Phala-Network/sglang" \
       org.opencontainers.image.revision="$RECIPE_REVISION" \
-      org.opencontainers.image.version="phala-qwen4-lora-2" \
+      org.opencontainers.image.version="phala-qwen4-lora-3" \
       org.phala.upstream-engine.revision="cd1dc2840977f9a39c731442f09fcee9cabd2225"
 
 RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-lora-hidden-dim.patch,target=/tmp/s1.patch \
@@ -49,6 +49,24 @@ RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-nolora-decode-batch
         | sha256sum -c -; \
     rm -f python/sglang/srt/lora/__pycache__/lora_manager.*.pyc \
           python/sglang/srt/model_executor/runner/__pycache__/decode_cuda_graph_runner.*.pyc
+
+RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-lora-prep-reuse.patch,target=/tmp/lora-prep-reuse.patch \
+    set -eu; \
+    cd /sgl-workspace/sglang; \
+    printf '%s\n' \
+        'f576446924f64cddeddca6aaebd98039976b903886e6a8c9d9064498ea146dbf  python/sglang/srt/lora/backend/base_backend.py' \
+        '76e82e6e17013a7e0aec6f56cc92126882a0ccb998c9ab0bf465da9c77da2bd6  python/sglang/srt/lora/backend/triton_v2_backend.py' \
+        '26169952b2bd4d87f091489f142811cf568836ee622569cf7a296c6e67feb6da  python/sglang/srt/lora/lora_manager.py' \
+        | sha256sum -c -; \
+    patch --batch --forward --fuzz=0 -p1 < /tmp/lora-prep-reuse.patch; \
+    printf '%s\n' \
+        '85a56a18f3ecd5adde5d2ed3c990b56d0af49d2749b7000f622ea737fc25c7c3  python/sglang/srt/lora/backend/base_backend.py' \
+        '6b8694edcb242da52a3913ec80ca4f73428f74ca066b8f1f6cd3204da1d375d9  python/sglang/srt/lora/backend/triton_v2_backend.py' \
+        'd29305ace0ff2384dce585a5d2c0ca033070507f822ee97daeb7ff838f75b1c3  python/sglang/srt/lora/lora_manager.py' \
+        | sha256sum -c -; \
+    rm -f python/sglang/srt/lora/backend/__pycache__/base_backend.*.pyc \
+          python/sglang/srt/lora/backend/__pycache__/triton_v2_backend.*.pyc \
+          python/sglang/srt/lora/__pycache__/lora_manager.*.pyc
 
 RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-gdn-fused-in-proj.patch,target=/tmp/gdn-in-proj.patch \
     set -eu; \

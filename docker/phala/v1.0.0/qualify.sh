@@ -50,6 +50,7 @@ cpu_env=(-e SGLANG_USE_CPU_ENGINE=1 -e "LD_LIBRARY_PATH=/usr/local/cuda/compat${
   -v "$tmp/unc:/adapters/unc:ro" -i --entrypoint python "$image" - "$snapshot" <<'PY' | tee -a "$summary"
 from importlib.metadata import version
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import torch
 import sglang
@@ -59,7 +60,10 @@ from sglang.srt.arg_groups.engram_config import EngramConfig, EngramPlacement, c
 from sglang.srt.arg_groups.hicache_hook import handle_hicache, handle_hicache_ratio_default
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import collect_model_override_declarations, declare_resolution, validate_declarations
+from sglang.srt.environ import envs
+from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import _should_record_nolora_graph
 from sglang.srt.server_args import prepare_server_args
 from sglang.srt.speculative.dspark_components.dspark_config import checkpoint_bundles_dspark_draft
 from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS, HostTensorAllocator, device_uses_allocator
@@ -86,7 +90,7 @@ argv = [
     '--speculative-algorithm', 'DSPARK', '--speculative-dspark-block-size', '5', '--tokenizer-worker-num', '4',
     '--enable-dynamic-batch-tokenizer', '--enable-request-time-stats-logging', '--reasoning-parser', 'auto', '--tool-call-parser', 'auto',
     '--default-chat-template-kwargs', '{"thinking":true}', '--enable-strict-thinking', '--stream-response-default-include-usage',
-    '--limit-mm-data-per-request', '{"image":512}', '--media-url-max-file-size-mb', '32', '--enable-lora', '--lora-backend', 'triton',
+    '--limit-mm-data-per-request', '{"image":512}', '--media-url-max-file-size-mb', '32', '--enable-lora', '--lora-backend', 'triton_v2',
     '--lora-paths', 'unc=/adapters/unc', '--max-lora-rank', '45', '--max-loras-per-batch', '2', '--enable-metrics',
     '--enable-cache-report', '--uvicorn-access-log-exclude-prefixes', '/metrics', '/health', '/ready',
 ]
@@ -120,6 +124,12 @@ assert cfg.disable_priority_preemption and cfg.default_priority_value == 1
 assert (cfg.hicache_ratio, cfg.hicache_io_backend, cfg.hicache_mem_layout) == (0.25, 'direct', 'page_first_direct')
 adapter, = cfg.lora_paths
 assert adapter.lora_name == 'unc' and LoRAConfig(adapter.lora_path).r <= cfg.max_lora_rank
+assert cfg.lora_backend == 'triton_v2'
+runner = SimpleNamespace(lora_manager=SimpleNamespace(lora_backend=get_backend_from_name(cfg.lora_backend)))
+with envs.SGLANG_ENABLE_LORA_DUAL_GRAPH.override(False):
+    assert not _should_record_nolora_graph(runner)
+with envs.SGLANG_ENABLE_LORA_DUAL_GRAPH.override(True):
+    assert _should_record_nolora_graph(runner)
 print(f'Fast compose: checked all 48 options with ServerArgs.check_server_args() and locked V4.1/LoRA configs '
       f'in SGLang {version("sglang")} ({sglang.__file__}), '
       f'Python {sys.version.split()[0]} ({sys.executable}), torch {torch.__version__}, CUDA {torch.version.cuda}.')
@@ -128,7 +138,7 @@ PY
 unit=test/registered/unit
 cpu_files=(layers/test_engram_private.py layers/test_engram_history.py layers/test_engram_group_shards.py
            models/test_deepseek_v4_lora_targets.py models/test_deepseek_v41_cp_bounded_replay.py)
-files=("${cpu_files[@]}" lora/test_triton_decode_metadata_reuse.py
+files=("${cpu_files[@]}" lora/test_triton_decode_metadata_reuse.py lora/test_triton_v2_decode_metadata_reuse.py
        mem_cache/test_hicache_host_register.py mem_cache/test_hicache_auto_size.py
        spec/test_dspark_accept_tail.py speculative/test_dspark_engram_commit_in_graph.py
        mem_cache/unified_radix_cache/test_unified_radix_cache_core.py entrypoints/openai/test_protocol.py
@@ -146,7 +156,7 @@ printf '%s  %s\n' c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d59947
 tests=("${run[@]}" "${cpu_env[@]}" -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixtures/hub:ro"
        -e HF_HUB_CACHE=/fixtures/hub -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider)
 "${tests[@]}" "${cpu_files[@]}" \
-  lora/test_triton_decode_metadata_reuse.py \
+  lora/test_triton_decode_metadata_reuse.py lora/test_triton_v2_decode_metadata_reuse.py \
   managers/test_schedule_policy.py::TestSchedulePolicyHRRN \
   entrypoints/test_ready.py::TestHealthProbeCleanup \
   managers/test_tokenizer_manager_rid_cleanup.py::TestChatDisconnectAbort \

@@ -14,14 +14,18 @@ BASE = f"docker.io/lmsysorg/sglang@{BASE_DIGEST}"
 BASE_CONFIG = "sha256:e21b633654406e021e6c9af832ccd5a6b2b07ea083f2b1b1e11c3a59ccbf1b4d"
 TAG = "sglang-v1.0.0-phala-deepseek-v4.1-tp2-r4"
 QWEN_TAG = "sglang-v1.0.0-phala-qwen3.8-r1"
+QWEN4_TAG = "sglang-v1.0.0-phala-qwen4-r1"
 RECIPE = "docker/phala/v1.0.0"
 QWEN_RECIPE = "docker/phala/v1.0.0-qwen3.8"
+QWEN4_RECIPE = "docker/phala/v1.0.0-qwen4"
 HELPER = f"{RECIPE}/dsv41-models"
 ROOT = "/sgl-workspace/sglang"
 BUILD_FILES = {
     ".github/workflows/phala-source-check.yml",
     ".github/workflows/phala-v100-qwen38-image.yml",
+    ".github/workflows/phala-v100-qwen4-image.yml",
     *(f"{QWEN_RECIPE}/{p}" for p in ("build.sh", "qualify.sh", "README.md")),
+    *(f"{QWEN4_RECIPE}/{p}" for p in ("build.sh", "qualify.sh", "README.md")),
     *(f"{RECIPE}/{p}" for p in ("image.py", "qualify.sh", "review.sh", "promote.py")),
     *(
         f"{HELPER}/{p}"
@@ -71,8 +75,8 @@ def sources(revision, tag):
         if not (
             re.fullmatch(r"python/sglang/(?:[\w]+/)*[\w]+\.py", path)
             and status in {"A", "M"}
-            and mode == "100644"
-            and old_mode in {"000000", "100644"}
+            and mode in {"100644", "100755"}
+            and old_mode in {"000000", "100644", "100755"}
         ):
             raise ValueError(
                 f"Uncovered runtime/build diff {change} {path}. Extend the recipe first."
@@ -166,6 +170,7 @@ def verify(revision, tag, image, files):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qwen38", action="store_true")
+    parser.add_argument("--qwen4", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("base")
     commands.add_parser("context").add_argument("directory", type=Path)
@@ -175,7 +180,9 @@ if __name__ == "__main__":
         print(BASE)
     else:
         revision = git("rev-parse", "HEAD^{commit}").decode().strip()
-        tag = QWEN_TAG if args.qwen38 else TAG
+        if args.qwen38 and args.qwen4:
+            parser.error("--qwen38 and --qwen4 are mutually exclusive")
+        tag = QWEN4_TAG if args.qwen4 else QWEN_TAG if args.qwen38 else TAG
         files, caches = sources(revision, tag)
         if args.command == "context":
             context(revision, tag, args.directory, files, caches)

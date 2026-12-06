@@ -1,0 +1,93 @@
+name: Phala Qwen4 on SGLang v1.0.0
+
+on:
+  pull_request:
+    branches: ['codex/sglang-v1.0.0-maintenance']
+    paths:
+      - 'docker/phala/v1.0.0-qwen4/**'
+      - 'docker/phala/v1.0.0/image.py'
+      - 'docker/phala/v1.0.0/promote.py'
+      - '.github/workflows/phala-v100-qwen4-image.yml'
+  push:
+    tags: ['sglang-v1.0.0-phala-qwen4-r1']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phala-qwen4-v100-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - &space
+        name: Free space for the pinned linux/amd64 CUDA image
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost
+          df -h /var/lib/docker
+      - name: Build and qualify the installed image in Docker
+        run: bash docker/phala/v1.0.0-qwen4/build.sh
+
+  publish:
+    if: >-
+      github.repository == 'kingsleydon/sglang' &&
+      github.ref == 'refs/tags/sglang-v1.0.0-phala-qwen4-r1' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      PACKAGE: ghcr.io/kingsleydon/sglang
+      RECIPE: docker/phala/v1.0.0
+    steps:
+      - *checkout
+      - *space
+      - name: Build and push the image by digest
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          context=$(mktemp -d)
+          trap 'docker buildx rm phala-qwen4-builder; rm -rf "$context"' EXIT
+          python3 "$RECIPE/image.py" --qwen4 context "$context"
+          docker buildx create --name phala-qwen4-builder --driver docker-container --driver-opt image=moby/buildkit@sha256:72bda77240181301a0d5ee57d39fa58e4aabd7eff26f81bbf108088caf810f05
+          docker buildx build --builder phala-qwen4-builder --platform linux/amd64 --network none --provenance=false \
+            --build-arg "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" \
+            --output "type=image,name=$PACKAGE,push=true,push-by-digest=true,rewrite-timestamp=true" \
+            --metadata-file "$RUNNER_TEMP/qwen4-manifest.json" "$context"
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/qwen4-manifest.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "TEST_IMAGE=$PACKAGE@$digest" >> "$GITHUB_ENV"
+      - name: Qualify the exact candidate digest
+        run: bash docker/phala/v1.0.0-qwen4/build.sh "$TEST_IMAGE"
+      - name: Attest the qualified candidate digest
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-name: ghcr.io/kingsleydon/sglang
+          subject-digest: ${{ steps.build.outputs.digest }}
+      - name: Publish and read back the release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref=$(python3 "$RECIPE/promote.py" --qwen4 "${TEST_IMAGE##*@}")
+          docker pull --platform linux/amd64 "$ref"
+          test "$(docker image inspect --format '{{.Id}}' "$ref")" = "$(docker image inspect --format '{{.Id}}' "$TEST_IMAGE")"
+          printf 'Source %s and qualified image %s\n' "$GITHUB_SHA" "$ref" | tee -a "$GITHUB_STEP_SUMMARY"

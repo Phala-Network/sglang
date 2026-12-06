@@ -1016,6 +1016,48 @@ class ReplicatedLinearWithLoRA(BaseLayerWithLoRA):
         return B
 
 
+class IdentityWithLoRA(BaseLayerWithLoRA):
+    """Apply a replicated LoRA delta to the producer's output buffer."""
+
+    def set_lora_info(self, A_buffer: torch.Tensor, B_buffer: torch.Tensor):
+        self.lora_a, self.lora_b = A_buffer, B_buffer
+        self.lora_offsets = (0, B_buffer.shape[-2])
+        self._output_offset_cpu = torch.tensor(
+            self.lora_offsets, dtype=torch.int32, device="cpu"
+        )
+        self._output_offset = self._output_offset_cpu.to(B_buffer.device)
+        self.set_lora = True
+
+    def apply_lora(self, base_output: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        lora_a_output = self.lora_backend.run_lora_a_sgemm(x, self.lora_a)
+        return self.lora_backend.run_lora_b_sgemm(
+            x=lora_a_output,
+            weights=self.lora_b,
+            output_offset=self._output_offset,
+            output_offset_cpu=self._output_offset_cpu,
+            base_output=base_output,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.lora_active:
+            return x
+        return self.lora_backend.forward_with_base(
+            self,
+            x,
+            lambda: x,
+            self.lora_a,
+            self.lora_b,
+            self._output_offset,
+            self.lora_offsets,
+        )
+
+    def slice_lora_a_weights(self, A: torch.Tensor):
+        return A
+
+    def slice_lora_b_weights(self, B: torch.Tensor):
+        return B
+
+
 class FusedMoEWithLoRA(BaseLayerWithLoRA):
     """
     Wrapper around FusedMoE that integrates LoRA into the MoE computation.
@@ -1453,6 +1495,7 @@ def get_lora_layer(
         ParallelLMHead: ParallelLMHeadWithLoRA,
         VocabParallelEmbedding: VocabParallelEmbeddingWithLoRA,
         ReplicatedLinear: ReplicatedLinearWithLoRA,
+        nn.Identity: IdentityWithLoRA,
         QKVParallelLinear: QKVParallelLinearWithLoRA,
         MergedColumnParallelLinear: MergedColumnParallelLinearWithLoRA,
         ColumnParallelLinear: ColumnParallelLinearWithLoRA,

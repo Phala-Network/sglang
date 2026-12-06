@@ -107,6 +107,7 @@ from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -136,7 +137,6 @@ from sglang.srt.models.utils import (
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
-    get_lora,
     get_model,
     get_parallel,
     get_stream,
@@ -241,7 +241,15 @@ def _layer_fusions(config: Qwen3_5TextConfig, is_nextn: bool):
 def _qwen3_5_is_moe(config: Qwen3_5TextConfig) -> bool:
     """Whether the model's layers run sparse MoE blocks rather than dense MLPs:
     every layer of either kind alike."""
+    if config.model_type == "qwen4_exp_text":
+        return config.num_experts is not None
     return config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+
+
+def _qwen3_5_is_dense(config: Qwen3_5TextConfig) -> bool:
+    if config.model_type == "qwen4_exp_text":
+        return config.num_experts is None
+    return config.model_type == "qwen3_5_text"
 
 
 def _qwen3_5_stage_facts(
@@ -736,10 +744,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self.config.model_type not in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
         ):
             return
-        if get_lora().enable_lora or get_lora().lora_paths:
-            # LoRA wraps the individual Linear modules; the fused GEMM would
-            # bypass their adapters.
-            return
         if _use_aiter and not get_bool_env_var("SGLANG_QWEN35_PACKED_IN_PROJ", "True"):
             return
         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
@@ -844,8 +848,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         )
 
+    def _use_fused_in_proj(self) -> bool:
+        # LoRA wraps in_proj_qkvz / in_proj_ba after loading when an adapter
+        # targets them; the fused GEMM would bypass their adapters.
+        return self._fused_in_proj_weight is not None and not (
+            isinstance(self.in_proj_qkvz, BaseLayerWithLoRA)
+            or isinstance(self.in_proj_ba, BaseLayerWithLoRA)
+        )
+
     def _forward_input_proj(self, hidden_states: torch.Tensor):
-        if _use_aiter and self._fused_in_proj_weight is not None:
+        if _use_aiter and self._use_fused_in_proj():
             # Unquantized BF16 projections consume the bf16 side of the fused
             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
             # projections. Measured on MI355X the packed GEMM only pays off for
@@ -892,7 +904,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         if (
             not _use_aiter
-            and self._fused_in_proj_weight is not None
+            and self._use_fused_in_proj()
             and hidden_states.dtype == torch.bfloat16
             # Measured on cuBLAS above ~1k rows:
             # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.
@@ -1149,7 +1161,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
-        elif config.model_type == "qwen3_5_text":
+        elif _qwen3_5_is_dense(config):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -1363,7 +1375,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
 
         # Dense MLP for non-MoE variant
-        if config.model_type == "qwen3_5_text":
+        if _qwen3_5_is_dense(config):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -1742,14 +1754,14 @@ class Qwen3_5ForCausalLM(nn.Module):
         elif module_name == "gate_up_proj":
             # MoE: shared expert uses shared_expert_intermediate_size
             # Dense: regular MLP uses intermediate_size
-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+            is_moe = _qwen3_5_is_moe(config)
             if is_moe:
                 inter = config.shared_expert_intermediate_size
             else:
                 inter = config.intermediate_size
             return config.hidden_size, inter * 2
         elif module_name == "down_proj":
-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+            is_moe = _qwen3_5_is_moe(config)
             if is_moe:
                 inter = config.shared_expert_intermediate_size
             else:
@@ -3025,7 +3037,7 @@ def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
     if not _is_hip:
         return None
     text_config = getattr(hf_config, "text_config", hf_config)
-    if text_config.model_type not in _QWEN3_5_MOE_TEXT_MODEL_TYPES:
+    if not _qwen3_5_is_moe(text_config):
         return None
     if can_fuse_shared_expert(text_config, quant_config):
         return None

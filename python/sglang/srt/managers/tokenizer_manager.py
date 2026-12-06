@@ -31,7 +31,7 @@ import time
 import traceback
 from array import array
 from collections import deque
-from contextlib import nullcontext
+from contextlib import aclosing, nullcontext
 from datetime import datetime
 from enum import Enum
 from http import HTTPStatus
@@ -70,6 +70,7 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.request_disconnect import response_disconnect_watched
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -1029,15 +1030,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Normalize the request
         obj.normalize_batch_and_arguments()
         self._set_default_priority(obj)
-        if (
-            isinstance(obj, GenerateReqInput)
-            and obj.max_thinking_tokens is not None
-            and not get_serving().enable_strict_thinking
-        ):
-            raise ValueError(
-                "max_thinking_tokens requires the server to be launched with "
-                "--enable-strict-thinking"
-            )
+        if isinstance(obj, GenerateReqInput):
+            minimum, maximum = obj.min_thinking_tokens, obj.max_thinking_tokens
+            if minimum is not None or maximum is not None:
+                if not get_serving().enable_strict_thinking:
+                    raise ValueError(
+                        "thinking token bounds require --enable-strict-thinking"
+                    )
+                for name, bound in (
+                    ("min_thinking_tokens", minimum),
+                    ("max_thinking_tokens", maximum),
+                ):
+                    if bound is not None and (type(bound) is not int or bound < 0):
+                        raise ValueError(f"{name} must be a nonnegative integer")
+                if minimum is not None and maximum is not None and minimum > maximum:
+                    raise ValueError(
+                        "min_thinking_tokens must not exceed max_thinking_tokens"
+                    )
 
         if isinstance(obj, GenerateReqInput) and obj.routed_dp_rank is not None:
             num_dp_ranks = self.elastic_worker_count
@@ -1079,12 +1088,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
                     await self._send_one_request(tokenized_obj)
-                    async for response in self._wait_one_response(obj, request):
-                        yield response
+                    responses = self._wait_one_response(obj, request)
                 else:
-                    async for response in self._handle_batch_request(
-                        obj, request, request_states
-                    ):
+                    responses = self._handle_batch_request(obj, request, request_states)
+                async with aclosing(responses):
+                    async for response in responses:
                         yield response
         except BaseException:
             # _init_req_state created a rid_to_state entry per (sub-)request up
@@ -1312,6 +1320,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             contains_mm_input or is_mossvl
         )
 
+        # Reject over-context text before downloading or decoding any media.
+        if (
+            should_run_mm_processor
+            and not self.allow_auto_truncate
+            and input_ids is not None
+        ):
+            self._validate_token_budget(obj, input_ids)
+
         if should_run_mm_processor:
             if obj.image_data is not None and not isinstance(obj.image_data, list):
                 obj.image_data = [obj.image_data]
@@ -1438,6 +1454,60 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             normalized.append(provided or embedded)
         obj.mm_content_hashes = normalized
 
+    def _validate_token_budget(
+        self, obj: Union[GenerateReqInput, EmbeddingReqInput], input_ids: List[int]
+    ) -> None:
+        _max_req_len = self.context_len
+        allow_auto_truncate = (
+            self.allow_auto_truncate
+            and getattr(self.model_config, "request_static_yarn_config", None) is None
+        )
+        input_token_num = len(input_ids) if input_ids is not None else 0
+        input_token_num += self.num_reserved_tokens
+
+        # Validate input length
+        if input_token_num >= self.context_len:
+            if allow_auto_truncate:
+                logger.warning(
+                    f"The input ({input_token_num} tokens) is longer than the "
+                    f"model's context length ({self.context_len} tokens). "
+                    "Truncating the input."
+                )
+                del input_ids[_max_req_len:]
+                input_token_num = len(input_ids)
+            else:
+                raise ValueError(
+                    f"The input ({input_token_num} tokens) is longer than the "
+                    f"model's context length ({self.context_len} tokens)."
+                )
+
+        # Validate total tokens (input + max_new_tokens)
+        max_new_tokens = obj.sampling_params.get("max_new_tokens")
+        if (
+            self.validate_total_tokens
+            and max_new_tokens is not None
+            and (max_new_tokens + input_token_num) > _max_req_len
+        ):
+            if allow_auto_truncate:
+                logger.warning(
+                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
+                    f"exceeds the model's context length ({self.context_len} tokens). "
+                    "Truncating max_new_tokens."
+                )
+                obj.sampling_params["max_new_tokens"] = max(
+                    0, _max_req_len - input_token_num
+                )
+            else:
+                total_tokens = max_new_tokens + input_token_num
+                error_msg = (
+                    f"Requested token count exceeds the model's maximum context length "
+                    f"of {self.context_len} tokens. You requested a total of {total_tokens} "
+                    f"tokens: {input_token_num} tokens from the input messages and "
+                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
+                    f"of tokens in the input messages or the completion to fit within the limit."
+                )
+                raise ValueError(error_msg)
+
     def _validate_one_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput], input_ids: List[int]
     ) -> None:
@@ -1464,52 +1534,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
-        _max_req_len = self.context_len
-        input_token_num = len(input_ids) if input_ids is not None else 0
-        input_token_num += self.num_reserved_tokens
-
-        # Validate input length
-        if input_token_num >= self.context_len:
-            if self.allow_auto_truncate:
-                logger.warning(
-                    f"The input ({input_token_num} tokens) is longer than the "
-                    f"model's context length ({self.context_len} tokens). "
-                    "Truncating the input."
-                )
-                del input_ids[_max_req_len:]
-                input_token_num = len(input_ids)
-            else:
-                raise ValueError(
-                    f"The input ({input_token_num} tokens) is longer than the "
-                    f"model's context length ({self.context_len} tokens)."
-                )
-
-        # Validate total tokens (input + max_new_tokens)
-        max_new_tokens = obj.sampling_params.get("max_new_tokens")
-        if (
-            self.validate_total_tokens
-            and max_new_tokens is not None
-            and (max_new_tokens + input_token_num) > _max_req_len
-        ):
-            if self.allow_auto_truncate:
-                logger.warning(
-                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
-                    f"exceeds the model's context length ({self.context_len} tokens). "
-                    "Truncating max_new_tokens."
-                )
-                obj.sampling_params["max_new_tokens"] = max(
-                    0, _max_req_len - input_token_num
-                )
-            else:
-                total_tokens = max_new_tokens + input_token_num
-                error_msg = (
-                    f"Requested token count exceeds the model's maximum context length "
-                    f"of {self.context_len} tokens. You requested a total of {total_tokens} "
-                    f"tokens: {input_token_num} tokens from the input messages and "
-                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
-                    f"of tokens in the input messages or the completion to fit within the limit."
-                )
-                raise ValueError(error_msg)
+        self._validate_token_budget(obj, input_ids)
 
         # Validate embedding requests
         if isinstance(obj, EmbeddingReqInput) and self.is_generation:
@@ -1755,10 +1780,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "inside sampling_params, not both"
                 )
             sampling_kwargs["watermark"] = obj.watermark
-        if isinstance(obj, GenerateReqInput) and obj.max_thinking_tokens is not None:
+        if isinstance(obj, GenerateReqInput) and (
+            obj.min_thinking_tokens is not None or obj.max_thinking_tokens is not None
+        ):
             sampling_kwargs = dict(sampling_kwargs)
             custom_params = dict(sampling_kwargs.get("custom_params") or {})
-            custom_params["thinking_budget"] = obj.max_thinking_tokens
+            if obj.min_thinking_tokens is not None:
+                custom_params["min_thinking_budget"] = obj.min_thinking_tokens
+            if obj.max_thinking_tokens is not None:
+                custom_params["thinking_budget"] = obj.max_thinking_tokens
             sampling_kwargs["custom_params"] = custom_params
         sampling_params = self.sampling_params_class(**sampling_kwargs)
         sampling_params.normalize(self.tokenizer)
@@ -1767,6 +1797,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Build return object
         if isinstance(obj, GenerateReqInput):
+            if (
+                getattr(self.model_config, "request_static_yarn_config", None)
+                is not None
+            ):
+                if obj.session_id is not None or obj.session_params:
+                    raise ValueError(
+                        "Request-static YaRN does not support session continuation"
+                    )
+                if (
+                    get_memory().enable_lmcache
+                    or get_disagg().disaggregation_mode != "null"
+                ):
+                    raise ValueError(
+                        "Request-static YaRN does not support LMCache or disaggregated serving"
+                    )
             session_params = (
                 SessionParams(**obj.session_params) if obj.session_params else None
             )
@@ -2262,6 +2307,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if (
                     request is not None
                     and not obj.background
+                    and not response_disconnect_watched(request)
                     and await request.is_disconnected()
                 ):
                     # Abort the request for disconnected requests (non-streaming, waiting queue)
@@ -2354,6 +2400,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if (
                 request is not None
                 and not obj.background
+                and not response_disconnect_watched(request)
                 and now >= next_disconnect_poll
             ):
                 next_disconnect_poll = now + _REQUEST_STATE_WAIT_TIMEOUT
@@ -3203,6 +3250,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ) -> None:
         """Accumulate metadata; subclasses may use finish_reason for terminal data."""
         for key, values in customized_info.items():
+            if key == "yarn_profile":
+                if values[index]:
+                    state.customized_info_accumulated[key] = values[index]
+                if key in state.customized_info_accumulated:
+                    meta_info[key] = state.customized_info_accumulated[key][0]
+                continue
             self._accumulate_request_meta_info(
                 meta_info,
                 state,

@@ -1264,12 +1264,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 model_runner.ngram_embedding_manager.prepare_for_verify(ret)
 
         if model_runner.model_config.model_is_mrope:
+            uniform_mrope = True
             if spec_mrope_positions is not None:
                 ret.mrope_positions = spec_mrope_positions
             elif (
                 extend_position_info is not None and extend_position_info[2] is not None
             ):
                 ret.mrope_positions = extend_position_info[2]
+                uniform_mrope = False
             elif (
                 ret.spec_info is not None
                 and getattr(ret.spec_info, "positions", None) is not None
@@ -1284,6 +1286,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 )
             else:
                 ret._compute_mrope_positions(model_runner, batch)
+                uniform_mrope = ret.forward_mode.is_decode()
+            if (
+                getattr(model_runner.model_config, "request_static_yarn_config", None)
+                is not None
+            ):
+                ret._apply_request_static_yarn_offsets(batch, uniform=uniform_mrope)
 
         # Init lora information
         if (
@@ -1566,6 +1574,41 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             verify_lens=None if ragged_layout is None else ragged_layout.verify_lens,
         )
         self.mrope_positions = (seq_positions + token_deltas).unsqueeze(0).repeat(3, 1)
+
+    def _apply_request_static_yarn_offsets(
+        self, batch: ScheduleBatch, *, uniform: bool
+    ):
+        """Select the model's rotary table while leaving KV positions unchanged."""
+        num_tokens = self.mrope_positions.shape[-1]
+        if not num_tokens:
+            return
+        profiles = [req.rope_profile for req in batch.reqs]
+        if any(profile is None for profile in profiles):
+            raise RuntimeError("Request-static YaRN profile missing at model forward")
+        offsets = torch.tensor(
+            [profile.offset for profile in profiles],
+            dtype=torch.int64,
+            device=self.mrope_positions.device,
+        )
+        if uniform:
+            layout = self.ragged_verify_layout
+            if layout is None and num_tokens % len(profiles):
+                raise RuntimeError(
+                    "Request-static YaRN speculative token layout is not uniform"
+                )
+            token_offsets = spec_mrope_token_deltas(
+                deltas=offsets,
+                num_tokens=num_tokens,
+                verify_lens=None if layout is None else layout.verify_lens,
+            )
+        else:
+            if sum(batch.extend_lens) != num_tokens:
+                raise RuntimeError("Request-static YaRN extend token layout mismatch")
+            repeats = torch.as_tensor(batch.extend_lens, device=offsets.device)
+            token_offsets = torch.repeat_interleave(
+                offsets, repeats, output_size=num_tokens
+            )
+        self.mrope_positions = self.mrope_positions + token_offsets.unsqueeze(0)
 
     def _expand_mrope_from_input(
         self,

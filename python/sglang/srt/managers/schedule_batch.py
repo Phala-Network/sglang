@@ -569,6 +569,7 @@ class Req(ReqDllmMixin):
             ) + lora_id  # lora_id is concatenated to the extra key
 
         self.extra_key = extra_key
+        self.rope_profile = None
         self.cache_salt = cache_salt or None
         self._user_cache_salt = self.cache_salt
         self.lora_id = lora_id
@@ -1435,6 +1436,8 @@ class Req(ReqDllmMixin):
         if self.finished_len is not None and self.finished_len > max_new_tokens:
             self.finished_reason = FINISH_LENGTH(length=max_new_tokens)
             self.finished_len = max_new_tokens
+        if self.finished_len is not None:
+            self.reasoning_tokens = min(self.reasoning_tokens, self.finished_len)
 
     def request_finish(self, reason: BaseFinishReason) -> None:
         """Finish with reason at the request's next commit."""
@@ -1490,6 +1493,7 @@ class Req(ReqDllmMixin):
                 length=self.sampling_params.max_new_tokens
             )
             self.finished_len = self.sampling_params.max_new_tokens
+            self.reasoning_tokens = min(self.reasoning_tokens, self.finished_len)
             return
 
         if self.grammar is not None and self.grammar.is_terminated():

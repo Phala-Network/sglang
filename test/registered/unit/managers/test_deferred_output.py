@@ -166,14 +166,14 @@ def test_abort_cancels_only_matching_held_responses(abort_all, rust_frontend):
     scheduler.mm_receiver = None
     scheduler.dllm_config = None
     scheduler.grammar_manager = Mock()
-    reqs = [_req("group-0"), _req("other")]
+    reqs = [_req("group_0"), _req("group_other")]
     completions = [Future(), Future()]
     if not abort_all:
         completions[0].set_running_or_notify_cancel()
     for req, completion in zip(reqs, completions):
         scheduler.defer_response(req, completion)
 
-    scheduler.abort_request(AbortReq(rid="group-", abort_all=abort_all))
+    scheduler.abort_request(AbortReq(rid="group", abort_all=abort_all))
     assert [completion.cancelled() for completion in completions] == [
         abort_all,
         abort_all,

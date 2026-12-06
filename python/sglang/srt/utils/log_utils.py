@@ -224,6 +224,8 @@ def rank0_log(msg: str):
 
 
 def configure_logger(server_args, prefix: str = ""):
+    from sglang.srt.utils.framework_log_privacy import configure_framework_log_privacy
+
     if SGLANG_LOGGING_CONFIG_PATH := os.getenv("SGLANG_LOGGING_CONFIG_PATH"):
         if not os.path.exists(SGLANG_LOGGING_CONFIG_PATH):
             raise Exception(
@@ -232,7 +234,7 @@ def configure_logger(server_args, prefix: str = ""):
             )
         with open(SGLANG_LOGGING_CONFIG_PATH, encoding="utf-8") as file:
             custom_config = orjson.loads(file.read())
-        logging.config.dictConfig(custom_config)
+        logging.config.dictConfig(configure_framework_log_privacy(custom_config))
         return
     maybe_ms = ".%(msecs)03d" if envs.SGLANG_LOG_MS.get() else ""
     format = f"[%(asctime)s{maybe_ms}{prefix}] %(message)s"
@@ -246,6 +248,7 @@ def configure_logger(server_args, prefix: str = ""):
     )
 
     configure_hf_hub_logger()
+    configure_framework_log_privacy()
 
     # Suppress noisy httpx/httpcore loggers in every process that calls
     # configure_logger (main, scheduler, detokenizer). Spawned subprocesses

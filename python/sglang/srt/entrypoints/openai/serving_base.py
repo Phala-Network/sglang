@@ -4,8 +4,10 @@ import asyncio
 import json
 import logging
 from abc import ABC, abstractmethod
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
+import anyio
 import orjson
 from fastapi import HTTPException, Request
 from fastapi.responses import ORJSONResponse, StreamingResponse
@@ -22,6 +24,38 @@ if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
+
+
+class GenerationStreamingResponse(StreamingResponse):
+    """Close owned generators even if ASGI send fails while they are at yield."""
+
+    def __init__(self, content, *, generation=None, **kwargs):
+        super().__init__(content, **kwargs)
+        self.generation = generation
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._close_generators()
+
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            # Release generation before Starlette runs delayed background tasks.
+            await self._close_generators()
+
+    async def _close_generators(self):
+        # Starlette may cancel the stream's AnyIO scope on disconnect.
+        # Shield awaited cleanup from that scope, then propagate cancellation.
+        with anyio.CancelScope(shield=True):
+            async with AsyncExitStack() as stack:
+                # Close events before generation, even if one close fails or
+                # streaming never starts (for example response.start fails).
+                if self.generation is not None:
+                    stack.push_async_callback(self.generation.aclose)
+                stack.push_async_callback(self.body_iterator.aclose)
 
 
 # Base class for specific endpoint handlers
@@ -134,9 +168,9 @@ class OpenAIServingBase(ABC):
                 status_code=400,
             )
         except Exception as e:
-            logger.exception(f"Error in request: {e}")
+            logger.error("OpenAI request failed (type=%s)", type(e).__name__)
             return self.create_error_response(
-                message=f"Internal server error: {str(e)}",
+                message="Internal server error",
                 err_type="InternalServerError",
                 status_code=500,
             )

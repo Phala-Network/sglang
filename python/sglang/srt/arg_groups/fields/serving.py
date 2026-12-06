@@ -154,7 +154,7 @@ class Serving(msgspec.Struct):
     # -------------------------------------------------------------------------
     api_key: A[
         Optional[str],
-        "Set API key of the server. It is also used in the OpenAI API compatible server.",
+        "Set the server API key. PIG_AUTH_FROM_TOKEN=1 loads both API keys from TOKEN.",
     ] = None
     admin_api_key: A[
         Optional[str],

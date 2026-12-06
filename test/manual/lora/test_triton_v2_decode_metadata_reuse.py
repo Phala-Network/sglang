@@ -59,13 +59,25 @@ class TestDecodeMetadataReuse(unittest.TestCase):
         self.backend.reset_batch_state()
         self.prepare()
         self.assertIs(self.backend.batch_info, decode)
+        self.assertEqual(self.backend.runner.num_tokens, 2)
+        self.assertEqual(
+            self.backend.runner.token_slots.data_ptr(), decode.token_slots.data_ptr()
+        )
         self.assert_writes(2)
 
-    def test_batch_size_and_indices_change_miss(self):
+    def test_batch_size_indices_ranks_scalings_and_width_change_miss(self):
         self.prepare()
         self.prepare(slots=(1, 0))
         self.prepare(slots=(1,))
-        self.assert_writes(3)
+        self.prepare(slots=(1,), ranks=(1, 2, 0))
+        self.prepare(slots=(1,), ranks=(1, 2, 0), scalings=(1.0, 2.0, 0.0))
+        self.assert_writes(5)
+        with self.assertRaisesRegex(ValueError, "does not match captured width"):
+            self.prepare(width=2)
+        self.backend.init_decode_cuda_graph_batch_info(4, 2)
+        self.prepare(width=2)
+        self.prepare(width=2)
+        self.assert_writes(6)
 
     def test_slot_notification_and_route_reset_invalidate(self):
         self.prepare()

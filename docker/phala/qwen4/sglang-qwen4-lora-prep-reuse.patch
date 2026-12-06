@@ -1,5 +1,5 @@
 --- a/python/sglang/srt/lora/backend/base_backend.py
-+++ b/sglang/srt/lora/backend/base_backend.py
++++ b/python/sglang/srt/lora/backend/base_backend.py
 @@ -95,6 +95,9 @@
          if self.lora_workspace is not None:
              self.lora_workspace.routes.clear()
@@ -11,7 +11,7 @@
          self,
          base_model: torch.nn.Module,
 --- a/python/sglang/srt/lora/backend/triton_v2_backend.py
-+++ b/sglang/srt/lora/backend/triton_v2_backend.py
++++ b/python/sglang/srt/lora/backend/triton_v2_backend.py
 @@ -22,6 +22,8 @@
  )
  from sglang.srt.lora.workspace import LoraWorkspace
@@ -114,8 +114,8 @@
          self.batch_info = batch
          self.runner.begin_batch(
 --- a/python/sglang/srt/lora/lora_manager.py
-+++ b/sglang/srt/lora/lora_manager.py
-@@ -406,6 +406,8 @@
++++ b/python/sglang/srt/lora/lora_manager.py
+@@ -421,6 +421,8 @@
              removed_slot = self.memory_pool.remove_lora(lora_ref.lora_id)
              if removed_slot is not None:
                  self._notify_lora_slots_updated({removed_slot})
@@ -124,7 +124,7 @@
              self.configs.pop(lora_ref.lora_id, None)
              self.loras.pop(lora_ref.lora_id, None)
              self.lora_refs.pop(lora_ref.lora_id, None)
-@@ -478,6 +480,7 @@
+@@ -493,6 +495,7 @@
              self._notify_lora_slots_updated(changed_slots)
  
      def _notify_lora_slots_updated(self, slot_ids: set[int]) -> None:
@@ -132,7 +132,7 @@
          for layer_modules in self.lora_modules:
              for module in layer_modules.values():
                  notify = getattr(module, "on_lora_slots_updated", None)
-@@ -937,6 +940,7 @@
+@@ -966,6 +969,7 @@
          )
  
          self.loras[lora_ref.lora_id] = lora_adapter
@@ -140,7 +140,7 @@
  
      def load_lora_weights_from_tensors(
          self, lora_ref: LoRARef, tensors: Dict[str, torch.Tensor]
-@@ -960,6 +964,7 @@
+@@ -989,6 +993,7 @@
              speculative_algorithm=self.speculative_algorithm,
          )
          self.loras[lora_ref.lora_id] = lora_adapter

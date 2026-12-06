@@ -1122,6 +1122,7 @@ def _make_generate_obj(rid, is_single):
     obj.received_time = 0.0
     obj.external_trace_header = None
     obj.bootstrap_room = None
+    obj.min_thinking_tokens = None
     obj.max_thinking_tokens = None
     obj.normalize_batch_and_arguments = Mock()
     if not is_single:
@@ -2082,10 +2083,12 @@ class TestChatStreamDisconnect(CustomTestCase):
 
     @staticmethod
     def _make_raw_request():
-        raw = Mock()
-        raw.headers = {}
-        raw.is_disconnected = AsyncMock(return_value=False)
-        return raw
+        from starlette.requests import Request
+
+        async def receive():
+            await asyncio.Future()
+
+        return Request({"type": "http", "headers": []}, receive)
 
     async def _start_stream(self, tm, rid):
         """Return the StreamingResponse once the first chunk is ready."""
@@ -2169,8 +2172,7 @@ class TestChatStreamDisconnect(CustomTestCase):
         asyncio.run(drive())
 
     def test_closing_finished_stream_spares_prefix_related_request(self):
-        """Closing a stream whose request already finished must not abort
-        "job-1", which the scheduler would match against rid "job"."""
+        """Closing a finished stream must not send an abort for its old RID."""
         from starlette.requests import ClientDisconnect
 
         async def drive():

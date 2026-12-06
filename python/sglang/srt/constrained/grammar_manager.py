@@ -133,7 +133,7 @@ class GrammarManager:
         if not isinstance(custom_params, dict):
             return None
         thinking_budget = custom_params.get("thinking_budget")
-        return thinking_budget if isinstance(thinking_budget, int) else None
+        return thinking_budget if type(thinking_budget) is int else None
 
     def _apply_request_reasoning_config(self, req: Req) -> None:
         if not isinstance(req.grammar, ReasonerGrammarObject):
@@ -150,6 +150,14 @@ class GrammarManager:
             req.grammar.set_request_think_end_ids(think_end_ids)
         if get_request_reasoning_in_grammar(req.sampling_params.custom_params):
             req.grammar.set_reasoning_in_grammar()
+        custom_params = req.sampling_params.custom_params
+        min_budget = (
+            custom_params.get("min_thinking_budget")
+            if isinstance(custom_params, dict)
+            else None
+        )
+        if type(min_budget) is int:
+            req.grammar.min_think_tokens = min_budget
         thinking_budget = self._get_request_thinking_budget(req)
         if thinking_budget is not None:
             req.grammar.max_think_tokens = thinking_budget

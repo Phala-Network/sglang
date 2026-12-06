@@ -369,6 +369,7 @@ class GenerateReqInput:
     require_reasoning: bool = False
     # Per-request thinking budget. Requires strict thinking so the runtime can
     # enforce the limit rather than silently treating it as metadata.
+    min_thinking_tokens: Optional[int] = None
     max_thinking_tokens: Optional[int] = None
 
     # Priority for the request
@@ -1170,6 +1171,7 @@ class GenerateReqInput:
             conversation_id=self.conversation_id,
             http_worker_ipc=self.http_worker_ipc,
             require_reasoning=self.require_reasoning,
+            min_thinking_tokens=self.min_thinking_tokens,
             max_thinking_tokens=self.max_thinking_tokens,
             priority=self.priority,
             extra_key=self.extra_key[i] if self.extra_key is not None else None,
@@ -2541,7 +2543,14 @@ class AbortReq(BaseReq, kw_only=True):
 
     def matches(self, rid: str) -> bool:
         """Whether this abort targets the request `rid`."""
-        return self.abort_all or rid.startswith(self.rid)
+        if self.abort_all:
+            return True
+        if not self.rid:
+            return False
+        if rid == self.rid:
+            return True
+        suffix = rid.removeprefix(self.rid + "_")
+        return suffix != rid and suffix.isascii() and suffix.isdecimal()
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):

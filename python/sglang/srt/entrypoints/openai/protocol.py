@@ -916,6 +916,42 @@ class ToolChoice(BaseModel):
     type: Literal["function"] = Field(default="function", examples=["function"])
 
 
+class AllowedToolChoiceFunction(BaseModel):
+    """A function reference inside an allowed-tools choice."""
+
+    name: str = Field(min_length=1)
+
+
+class AllowedToolChoiceTool(BaseModel):
+    """A typed tool reference inside an allowed-tools choice."""
+
+    type: Literal["function"] = Field(default="function", examples=["function"])
+    function: AllowedToolChoiceFunction
+
+
+class AllowedToolsConfig(BaseModel):
+    """The mode and subset selected by an allowed-tools choice."""
+
+    mode: Literal["auto", "required"]
+    tools: List[AllowedToolChoiceTool] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_unique_tool_names(self) -> AllowedToolsConfig:
+        names = [tool.function.name for tool in self.tools]
+        if len(names) != len(set(names)):
+            raise ValueError("allowed_tools contains duplicate function names")
+        return self
+
+
+class AllowedToolsChoice(BaseModel):
+    """Restrict auto or required tool choice to a named subset."""
+
+    type: Literal["allowed_tools"] = Field(
+        default="allowed_tools", examples=["allowed_tools"]
+    )
+    allowed_tools: AllowedToolsConfig
+
+
 # OpenAI-spec string tiers for reasoning effort (current Responses/Chat API):
 # none/minimal/low/medium/high/xhigh/max, plus DeepSeek's ultra. Used as-is by
 # /v1/responses.
@@ -1022,9 +1058,9 @@ class ChatCompletionRequest(PDRoutingFields):
     # renders these, while ``tools`` (flattened to ``<namespace>.<function>``) still
     # drives tool-call parsing.
     _template_tools: Optional[List[Dict[str, Any]]] = PrivateAttr(default=None)
-    tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = Field(
-        default="auto", examples=["none"]
-    )  # noqa
+    tool_choice: Union[
+        ToolChoice, AllowedToolsChoice, Literal["auto", "required", "none"]
+    ] = Field(default="auto", examples=["none"])  # noqa
     # Whether the client sent tool_choice, as opposed to the default filled in
     # by set_tool_choice_default.
     _tool_choice_explicit: bool = PrivateAttr(default=False)
@@ -1071,6 +1107,7 @@ class ChatCompletionRequest(PDRoutingFields):
         "An explicit reasoning.exclude overrides this visibility setting.",
     )
     reasoning_exclude: bool = Field(default=False, exclude=True, repr=False)
+    reasoning_max_tokens: Optional[int] = Field(default=None, ge=1, exclude=True)
     thinking: Optional[Any] = Field(
         default=None,
         description="Thinking config such as {'type': 'adaptive'}. 'type' "
@@ -1176,7 +1213,34 @@ class ChatCompletionRequest(PDRoutingFields):
         request = handler(values)
         request._tool_choice_explicit = explicit
         request._message_tools_indices = message_tools_indices
+        if isinstance(choice := request.tool_choice, AllowedToolsChoice):
+            request._apply_allowed_tools(choice.allowed_tools)
         return request
+
+    def _apply_allowed_tools(self, choice: AllowedToolsConfig) -> None:
+        allowed = {tool.function.name for tool in choice.tools}
+        present = {tool.function.name for tool in self.tools or ()}
+        for message in self.messages:
+            if isinstance(
+                message, ChatCompletionMessageGenericParam
+            ) and message.role in (
+                "root",
+                "system",
+                "developer",
+            ):
+                present.update(tool.function.name for tool in message.tools or ())
+        if allowed - present:
+            raise ValueError("allowed_tools must refer to declared function names")
+
+        if self.tools is not None:
+            self.tools = [tool for tool in self.tools if tool.function.name in allowed]
+        for index, message in enumerate(self.messages):
+            if isinstance(message, ChatCompletionMessageGenericParam) and message.tools:
+                tools = [
+                    tool for tool in message.tools if tool.function.name in allowed
+                ]
+                self.messages[index] = message.model_copy(update={"tools": tools})
+        self.tool_choice = choice.mode
 
     @field_validator("reasoning_effort", mode="before")
     @classmethod
@@ -1202,6 +1266,11 @@ class ChatCompletionRequest(PDRoutingFields):
         values["reasoning_exclude"] = include_reasoning is False
 
         if r is not None and isinstance(r, dict):
+            if "max_tokens" in r:
+                max_tokens = r["max_tokens"]
+                if type(max_tokens) is not int or max_tokens < 1:
+                    raise ValueError("reasoning.max_tokens must be a positive integer")
+                values["reasoning_max_tokens"] = max_tokens
             if "exclude" in r:
                 if not isinstance(r["exclude"], bool):
                     raise ValueError("reasoning.exclude must be a boolean")
@@ -1902,9 +1971,9 @@ class TokenizeRequest(BaseModel):
     prompt: Optional[Union[str, List[str]]] = None
     messages: Optional[List[ChatCompletionMessageParam]] = None
     tools: Optional[List[Tool]] = Field(default=None, examples=[None])
-    tool_choice: Optional[Union[ToolChoice, Literal["auto", "required", "none"]]] = (
-        Field(default=None, examples=["auto"])
-    )
+    tool_choice: Optional[
+        Union[ToolChoice, AllowedToolsChoice, Literal["auto", "required", "none"]]
+    ] = Field(default=None, examples=["auto"])
     reasoning_effort: ReasoningEffortType = None
     continue_final_message: bool = False
     chat_template_kwargs: Optional[Dict] = None

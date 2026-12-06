@@ -28,8 +28,26 @@ logger = logging.getLogger(__name__)
 
 def handle_admin_api_key_env(server_args: Any) -> None:
     """`--admin-api-key` wins; without it the server takes `SGLANG_ADMIN_API_KEY`."""
+    mode = os.environ.get("PIG_AUTH_FROM_TOKEN")
+    if mode not in (None, "0", "1"):
+        raise ValueError("PIG_AUTH_FROM_TOKEN must be 0 or 1")
+    cfg = resolving_view(server_args)
+    if mode == "1":
+        token = os.environ.get("TOKEN")
+        if not token or any(not 0x21 <= ord(char) <= 0x7E for char in token):
+            raise ValueError(
+                "PIG_AUTH_FROM_TOKEN requires a nonempty printable ASCII TOKEN without whitespace"
+            )
+        if cfg.api_key is not None or cfg.admin_api_key is not None:
+            raise ValueError(
+                "Explicit API/admin keys cannot be combined with PIG_AUTH_FROM_TOKEN"
+            )
+        declare_resolution(
+            server_args, "_handle_admin_api_key_env", api_key=token, admin_api_key=token
+        )
+        return
     env_key = envs.SGLANG_ADMIN_API_KEY.get()
-    if resolving_view(server_args).admin_api_key is None and env_key:
+    if cfg.admin_api_key is None and env_key:
         declare_resolution(
             server_args, "_handle_admin_api_key_env", admin_api_key=env_key
         )

@@ -111,6 +111,8 @@ from sglang.srt.entrypoints.openai.protocol import (
     TokenizeRequest,
     V1RerankReqInput,
 )
+from sglang.srt.entrypoints.openai.serving_base import GenerationStreamingResponse
+from sglang.srt.entrypoints.request_disconnect import await_response_or_disconnect
 from sglang.srt.entrypoints.openai.serving_classify import OpenAIServingClassify
 from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
 from sglang.srt.entrypoints.openai.serving_decisions import OpenAIServingDecisions
@@ -1001,22 +1003,17 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
     this directly, so the body is not decoded and checked a second time."""
     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
         apply_header_overrides(obj, request.headers)
+    manager = _global_state.tokenizer_manager
+    generation = manager.generate_request(obj, request)
     if obj.stream:
 
         async def stream_results() -> AsyncIterator[bytes]:
             try:
-                async for out in _global_state.tokenizer_manager.generate_request(
-                    obj, request
-                ):
+                async for out in generation:
                     yield b"data: " + dumps_json(out) + b"\n\n"
+            except RequestDisconnected:
+                return
             except ValueError as e:
-                # A client disconnect also surfaces here. It's a client-side
-                # cancellation, not a server error or bad input -- log it and
-                # stop (the request was already aborted upstream) instead of
-                # emitting a 400.
-                if request is not None and await request.is_disconnected():
-                    logger.info(f"[http_server] Client disconnected: {e}")
-                    return
                 out = {
                     "error": {
                         "message": str(e),
@@ -1025,23 +1022,23 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         "retryable": False,
                     }
                 }
-                logger.error(f"[http_server] Error: {e}")
                 yield b"data: " + dumps_json(out) + b"\n\n"
             yield b"data: [DONE]\n\n"
 
-        return StreamingResponse(
+        return GenerationStreamingResponse(
             stream_results(),
+            generation=generation,
             media_type="text/event-stream",
-            background=_global_state.tokenizer_manager.create_abort_task(obj),
+            background=manager.create_abort_task(obj),
         )
     else:
         try:
-            ret = await _global_state.tokenizer_manager.generate_request(
-                obj, request
-            ).__anext__()
+            async with aclosing(generation):
+                ret = await await_response_or_disconnect(
+                    generation.__anext__(), request, background=obj.background
+                )
             return orjson_response(ret)
         except ValueError as e:
-            logger.error(f"[http_server] Error: {e}")
             return _create_error_response(e)
 
 
@@ -2867,6 +2864,8 @@ def _run_granian_server(
     from granian.http import HTTP2Settings
     from granian.server.embed import Server as GranianEmbeddedServer
 
+    from sglang.srt.utils.framework_log_privacy import configure_granian_log_privacy
+
     Server = GranianEmbeddedServer if tokenizer_worker_num == 1 else Granian
     target = (
         app if tokenizer_worker_num == 1 else envs.SGLANG_HTTP_SERVER_APP_PATH.get()
@@ -2883,6 +2882,7 @@ def _run_granian_server(
             max_concurrent_streams=http2_max_concurrent_streams,
         ),
         log_level=log_level,
+        log_dictconfig=configure_granian_log_privacy(),
         ssl_cert=ssl_certfile,
         ssl_key=ssl_keyfile,
         ssl_key_password=ssl_keyfile_password,

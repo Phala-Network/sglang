@@ -3659,6 +3659,30 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
+        # Choose the rotary table from the expanded prompt and requested output
+        # before the scheduler clips the completion length or matches the cache.
+        yarn_config = getattr(self.model_config, "request_static_yarn_config", None)
+        if yarn_config is not None:
+            from sglang.srt.configs.request_static_yarn import admit_request_static_yarn
+
+            try:
+                admit_request_static_yarn(
+                    req, yarn_config, self.model_config.context_len
+                )
+            except ValueError as error:
+                self._reject_bad_request(req, str(error))
+                return
+            if (profile := req.rope_profile) is not None:
+                req.customized_info = {
+                    "yarn_profile": [
+                        {
+                            "factor": profile.factor,
+                            "id": profile.profile_id,
+                            "budget": profile.budget,
+                        }
+                    ]
+                }
+
         # initialize before returning
         self.init_req_max_new_tokens(req)
 
@@ -3666,7 +3690,7 @@ class Scheduler(
         error_msg = validate_input_length(
             req,
             self.max_req_input_len,
-            get_serving().allow_auto_truncate,
+            get_serving().allow_auto_truncate and yarn_config is None,
         )
         if error_msg:
             req.set_finish_with_abort(error_msg)
@@ -3898,6 +3922,13 @@ class Scheduler(
         finished and leaves for no list."""
         # Every request the scheduler keeps owes its output from here; one rejected
         # at intake without being queued sends it in the call that built it.
+        if (
+            getattr(self.model_config, "request_static_yarn_config", None) is not None
+            and req.rope_profile is None
+            and isinstance(req.to_finish, FINISH_ABORT)
+        ):
+            self.request_retirer.retire_unadmitted(req)
+            return
         self.invariant_checker.expect_output(req)
         if not self._set_or_validate_priority(req):
             return

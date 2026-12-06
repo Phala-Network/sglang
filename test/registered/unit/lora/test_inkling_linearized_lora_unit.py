@@ -14,6 +14,7 @@ import torch
 from torch import nn
 
 from sglang.srt.lora import lora_manager as lora_manager_module
+from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -357,6 +358,7 @@ def _new_manager(pool, layer, *, uids):
     manager = lora_manager_module.LoRAManager.__new__(lora_manager_module.LoRAManager)
     manager.device = torch.device("cpu")
     manager.max_loras_per_batch = pool.max_loras_per_batch
+    manager.lora_backend = BaseLoRABackend(pool.max_loras_per_batch, manager.device)
     manager.memory_pool = pool
     manager.lora_modules = [{_PREFIX: layer}]
     manager.embed_tokens_module = None

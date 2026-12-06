@@ -96,6 +96,9 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
         if self.lora_workspace is not None:
             self.lora_workspace.routes.clear()
 
+    def invalidate_decode_metadata(self) -> None:
+        """Mark persistent decode routing stale after adapter changes."""
+
     def validate_lora_targets(
         self,
         base_model: torch.nn.Module,

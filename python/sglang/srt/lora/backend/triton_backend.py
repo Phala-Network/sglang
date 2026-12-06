@@ -24,6 +24,7 @@ from sglang.srt.lora.utils import (
     merge_and_chunk_segments,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import LoRABatchLayout, get_forward, get_parallel
 
 # Match the dense kernels' token tile.
@@ -227,6 +228,14 @@ class TritonLoRABackend(BaseLoRABackend):
         self.cuda_graph_global_sgemm_batch_info: LoRABatchInfo | None = None
         self.has_global_active_lora = False
         self._no_lora_weight_index = 0
+        self._decode_metadata_key = None
+
+    def invalidate_decode_metadata(self) -> None:
+        self._decode_metadata_key = None
+
+    def reset_routing_cache(self) -> None:
+        super().reset_routing_cache()
+        self.invalidate_decode_metadata()
 
     def reset_batch_state(self):
         super().reset_batch_state()
@@ -396,6 +405,7 @@ class TritonLoRABackend(BaseLoRABackend):
         max_bs_in_cuda_graph: int,
         num_tokens_per_req: int,
     ):
+        self.invalidate_decode_metadata()
         max_tokens = max_bs_in_cuda_graph * num_tokens_per_req
         mlpb = self.max_loras_per_batch
         with torch.device(self.device):
@@ -531,16 +541,6 @@ class TritonLoRABackend(BaseLoRABackend):
         use_cuda_graph: bool,
         use_prefill_cuda_graph: bool = False,
     ):
-        # Use pinned memory to avoid synchronizations during host-to-device transfer
-        weight_indices_tensor = torch.tensor(
-            weight_indices, dtype=torch.int32, pin_memory=True, device="cpu"
-        )
-        lora_ranks_tensor = torch.tensor(
-            lora_ranks, dtype=torch.int32, pin_memory=True, device="cpu"
-        )
-        scalings_tensor = torch.tensor(
-            scalings, dtype=torch.float, pin_memory=True, device="cpu"
-        )
         self._no_lora_weight_index = next(
             (index for index, rank in enumerate(lora_ranks) if rank == 0),
             weight_indices[0] if weight_indices else 0,
@@ -548,19 +548,22 @@ class TritonLoRABackend(BaseLoRABackend):
         self.has_global_active_lora = any(rank > 0 for rank in lora_ranks)
 
         bs = forward_batch.batch_size
-        if forward_batch.forward_mode.is_target_verify():
+        mode = forward_batch.forward_mode
+        if mode.is_target_verify():
             expected_tokens = bs * forward_batch.spec_info.draft_token_num
-        elif forward_batch.forward_mode.is_extend():
+        elif mode.is_extend():
             expected_tokens = sum(forward_batch.extend_seq_lens_cpu)
         else:
             expected_tokens = bs
 
+        decode_key = None
+        reuse_decode_metadata = False
         if use_cuda_graph:
             assert self.cuda_graph_batch_info is not None, (
                 "CUDA Graph batch info is not initialized."
             )
             batch_info = self.cuda_graph_batch_info
-            if forward_batch.forward_mode.is_target_verify():
+            if mode.is_target_verify():
                 # seg_lens were pre-filled at the captured per-request width
                 # (stored as max_len); another width would silently
                 # mis-segment adapters onto the wrong token rows.
@@ -569,8 +572,27 @@ class TritonLoRABackend(BaseLoRABackend):
                     f"{forward_batch.spec_info.draft_token_num} does not match "
                     f"the captured LoRA cuda-graph width {batch_info.max_len}"
                 )
-            batch_info.bs = forward_batch.batch_size
-            batch_info.num_segments = forward_batch.batch_size
+            batch_info.bs = bs
+            batch_info.num_segments = bs
+            if (
+                self.name == "triton"
+                and (mode.is_decode() or mode.is_target_verify())
+                and not get_is_capture_mode()
+                # DP attention still prepares its local and global routes each step.
+                and self.cuda_graph_global_batch_info is None
+            ):
+                # The graph reads persistent request and MoE routing buffers.
+                decode_key = (
+                    mode,
+                    bs,
+                    batch_info.max_len,
+                    tuple(weight_indices),
+                    tuple(lora_ranks),
+                    tuple(scalings),
+                )
+                reuse_decode_metadata = decode_key == self._decode_metadata_key
+            if not reuse_decode_metadata:
+                self.invalidate_decode_metadata()
         elif use_prefill_cuda_graph:
             batch_info = self.prefill_cuda_graph_batch_info
             # bs stays pinned at the allocated slot count; slots past the
@@ -616,28 +638,42 @@ class TritonLoRABackend(BaseLoRABackend):
 
         batch_info.expected_tokens = expected_tokens
 
-        # Copy to device asynchronously
-        batch_info.lora_ranks[: self.max_loras_per_batch].copy_(
-            lora_ranks_tensor, non_blocking=True
-        )
-        batch_info.scalings[: self.max_loras_per_batch].copy_(
-            scalings_tensor, non_blocking=True
-        )
-        batch_info.weight_indices[:bs].copy_(weight_indices_tensor, non_blocking=True)
-        if use_cuda_graph and bs < batch_info.weight_indices.shape[0]:
-            batch_info.weight_indices[bs:].fill_(self._no_lora_weight_index)
+        if not reuse_decode_metadata:
+            # Use pinned memory for asynchronous host-to-device copies.
+            weight_indices_tensor = torch.tensor(
+                weight_indices, dtype=torch.int32, pin_memory=True, device="cpu"
+            )
+            lora_ranks_tensor = torch.tensor(
+                lora_ranks, dtype=torch.int32, pin_memory=True, device="cpu"
+            )
+            scalings_tensor = torch.tensor(
+                scalings, dtype=torch.float, pin_memory=True, device="cpu"
+            )
+            batch_info.lora_ranks[: self.max_loras_per_batch].copy_(
+                lora_ranks_tensor, non_blocking=True
+            )
+            batch_info.scalings[: self.max_loras_per_batch].copy_(
+                scalings_tensor, non_blocking=True
+            )
+            batch_info.weight_indices[:bs].copy_(
+                weight_indices_tensor, non_blocking=True
+            )
+            if use_cuda_graph and bs < batch_info.weight_indices.shape[0]:
+                batch_info.weight_indices[bs:].fill_(self._no_lora_weight_index)
 
-        batch_info = self._add_moe_lora_info(forward_batch, batch_info)
+            batch_info = self._add_moe_lora_info(forward_batch, batch_info)
         self.batch_info = batch_info
         self.global_batch_info = None
         self.global_sgemm_batch_info = None
 
-        # Biggest win is in decode.
-        is_decode = not forward_batch.forward_mode.is_extend()
-        if is_decode:
-            self.sgemm_batch_info = self._build_sgemm_routing(
-                batch_info,
-                self.cuda_graph_sgemm_batch_info if use_cuda_graph else None,
+        if not mode.is_extend():
+            self.sgemm_batch_info = (
+                self.cuda_graph_sgemm_batch_info
+                if reuse_decode_metadata
+                else self._build_sgemm_routing(
+                    batch_info,
+                    self.cuda_graph_sgemm_batch_info if use_cuda_graph else None,
+                )
             )
         else:
             self.sgemm_batch_info = (
@@ -651,6 +687,8 @@ class TritonLoRABackend(BaseLoRABackend):
         self.lm_head_batch_info, self.lm_head_pass_batch_infos = (
             self._prepare_lm_head_batch_info(forward_batch, weight_indices, batch_info)
         )
+        if decode_key is not None and not reuse_decode_metadata:
+            self._decode_metadata_key = decode_key
 
     def _prepare_prefill_cuda_graph_sgemm_batch_info(
         self, forward_batch: ForwardBatch, weight_indices: List[int]

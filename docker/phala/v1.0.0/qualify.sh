@@ -128,7 +128,8 @@ PY
 unit=test/registered/unit
 cpu_files=(layers/test_engram_private.py layers/test_engram_history.py layers/test_engram_group_shards.py
            models/test_deepseek_v4_lora_targets.py models/test_deepseek_v41_cp_bounded_replay.py)
-files=("${cpu_files[@]}" mem_cache/test_hicache_host_register.py mem_cache/test_hicache_auto_size.py
+files=("${cpu_files[@]}" lora/test_triton_decode_metadata_reuse.py
+       mem_cache/test_hicache_host_register.py mem_cache/test_hicache_auto_size.py
        spec/test_dspark_accept_tail.py speculative/test_dspark_engram_commit_in_graph.py
        mem_cache/unified_radix_cache/test_unified_radix_cache_core.py entrypoints/openai/test_protocol.py
        entrypoints/openai/test_serving_deepseek_recipe.py parser/test_deepseek_recipe_renderer.py
@@ -145,6 +146,7 @@ printf '%s  %s\n' c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d59947
 tests=("${run[@]}" "${cpu_env[@]}" -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixtures/hub:ro"
        -e HF_HUB_CACHE=/fixtures/hub -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider)
 "${tests[@]}" "${cpu_files[@]}" \
+  lora/test_triton_decode_metadata_reuse.py \
   managers/test_schedule_policy.py::TestSchedulePolicyHRRN \
   entrypoints/test_ready.py::TestHealthProbeCleanup \
   managers/test_tokenizer_manager_rid_cleanup.py::TestChatDisconnectAbort \

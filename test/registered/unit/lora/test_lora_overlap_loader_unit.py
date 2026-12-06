@@ -26,6 +26,7 @@ import torch
 from torch.cuda import Event as CudaEvent
 from torch.cuda import Stream as CudaStream
 
+from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader, LoRAOverlapLoadStatus
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -133,6 +134,7 @@ class TestLoRAOverlapLoader(CustomTestCase):
     def test_pending_load_is_synchronized_before_unload(self):
         manager = LoRAManager.__new__(LoRAManager)
         manager.device = torch.device(DEVICE)
+        manager.lora_backend = BaseLoRABackend(2, manager.device)
         manager.pending_lora_load_events = {}
         manager.memory_pool = MagicMock()
         manager.configs = {"lora_A": object()}

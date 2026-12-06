@@ -45,7 +45,7 @@ class TestTritonDecodeMetadataReuse(CustomTestCase):
         return backend.batch_info
 
     def test_decode_and_verify_reuse_routing_after_eager_forward(self):
-        for width in (1, 5):
+        for width in (1, 6):
             with self.subTest(width=width):
                 backend = self.make_backend(width)
                 args = ([1, 0, 1], [0, 45], [0.0, 0.5], width)
@@ -68,7 +68,7 @@ class TestTritonDecodeMetadataReuse(CustomTestCase):
                 )
 
     def test_verify_misses_keep_tp2_rank_routing_in_sync(self):
-        width = 5
+        width = 6
         backends = [self.make_backend(width) for _ in range(2)]
         batches = (
             ([0, 1], [0, 45], [0.0, 0.5]),
@@ -95,8 +95,9 @@ class TestTritonDecodeMetadataReuse(CustomTestCase):
             self.prepare(backends[0], *batches[-1], width + 1)
 
     def test_slot_update_and_capture_refresh_unchanged_routing(self):
-        backend = self.make_backend(5)
-        args = ([1], [0, 45], [0.0, 0.5], 5)
+        width = 6
+        backend = self.make_backend(width)
+        args = ([1], [0, 45], [0.0, 0.5], width)
         info = self.prepare(backend, *args)
         slots = info.weight_indices
         manager = LoRAManager.__new__(LoRAManager)
@@ -119,7 +120,7 @@ class TestTritonDecodeMetadataReuse(CustomTestCase):
 
         # DP-attention graph preparation continues to refresh the local buffers.
         with get_parallel().override(attn_dp_size=2):
-            backend.init_dp_attention_cuda_graph_batch_info(4 * 5)
+            backend.init_dp_attention_cuda_graph_batch_info(4 * width)
         for _ in range(2):
             version = slots._version
             self.prepare(backend, *args)

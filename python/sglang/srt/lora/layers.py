@@ -1058,7 +1058,6 @@ class IdentityWithLoRA(BaseLayerWithLoRA):
         return B
 
 
-
 class FusedMoEWithLoRA(BaseLayerWithLoRA):
     """
     Wrapper around FusedMoE that integrates LoRA into the MoE computation.

@@ -2378,7 +2378,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
             )
 
-
         batch, topk = topk_indices.shape
         sequence_lens = metadata.sequence_lengths
         if metadata.is_cuda_graph:

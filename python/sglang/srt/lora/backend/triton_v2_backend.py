@@ -22,6 +22,8 @@ from sglang.srt.lora.utils import (
 )
 from sglang.srt.lora.workspace import LoraWorkspace
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+from sglang.srt.runtime_context import get_parallel
 
 
 @dataclass
@@ -61,6 +63,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
         )
         self.lm_head_runner: DenseLoraRunner | None = None
         self.decode_cuda_graph_batch_info: _BatchInfo | None = None
+        self._decode_metadata_key = None
 
     def validate_lora_targets(self, base_model, target_modules: set[str]) -> None:
         if "lm_head" in target_modules and self.lm_head_runner is None:
@@ -82,6 +85,10 @@ class TritonV2LoRABackend(BaseLoRABackend):
         self.runner.reset_routes()
         if self.lm_head_runner is not None:
             self.lm_head_runner.reset_routes()
+        self.invalidate_decode_metadata()
+
+    def invalidate_decode_metadata(self) -> None:
+        self._decode_metadata_key = None
 
     def init_cuda_graph_moe_buffers(
         self, max_bs, max_loras, compute_dtype, moe_layer, *, prefill=False
@@ -125,6 +132,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
             * num_tokens_per_req
         )
         self.decode_cuda_graph_batch_info = batch
+        self.invalidate_decode_metadata()
 
     def init_prefill_cuda_graph_batch_info(
         self, max_num_tokens: int, max_num_requests: int | None = None
@@ -174,6 +182,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
         use_decode_cuda_graph: bool,
         use_prefill_cuda_graph: bool = False,
     ):
+        key = None
         requests = forward_batch.batch_size
         num_tokens, max_len = get_batch_token_counts(forward_batch)
         if use_decode_cuda_graph:
@@ -186,6 +195,15 @@ class TritonV2LoRABackend(BaseLoRABackend):
                     f"{batch.tokens_per_request}"
                 )
             lengths = None
+            if not get_is_capture_mode() and not get_parallel().attn_dp_enabled:
+                # Like vLLM's set_adapter_mapping, write routing only on change.
+                key = (
+                    requests,
+                    tuple(weight_indices),
+                    tuple(lora_ranks),
+                    tuple(scalings),
+                    max_len,
+                )
         else:
             if use_prefill_cuda_graph:
                 batch = self.prefill_cuda_graph_batch_info
@@ -200,20 +218,26 @@ class TritonV2LoRABackend(BaseLoRABackend):
             )
         if len(weight_indices) != requests:
             raise ValueError("LoRA needs one adapter slot per request")
-        self._fill_batch(batch, weight_indices, lora_ranks, scalings, lengths)
+        hit = key is not None and key == self._decode_metadata_key
+        if not hit:
+            if use_decode_cuda_graph:
+                self.invalidate_decode_metadata()
+            self._fill_batch(batch, weight_indices, lora_ranks, scalings, lengths)
 
-        request_indptr = batch.seg_indptr[: requests + 1]
-        request_slots = batch.weight_indices[:requests]
-        # Only live requests map tokens; the kernel also clears the padded tail.
-        _compute_token_lora_mapping(
-            num_tokens,
-            request_indptr,
-            batch.lora_ranks,
-            request_slots,
-            batch.token_slots,
-            max_len=max_len,
-            bucket_len=batch.token_slots.numel(),
-        )
+            request_indptr = batch.seg_indptr[: requests + 1]
+            request_slots = batch.weight_indices[:requests]
+            # Only live requests map tokens; the kernel also clears the padded tail.
+            _compute_token_lora_mapping(
+                num_tokens,
+                request_indptr,
+                batch.lora_ranks,
+                request_slots,
+                batch.token_slots,
+                max_len=max_len,
+                bucket_len=batch.token_slots.numel(),
+            )
+            if use_decode_cuda_graph:
+                self._decode_metadata_key = key
         batch.num_tokens = num_tokens
         self.batch_info = batch
         self.runner.begin_batch(

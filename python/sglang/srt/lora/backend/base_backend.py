@@ -92,6 +92,9 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
         if self.lora_workspace is not None:
             self.lora_workspace.routes.clear()
 
+    def invalidate_decode_metadata(self) -> None:
+        """Discard any reuse of decode-graph metadata after adapter updates."""
+
     def validate_lora_targets(
         self,
         base_model: torch.nn.Module,

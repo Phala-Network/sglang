@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   release-qwen4:
-    if: github.ref == 'refs/tags/phala-qwen4-lora-2'
+    if: github.ref == 'refs/tags/phala-qwen4-lora-3'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -22,7 +22,7 @@ jobs:
       attestations: write
     env:
       BASE_IMAGE: lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd
-      IMAGE: ghcr.io/phala-network/sglang:phala-qwen4-lora-2
+      IMAGE: ghcr.io/phala-network/sglang:phala-qwen4-lora-3
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -67,7 +67,9 @@ jobs:
           hashes = {
               "arg_groups/fields/lora.py": "686dedad2177f7636b97d0b1cf00cc37e83edbe7053a9e7e516c6fad1fba0280",
               "lora/layers.py": "f1ffeaa1191d6638b3784bd01cf6892c2097bebf5d409881c52e7d3462db8177",
-              "lora/lora_manager.py": "26169952b2bd4d87f091489f142811cf568836ee622569cf7a296c6e67feb6da",
+              "lora/backend/base_backend.py": "85a56a18f3ecd5adde5d2ed3c990b56d0af49d2749b7000f622ea737fc25c7c3",
+              "lora/backend/triton_v2_backend.py": "6b8694edcb242da52a3913ec80ca4f73428f74ca066b8f1f6cd3204da1d375d9",
+              "lora/lora_manager.py": "d29305ace0ff2384dce585a5d2c0ca033070507f822ee97daeb7ff838f75b1c3",
               "lora/utils.py": "2e1a5d4c6fb76eaa424ff89bca61cd183a78dccb0bb55d2887aa8f3569f2c769",
               "model_executor/runner/decode_cuda_graph_runner.py": "206e5a3e5f386e3ebf72b0a83b546353ea74138a5b3d848696d9ffd3d229d657",
               "models/qwen3_5.py": "5d8fa10df4348dc1e4023c58f05b29519bb49a9ab896c49005545b0fe0638aec",
@@ -85,6 +87,7 @@ jobs:
           assert args.moe_runner_backend == "auto"
           PY
           "${run[@]}" -i --entrypoint python "$image_id" - -v < test/manual/lora/test_qwen4_ffn_out_lora.py
+          "${run[@]}" -i --entrypoint python "$image_id" - < test/manual/lora/test_triton_v2_decode_metadata_reuse.py
       - name: Publish and verify the same image
         id: publish
         env:

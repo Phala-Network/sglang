@@ -17,6 +17,7 @@ import sglang
 import torch
 from sglang.srt.arg_groups.cuda_graph_hook import parse_cuda_graph_config, validate_cuda_graph_config
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+from sglang.srt.arg_groups.overrides import _page_size_default, run_post_process_pass
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import _should_record_nolora_graph
@@ -59,6 +60,7 @@ policy = model.request_static_yarn_config
 assert policy is not None and policy.factors == (1, 2, 4) and policy.select(1_000_000).factor == 4
 parse_cuda_graph_config(args)
 validate_cuda_graph_config(args)
+run_post_process_pass(args, _page_size_default)
 args.check_server_args()
 cfg = resolving_view(args)
 assert cfg.prefill_attention_backend == cfg.decode_attention_backend == 'fa3'

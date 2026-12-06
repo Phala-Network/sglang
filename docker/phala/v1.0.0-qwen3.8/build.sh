@@ -12,7 +12,7 @@ docker image inspect "$base" >/dev/null 2>&1 || docker pull --platform linux/amd
 if (( $# == 0 )); then
   mkdir "$tmp/context"
   python3 "$shared/image.py" --qwen38 context "$tmp/context"
-  docker build --platform linux/amd64 --network=none --pull=false \
+  docker build --platform linux/amd64 --network=none --pull=false --provenance=false \
     --build-arg "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" --iidfile "$tmp/iid" "$tmp/context"
   image=$(cat "$tmp/iid")
 else

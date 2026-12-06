@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1
+FROM ghcr.io/phala-network/sglang:phala-v0.5.23-1@sha256:fdf817319f25ec54ce6e84113337117f24f2dbf694b8e519e017bcbed86bc9e6
+
+ARG SOURCE_REPOSITORY
+ARG ENGINE_REVISION
+LABEL org.opencontainers.image.source="$SOURCE_REPOSITORY" \
+      org.opencontainers.image.revision="$ENGINE_REVISION" \
+      org.opencontainers.image.version="phala-v0.5.23-3" \
+      org.phala.recipe.revision="$ENGINE_REVISION"
+
+RUN --mount=type=bind,source=python/sglang/srt,target=/tmp/phala-srt \
+    python - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+
+installed = Path("/sgl-workspace/sglang/python/sglang/srt")
+source = Path("/tmp/phala-srt")
+base_hashes = {
+    "lora/backend/base_backend.py": "7bbc3129520988a73b0944e156a8f60606ba590542b6627f62d1a524a2a6aac8",
+    "lora/backend/triton_v2_backend.py": "76e82e6e17013a7e0aec6f56cc92126882a0ccb998c9ab0bf465da9c77da2bd6",
+    "lora/lora_manager.py": "7e0e5948dfc1b8555bc05e59051ab6b2dd36a3f6dc4943c5dd6b98957534f5e1",
+    "model_executor/runner/decode_cuda_graph_runner.py": "3cd9da4d67263b2cbb1541a80768988b82428768a9e91cec942f14e3e2880e4a",
+}
+for name, expected in base_hashes.items():
+    path = installed / name
+    if sha256(path.read_bytes()).hexdigest() != expected:
+        raise RuntimeError(f"Unexpected base source at {path}")
+    candidate = (source / name).read_bytes()
+    compile(candidate, str(path), "exec")
+    path.write_bytes(candidate)
+    for cache in (path.parent / "__pycache__").glob(f"{path.stem}.*.pyc"):
+        cache.unlink()
+PY

@@ -47,6 +47,7 @@ from sglang.srt.lora.utils import (
 )
 from sglang.srt.managers.io_struct import LoRAUpdateOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
     get_exec,
@@ -96,6 +97,8 @@ class LoRAManager:
             get_lora().enable_lora_overlap_loading
         )
         self.attn_dp_enabled: bool = get_parallel().attn_dp_enabled
+        # Set by init_decode_cuda_graph_batch_info().
+        self.nolora_decode_graph_reads_no_lora_batch: bool = False
         if (
             self.attn_dp_enabled
             and self.enable_lora_overlap_loading
@@ -150,10 +153,22 @@ class LoRAManager:
         )
 
     def init_decode_cuda_graph_batch_info(
-        self, max_bs_in_cuda_graph: int, num_tokens_per_req: int
+        self,
+        max_bs_in_cuda_graph: int,
+        num_tokens_per_req: int,
+        nolora_graph: bool = False,
     ):
-        """Initialize decode-runner metadata after model memory-pool setup."""
+        """Initialize decode-runner metadata after model memory-pool setup.
+
+        ``nolora_graph``: the runner also records the "nolora" variant that
+        adapter-free batches replay."""
         self.max_bs_in_decode_cuda_graph = max_bs_in_cuda_graph
+        # The "nolora" variant captures no dense LoRA kernels (lora_active is
+        # false outside capturing_lora_graph()); MoE LoRA layers capture theirs
+        # in both variants.
+        self.nolora_decode_graph_reads_no_lora_batch = nolora_graph and not any(
+            isinstance(module, FusedMoEWithLoRA) for module in self.base_model.modules()
+        )
         self.lora_backend.init_decode_cuda_graph_batch_info(
             max_bs_in_cuda_graph=max_bs_in_cuda_graph,
             num_tokens_per_req=num_tokens_per_req,
@@ -499,8 +514,11 @@ class LoRAManager:
         # routing for their adapted forwards and want all-base batches to run
         # through the plain model path.  Clear any routing retained by the
         # preceding adapted forward before inspecting CUDA-graph metadata.
-        if self.lora_backend.skip_inactive_lora_batches and not any(
-            uid is not None for uid in forward_batch.lora_ids
+        # Adapter-free batches that replay the "nolora" decode graph read no
+        # LoRA metadata either, so they skip preparing it on every backend.
+        if not any(uid is not None for uid in forward_batch.lora_ids) and (
+            self.lora_backend.skip_inactive_lora_batches
+            or self._replays_nolora_decode_graph(forward_batch)
         ):
             self.reset_lora_batch()
             return
@@ -569,6 +587,17 @@ class LoRAManager:
                 # Idle ranks must join the global routing collectives, but
                 # their DP-local attention path has no tokens to adapt.
                 self.lora_backend.batch_info = None
+
+    def _replays_nolora_decode_graph(self, forward_batch: ForwardBatch) -> bool:
+        """Whether this adapter-free batch replays a decode graph that reads no
+        LoRA batch metadata, so preparing it can be skipped. Capture always
+        prepares: the "lora" variant is captured from adapter-free batches."""
+        return (
+            self.nolora_decode_graph_reads_no_lora_batch
+            and not self.attn_dp_enabled
+            and not get_is_capture_mode()
+            and self._use_cuda_graph_batch(forward_batch)
+        )
 
     def _use_cuda_graph_batch(self, forward_batch: ForwardBatch) -> bool:
         return (

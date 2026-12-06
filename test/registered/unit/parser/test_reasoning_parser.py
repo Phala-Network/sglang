@@ -1101,24 +1101,9 @@ class TestStreamingChunkSizeInvariance(CustomTestCase):
             ("thinking", f"{tool_call}</think>answer"),
         )
 
-    def test_text_before_think_token_is_chunk_dependent(self):
-        """Accepted divergence, inherited from main: text before `<think>` lands
-        in reasoning or content depending on where the chunk boundary falls."""
+    def test_text_before_think_token_stays_content_across_chunks(self):
         text = "lead<think>r</think>tail"
-        variants = {
-            self._feed(Qwen3Detector(), text, chunk_size)
-            for chunk_size in self.CHUNK_SIZES
-        }
-
-        self.assertEqual(
-            variants,
-            {("r", "leadtail"), ("", text), ("leadr", "tail")},
-        )
-        # And the non-streaming path produces yet a fourth split.
-        one_shot = Qwen3Detector().detect_and_parse(text)
-        self.assertEqual(
-            (one_shot.reasoning_text, one_shot.normal_text), ("lead<think>r", "tail")
-        )
+        self._assert_invariant(Qwen3Detector, text, ("", text))
 
 
 class TestGptOssDetector(CustomTestCase):

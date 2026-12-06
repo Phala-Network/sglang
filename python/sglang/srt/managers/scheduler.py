@@ -3662,7 +3662,9 @@ class Scheduler(
         # Choose the rotary table from the expanded prompt and requested output
         # before the scheduler clips the completion length or matches the cache.
         yarn_config = getattr(self.model_config, "request_static_yarn_config", None)
-        if yarn_config is not None:
+        if yarn_config is not None or "yarn_factor" in (
+            req.sampling_params.custom_params or {}
+        ):
             from sglang.srt.configs.request_static_yarn import admit_request_static_yarn
 
             try:

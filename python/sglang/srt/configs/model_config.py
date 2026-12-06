@@ -37,6 +37,7 @@ from sglang.srt.configs.ernie55 import (
     to_nextn_draft_config,
 )
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.request_static_yarn import RequestStaticYarnConfig
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -838,6 +839,14 @@ class ModelConfig:
                 )
             else:
                 enable_multimodal = True
+
+        self.request_static_yarn_config = RequestStaticYarnConfig.from_hf_config(
+            self.hf_text_config
+        )
+        if self.request_static_yarn_config is not None:
+            self.request_static_yarn_config.validate_model_support(
+                self.hf_config.architectures, enable_multimodal and not self.is_lm_only
+            )
 
         # Config draft model
         self._config_draft_model()

@@ -1797,6 +1797,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Build return object
         if isinstance(obj, GenerateReqInput):
+            if (
+                getattr(self.model_config, "request_static_yarn_config", None)
+                is not None
+            ):
+                if obj.session_id is not None or obj.session_params:
+                    raise ValueError(
+                        "Request-static YaRN does not support session continuation"
+                    )
+                if (
+                    get_memory().enable_lmcache
+                    or get_disagg().disaggregation_mode != "null"
+                ):
+                    raise ValueError(
+                        "Request-static YaRN does not support LMCache or disaggregated serving"
+                    )
             session_params = (
                 SessionParams(**obj.session_params) if obj.session_params else None
             )

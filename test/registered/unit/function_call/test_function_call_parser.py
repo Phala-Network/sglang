@@ -2479,11 +2479,11 @@ class TestQwen3CoderDetector(unittest.TestCase):
             ({"type": "string"}, '{"city":"Paris"}'),
             (union, "Paris, France"),
             (union, '{"city":'),
-            (union, '"Paris"'),
             ({"anyOf": [{"type": "number"}, {"type": "string"}]}, "250"),
             ({"anyOf": [{"type": "boolean"}, {"type": "string"}]}, "true"),
         ):
             self._check_structured_union_value(schema, raw, raw)
+        self._check_structured_union_value(union, '"Paris"', "Paris")
 
     def test_union_nonfinite_numbers_remain_strings(self):
         """Nested non-finite numbers must not produce invalid argument JSON."""

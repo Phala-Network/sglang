@@ -561,6 +561,12 @@ def coerce_argument_to_schema(raw_value: str, schema: dict) -> Tuple[Any, bool]:
     if len(valid_candidates) == 1:
         return valid_candidates[0], True
 
+    # Retain v1.0's object/array union behavior for an explicit JSON container.
+    if raw_value.lstrip().startswith(("{", "[")):
+        for candidate in valid_candidates:
+            if isinstance(candidate, (dict, list)):
+                return candidate, True
+
     for candidate in valid_candidates:
         if isinstance(candidate, str):
             return candidate, True

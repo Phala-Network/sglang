@@ -1,22 +1,28 @@
 """Give the qualified GHCR manifest the Git release tag and read it back."""
 
+import argparse
 import base64
 import hashlib
 import json
 import os
 import re
-import sys
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from image import TAG
+from image import QWEN_TAG, TAG
 
-repo = "phala-network/sglang"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--qwen38", action="store_true")
+parser.add_argument("digest")
+args = parser.parse_args()
+
+repo = "kingsleydon/sglang" if args.qwen38 else "phala-network/sglang"
+tag = QWEN_TAG if args.qwen38 else TAG
 registry = "https://ghcr.io"
-digest = sys.argv[1]
+digest = args.digest
 if (
     not re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
-    or os.environ["GITHUB_REF"] != f"refs/tags/{TAG}"
+    or os.environ["GITHUB_REF"] != f"refs/tags/{tag}"
 ):
     raise ValueError("Expected the release tag and a full manifest digest")
 auth = f"{os.environ['GITHUB_ACTOR']}:{os.environ['GH_TOKEN']}".encode()
@@ -56,14 +62,14 @@ if observed != digest or media_type not in (
 ):
     raise ValueError("Expected the verified single-platform manifest")
 try:
-    existing = manifest(TAG)[0]
+    existing = manifest(tag)[0]
 except HTTPError as err:
     if err.code != 404 or not any(
         e["code"] == "MANIFEST_UNKNOWN" for e in json.load(err)["errors"]
     ):
         raise
     request = Request(
-        url + TAG,
+        url + tag,
         data=data,
         method="PUT",
         headers={**headers, "Content-Type": media_type},
@@ -78,7 +84,7 @@ except HTTPError as err:
             )
 else:
     if existing != digest:
-        raise ValueError(f"Refusing to replace {TAG}@{existing} with {digest}")
-if manifest(TAG)[0] != digest:
+        raise ValueError(f"Refusing to replace {tag}@{existing} with {digest}")
+if manifest(tag)[0] != digest:
     raise ValueError("GHCR release tag does not resolve to the qualified image")
-print(f"ghcr.io/{repo}:{TAG}@{digest}")
+print(f"ghcr.io/{repo}:{tag}@{digest}")

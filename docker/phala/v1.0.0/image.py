@@ -1,4 +1,4 @@
-"""Build the DeepSeek v1.0.0 image exclusively from a pinned base and Git blobs."""
+"""Build Phala v1.0.0 images from a pinned base and Git blobs."""
 
 import argparse
 import hashlib
@@ -13,11 +13,15 @@ BASE_DIGEST = "sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a
 BASE = f"docker.io/lmsysorg/sglang@{BASE_DIGEST}"
 BASE_CONFIG = "sha256:e21b633654406e021e6c9af832ccd5a6b2b07ea083f2b1b1e11c3a59ccbf1b4d"
 TAG = "sglang-v1.0.0-phala-deepseek-v4.1-tp2-r4"
+QWEN_TAG = "sglang-v1.0.0-phala-qwen3.8-r1"
 RECIPE = "docker/phala/v1.0.0"
+QWEN_RECIPE = "docker/phala/v1.0.0-qwen3.8"
 HELPER = f"{RECIPE}/dsv41-models"
 ROOT = "/sgl-workspace/sglang"
 BUILD_FILES = {
     ".github/workflows/phala-source-check.yml",
+    ".github/workflows/phala-v100-qwen38-image.yml",
+    *(f"{QWEN_RECIPE}/{p}" for p in ("build.sh", "qualify.sh", "README.md")),
     *(f"{RECIPE}/{p}" for p in ("image.py", "qualify.sh", "review.sh", "promote.py")),
     *(
         f"{HELPER}/{p}"
@@ -30,17 +34,17 @@ def git(*args):
     return subprocess.check_output(["git", *args])
 
 
-def labels(revision):
+def labels(revision, tag):
     return {
         "org.opencontainers.image.source": "https://github.com/Phala-Network/sglang",
         "org.opencontainers.image.revision": revision,
-        "org.opencontainers.image.version": TAG,
+        "org.opencontainers.image.version": tag,
         "org.opencontainers.image.base.name": "docker.io/lmsysorg/sglang:v1.0.0",
         "org.opencontainers.image.base.digest": BASE_DIGEST,
     }
 
 
-def sources(revision):
+def sources(revision, tag):
     git("merge-base", "--is-ancestor", UPSTREAM, revision)
     diff = git(
         "diff",
@@ -78,26 +82,31 @@ def sources(revision):
         caches.add(target.rsplit("/", 1)[0] + "/__pycache__")
     if not files:
         raise ValueError("Empty engine overlay")
-    for name in ("prepare_models.py", "models.lock.json"):
-        files[f"/opt/phala/dsv41/{name}"] = git("show", f"{revision}:{HELPER}/{name}")
+    if tag == TAG:
+        for name in ("prepare_models.py", "models.lock.json"):
+            files[f"/opt/phala/dsv41/{name}"] = git(
+                "show", f"{revision}:{HELPER}/{name}"
+            )
     return files, sorted(caches)
 
 
-def context(revision, directory, files, caches):
+def context(revision, tag, directory, files, caches):
     for target, data in files.items():
         out = directory / "rootfs" / target.lstrip("/")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(data)
         out.chmod(0o644)
     dockerfile = [f"FROM {BASE}", "RUN rm -rf " + " ".join(caches), "COPY rootfs/ /"]
-    dockerfile.extend(f"LABEL {k}={json.dumps(v)}" for k, v in labels(revision).items())
+    dockerfile.extend(
+        f"LABEL {k}={json.dumps(v)}" for k, v in labels(revision, tag).items()
+    )
     (directory / "Dockerfile").write_text("\n".join(dockerfile) + "\n")
     epoch = int(git("show", "-s", "--format=%ct", revision))
     for path in directory.rglob("*"):
         os.utime(path, (epoch, epoch))
 
 
-def verify(revision, image, files):
+def verify(revision, tag, image, files):
     base, result = json.loads(
         subprocess.check_output(["docker", "image", "inspect", BASE, image])
     )
@@ -109,7 +118,7 @@ def verify(revision, image, files):
     assert base["Config"]["Labels"]["ai.sglang.image.tag"] == "lmsysorg/sglang:v1.0.0"
     assert "CUDA_VERSION=13.0.3" in base["Config"]["Env"]
     expected = base["Config"]
-    expected["Labels"].update(labels(revision))
+    expected["Labels"].update(labels(revision, tag))
     assert result["Config"] == expected and (result["Os"], result["Architecture"]) == (
         "linux",
         "amd64",
@@ -156,6 +165,7 @@ def verify(revision, image, files):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qwen38", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("base")
     commands.add_parser("context").add_argument("directory", type=Path)
@@ -165,8 +175,9 @@ if __name__ == "__main__":
         print(BASE)
     else:
         revision = git("rev-parse", "HEAD^{commit}").decode().strip()
-        files, caches = sources(revision)
+        tag = QWEN_TAG if args.qwen38 else TAG
+        files, caches = sources(revision, tag)
         if args.command == "context":
-            context(revision, args.directory, files, caches)
+            context(revision, tag, args.directory, files, caches)
         else:
-            verify(revision, args.image, files)
+            verify(revision, tag, args.image, files)

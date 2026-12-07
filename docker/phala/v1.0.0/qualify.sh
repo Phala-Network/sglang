@@ -141,6 +141,7 @@ cpu_files=(layers/test_engram_private.py layers/test_engram_history.py layers/te
 files=("${cpu_files[@]}" lora/test_triton_decode_metadata_reuse.py lora/test_triton_v2_decode_metadata_reuse.py
        mem_cache/test_hicache_host_register.py mem_cache/test_hicache_auto_size.py
        spec/test_dspark_accept_tail.py speculative/test_dspark_engram_commit_in_graph.py
+       speculative/test_dspark_sampling_accept_graph.py
        mem_cache/unified_radix_cache/test_unified_radix_cache_core.py entrypoints/openai/test_protocol.py
        entrypoints/openai/test_serving_deepseek_recipe.py parser/test_deepseek_recipe_renderer.py
        function_call/test_deepseekv41_detector.py entrypoints/test_ready.py managers/test_tokenizer_manager_rid_cleanup.py
@@ -157,6 +158,7 @@ tests=("${run[@]}" "${cpu_env[@]}" -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixt
        -e HF_HUB_CACHE=/fixtures/hub -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider)
 "${tests[@]}" "${cpu_files[@]}" \
   lora/test_triton_decode_metadata_reuse.py lora/test_triton_v2_decode_metadata_reuse.py \
+  speculative/test_dspark_sampling_accept_graph.py::test_verify_applies_per_request_penalties_to_every_draft_row \
   managers/test_schedule_policy.py::TestSchedulePolicyHRRN \
   entrypoints/test_ready.py::TestHealthProbeCleanup \
   managers/test_tokenizer_manager_rid_cleanup.py::TestChatDisconnectAbort \

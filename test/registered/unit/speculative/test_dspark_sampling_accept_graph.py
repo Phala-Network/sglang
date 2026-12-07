@@ -9,6 +9,8 @@ import msgspec
 import pytest
 import torch
 
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.speculative.dflash_utils import apply_dflash_verify_logits_adjustments
 from sglang.srt.speculative.dspark_components import dspark_sampling_accept_graph as sag
 from sglang.srt.speculative.dspark_components import (
     dspark_verify,
@@ -38,7 +40,8 @@ def _sampling_info(**overrides):
         need_top_k_sampling=False,
         need_top_p_sampling=False,
         has_custom_logit_processor=False,
-        acc_linear_penalties=None,
+        acc_additive_penalties=None,
+        acc_scaling_penalties=None,
         penalizer_orchestrator=None,
         grammar_mask=None,
         logit_bias=None,
@@ -79,6 +82,36 @@ def test_routes_only_all_sampled_static_steps():
     assert _eligible(worker, info, sim_bonus=info)
     assert not _eligible(_worker(enabled=False), _sampling_info())
     assert not _eligible(_worker(mode="compact"), _sampling_info())
+
+
+def test_verify_applies_per_request_penalties_to_every_draft_row():
+    info = SamplingBatchInfo(
+        temperatures=torch.ones(2, 1),
+        top_ps=torch.ones(2),
+        top_ks=torch.ones(2, dtype=torch.int32),
+        min_ps=torch.zeros(2),
+        is_all_greedy=False,
+        is_any_greedy=False,
+        need_top_p_sampling=False,
+        need_top_k_sampling=False,
+        need_min_p_sampling=False,
+        vocab_size=3,
+        device="cpu",
+        # Request 0 is below min_tokens and cannot emit EOS (column 0).
+        acc_additive_penalties=torch.tensor([[-torch.inf, 0, 0], [0, -1, 0]]),
+        acc_scaling_penalties=torch.tensor([[1, 2, 1], [1, 2, 2]], dtype=torch.float),
+    )
+    logits = torch.tensor([[4, -2, 2], [3, 2, 1], [5, 2, -4], [6, 3, -2.0]])
+    assert not dspark_verify.verify_logits_adjustments_are_noop(info)
+    apply_dflash_verify_logits_adjustments(
+        next_token_logits=logits, sampling_info=info, draft_token_num=2
+    )
+    torch.testing.assert_close(
+        logits,
+        torch.tensor(
+            [[-torch.inf, -4, 2], [-torch.inf, 1, 1], [5, 0.5, -8], [6, 1, -4]]
+        ),
+    )
 
 
 # ---------------------------------------------------------------- GPU parity

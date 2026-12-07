@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   release-qwen4:
-    if: github.ref == 'refs/tags/phala-qwen4-lora-3'
+    if: github.ref == 'refs/tags/qwen4-phala-lora-3'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -22,7 +22,7 @@ jobs:
       attestations: write
     env:
       BASE_IMAGE: lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd
-      IMAGE: ghcr.io/phala-network/sglang:phala-qwen4-lora-3
+      IMAGE: ghcr.io/phala-network/sglang:qwen4-phala-lora-3
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

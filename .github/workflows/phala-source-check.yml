@@ -50,7 +50,7 @@ jobs:
   release:
     if: >-
       github.repository == 'Phala-Network/sglang' && github.repository_id == '1324822097' &&
-      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.0-phala-deepseek-v4.1-tp2-r5' &&
+      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.0-phala-deepseek-v4.1-tp2-r6' &&
         !github.event.release.draft && !github.event.release.prerelease) ||
        (github.event_name == 'workflow_dispatch' && inputs.private_qualification &&
         github.ref == 'refs/heads/codex/sglang-v1.0.0-maintenance'))

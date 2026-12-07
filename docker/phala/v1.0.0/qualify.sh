@@ -90,7 +90,7 @@ argv = [
     '--speculative-algorithm', 'DSPARK', '--speculative-dspark-block-size', '5', '--tokenizer-worker-num', '4',
     '--enable-dynamic-batch-tokenizer', '--enable-request-time-stats-logging', '--reasoning-parser', 'auto', '--tool-call-parser', 'auto',
     '--default-chat-template-kwargs', '{"thinking":true}', '--enable-strict-thinking', '--stream-response-default-include-usage',
-    '--limit-mm-data-per-request', '{"image":512}', '--media-url-max-file-size-mb', '32', '--enable-lora', '--lora-backend', 'triton_v2',
+    '--limit-mm-data-per-request', '{"image":512}', '--media-url-max-file-size-mb', '32', '--enable-lora', '--lora-backend', 'triton',
     '--lora-paths', 'unc=/adapters/unc', '--max-lora-rank', '45', '--max-loras-per-batch', '2', '--enable-metrics',
     '--enable-cache-report', '--uvicorn-access-log-exclude-prefixes', '/metrics', '/health', '/ready',
 ]
@@ -124,12 +124,12 @@ assert cfg.disable_priority_preemption and cfg.default_priority_value == 1
 assert (cfg.hicache_ratio, cfg.hicache_io_backend, cfg.hicache_mem_layout) == (0.25, 'direct', 'page_first_direct')
 adapter, = cfg.lora_paths
 assert adapter.lora_name == 'unc' and LoRAConfig(adapter.lora_path).r <= cfg.max_lora_rank
-assert cfg.lora_backend == 'triton_v2'
+assert cfg.lora_backend == 'triton'
 runner = SimpleNamespace(lora_manager=SimpleNamespace(lora_backend=get_backend_from_name(cfg.lora_backend)))
 with envs.SGLANG_ENABLE_LORA_DUAL_GRAPH.override(False):
     assert not _should_record_nolora_graph(runner)
 with envs.SGLANG_ENABLE_LORA_DUAL_GRAPH.override(True):
-    assert _should_record_nolora_graph(runner)
+    assert not _should_record_nolora_graph(runner)
 print(f'Fast compose: checked all 48 options with ServerArgs.check_server_args() and locked V4.1/LoRA configs '
       f'in SGLang {version("sglang")} ({sglang.__file__}), '
       f'Python {sys.version.split()[0]} ({sys.executable}), torch {torch.__version__}, CUDA {torch.version.cuda}.')

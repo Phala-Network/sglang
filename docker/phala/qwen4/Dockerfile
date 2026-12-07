@@ -4,7 +4,7 @@ FROM lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee9977
 ARG RECIPE_REVISION
 LABEL org.opencontainers.image.source="https://github.com/Phala-Network/sglang" \
       org.opencontainers.image.revision="$RECIPE_REVISION" \
-      org.opencontainers.image.version="phala-qwen4-lora-3" \
+      org.opencontainers.image.version="qwen4-phala-lora-3" \
       org.phala.upstream-engine.revision="cd1dc2840977f9a39c731442f09fcee9cabd2225"
 
 RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-lora-hidden-dim.patch,target=/tmp/s1.patch \

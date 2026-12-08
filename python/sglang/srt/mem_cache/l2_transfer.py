@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import cache
 from typing import Any, Callable, NamedTuple, Optional
 
@@ -81,7 +81,21 @@ def controller_virtual_ids(
 
 
 class L2TransferEngine:
-    """Runs resolved device↔host transfers without owning cache state."""
+    """Runs resolved device↔host transfers without owning cache state.
+
+    Two optional hooks let a host-memory backend take over submissions:
+
+    - ``load_scope(transfers, io_backend, transfer_layer_id_max)`` is entered
+      around each host-to-device layer loop; its value's
+      ``load_layer(index, local_layer_id, transfer=, layer=)`` returns True when
+      it loaded that transfer's layer itself.
+    - A host pool with ``submit_backup`` queues its device-to-host copy and
+      returns a pending store; ``backup_completion(finish_event, pending)``
+      then gives the submission's ``(start_event, finish_event)``.
+    """
+
+    load_scope = None
+    backup_completion = None
 
     def __init__(self, io_backend: str):
         self.io_backend = io_backend
@@ -219,17 +233,28 @@ class L2TransferEngine:
                 stream = self.fenced_device_to_host_stream
                 transfer_key = "fenced_device_to_host"
             stream.wait_stream(after_stream)
+        pending = []
         with self._submission(transfers, stream, transfer_key) as (
             transfers,
             completion,
         ):
             for transfer in transfers:
-                transfer.host_pool.backup_from_device_all_layer_physical(
+                args = (
                     transfer.device_pool,
                     transfer.host_indices,
                     transfer.device_indices,
                     self.io_backend,
                 )
+                submit = getattr(transfer.host_pool, "submit_backup", None)
+                if submit is not None:
+                    pending.append(submit(*args))
+                else:
+                    transfer.host_pool.backup_from_device_all_layer_physical(*args)
+        if pending:
+            return TransferCompletion(
+                *self.backup_completion(completion.finish_event, pending),
+                completion.timing_enabled,
+            )
         return completion
 
     def submit_host_to_device(
@@ -251,31 +276,41 @@ class L2TransferEngine:
         ):
             primary = transfers[0] if transfers else None
             delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
-            for layer_id in range(transfer_layer_id_max):
-                if delay_cycles:
-                    torch.cuda._sleep(delay_cycles)
-                for transfer in transfers:
-                    local_layer_id = (
-                        transfer.layer_mapper(layer_id)
-                        if transfer.layer_mapper is not None
-                        else layer_id
-                    )
-                    if local_layer_id is None or (
-                        transfer is not primary
-                        and transfer.layer_mapper is None
-                        and layer_id >= transfer.host_pool.layer_num
-                    ):
-                        continue
-                    transfer.host_pool.load_to_device_per_layer_physical(
-                        transfer.device_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        local_layer_id,
-                        self.io_backend,
-                        is_draft=transfer.is_draft,
-                    )
-                if on_layer_done is not None:
-                    on_layer_done(layer_id)
+            scope = (
+                nullcontext()
+                if self.load_scope is None
+                else self.load_scope(transfers, self.io_backend, transfer_layer_id_max)
+            )
+            with scope as loads:
+                for layer_id in range(transfer_layer_id_max):
+                    if delay_cycles:
+                        torch.cuda._sleep(delay_cycles)
+                    for index, transfer in enumerate(transfers):
+                        local_layer_id = (
+                            transfer.layer_mapper(layer_id)
+                            if transfer.layer_mapper is not None
+                            else layer_id
+                        )
+                        if local_layer_id is None or (
+                            transfer is not primary
+                            and transfer.layer_mapper is None
+                            and layer_id >= transfer.host_pool.layer_num
+                        ):
+                            continue
+                        if loads is not None and loads.load_layer(
+                            index, local_layer_id, transfer=transfer, layer=layer_id
+                        ):
+                            continue
+                        transfer.host_pool.load_to_device_per_layer_physical(
+                            transfer.device_pool,
+                            transfer.host_indices,
+                            transfer.device_indices,
+                            local_layer_id,
+                            self.io_backend,
+                            is_draft=transfer.is_draft,
+                        )
+                    if on_layer_done is not None:
+                        on_layer_done(layer_id)
         return completion
 
     @staticmethod

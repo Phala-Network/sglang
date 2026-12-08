@@ -781,6 +781,7 @@ class SWAComponent(TreeComponent):
                 if (
                     self._swa_kv_pool_host is not None
                     and self._swa_kv_pool_host.available_size() < needed
+                    and not self.cache.cache_controller.skips_next_backup()
                 ):
                     self.cache.evict_host(needed, ct)
                 self.cache.backup_node_for_write_back(x.id)

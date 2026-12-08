@@ -1271,7 +1271,11 @@ class UnifiedRadixCache(BasePrefixCache):
             # proceeds to make room on the device.
             node_id = result.mamba_backup_node_id
             mamba_host_pool = self.host_pool_group.get_pool(PoolName.MAMBA)
-            if mamba_host_pool is not None and mamba_host_pool.available_size() < 1:
+            if (
+                mamba_host_pool is not None
+                and mamba_host_pool.available_size() < 1
+                and not self.cache_controller.skips_next_backup()
+            ):
                 self.evict_host(1, self.slot_id(TREE_STATE))
             if not self.backup_node_for_write_back(node_id):
                 logger.warning(
@@ -1297,6 +1301,7 @@ class UnifiedRadixCache(BasePrefixCache):
             if (
                 window_host_pool is not None
                 and window_host_pool.available_size() < needed
+                and not self.cache_controller.skips_next_backup()
             ):
                 self.evict_host(needed, component_type)
             self.backup_node_for_write_back(node_id)
@@ -1472,10 +1477,12 @@ class UnifiedRadixCache(BasePrefixCache):
                         demote_queued()
                     backup_kv = self._evict_device_leaf(node_id, tracker)
                     if backup_kv is not None:
+                        # A declined backup is not a lack of host room: no retry.
+                        declined = self.cache_controller.skips_next_backup()
                         written = self._execute_and_commit_kv_backup(
                             backup_kv, write_back=True
                         )
-                        if written is None and pending:
+                        if written is None and pending and not declined:
                             # Make the queued victims host-evictable, as the
                             # per-victim walk would have by now, and retry once.
                             demote_queued()
@@ -2697,7 +2704,7 @@ class UnifiedRadixCache(BasePrefixCache):
             or anchor_entry.host_evict_fn is None
         ):
             host_avail = self.cache_controller.mem_pool_host.available_size()
-            if host_avail < kv_tokens:
+            if host_avail < kv_tokens and not self.cache_controller.skips_next_backup():
                 needed = kv_tokens - host_avail
                 if self.evict_host(needed) < needed:
                     return None

@@ -247,7 +247,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
             num_tokens=num_tokens,
             phase=(
                 Phase.PREFILL
-                if forward_batch.forward_mode.is_extend_without_speculative()
+                if forward_batch.forward_mode.is_extend()
                 else Phase.DECODE
             ),
             graph_mode=batch.use_cuda_graph,

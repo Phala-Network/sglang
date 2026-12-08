@@ -87,29 +87,29 @@ class TestDecodeMetadataReuse(CustomTestCase):
         self.prepare(width=2)
         self.assert_writes(6)
 
-    def test_target_verify_reuses_decode_metadata_for_its_width(self):
+    def test_target_verify_reuses_graph_metadata_for_its_width(self):
         self.backend.init_decode_cuda_graph_batch_info(4, 4)
 
         self.prepare(width=4)
-        self.assertEqual(self.backend.runner.phase, Phase.DECODE)
+        self.assertEqual(self.backend.runner.phase, Phase.PREFILL)
         self.assertEqual(self.backend.runner.num_tokens, 8)
         self.prepare(width=4)
         self.assert_writes(1)
 
-    def test_target_verify_selects_decode_dense_plan(self):
+    def test_target_verify_selects_prefill_dense_plan(self):
         self.backend.init_decode_cuda_graph_batch_info(4, 4)
         self.prepare(width=4)
 
         plan = self.backend.runner.plan_for(
             DenseLoraKind.LINEAR,
             max_rank=1,
-            in_features=8192,
-            out_features=16384,
+            in_features=512,
+            out_features=512,
             num_tokens=8,
         )
-        self.assertEqual(self.backend.runner.phase, Phase.DECODE)
-        self.assertEqual(plan.overlap, Overlap.A)
-        self.assertGreater(int(plan.a_tiles["SPLIT_K"]), 1)
+        self.assertEqual(self.backend.runner.phase, Phase.PREFILL)
+        self.assertEqual(plan.overlap, Overlap.NONE)
+        self.assertNotIn("SPLIT_K", plan.a_tiles)
 
     def test_slot_notification_and_route_reset_invalidate(self):
         self.prepare()

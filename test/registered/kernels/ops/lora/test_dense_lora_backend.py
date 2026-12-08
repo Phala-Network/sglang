@@ -204,8 +204,8 @@ def test_eager_target_verify_batch_uses_the_draft_width():
     torch.testing.assert_close(verified, layer(x)[0], rtol=0, atol=0)
 
 
-def test_target_verify_decode_plan_matches_base_prefill_and_legacy():
-    """Verify-as-decode preserves numerical parity across the canary paths."""
+def test_target_verify_prefill_plan_matches_base_and_legacy():
+    """Verify uses the shipped prefill plan across the canary paths."""
     wrap_col, k_col = _layers("column")
     draft, bs, slots = 4, 3, [0, 1, 3]
     verify = SimpleNamespace(
@@ -226,7 +226,7 @@ def test_target_verify_decode_plan_matches_base_prefill_and_legacy():
         ours, verify, slots, list(RANKS), list(SCALINGS), use_decode_cuda_graph=False
     )
     verify_output = ours_layer(x)[0].clone()
-    assert ours.runner.phase is Phase.DECODE
+    assert ours.runner.phase is Phase.PREFILL
 
     _prepare(ours, _batch([draft] * bs, slots, decode=False))
     prefill_output = ours_layer(x)[0]

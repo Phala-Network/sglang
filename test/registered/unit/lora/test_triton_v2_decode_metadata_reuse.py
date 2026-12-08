@@ -8,8 +8,10 @@ import torch
 from torch import nn
 
 from sglang.srt.lora.backend import triton_v2_backend as triton
+from sglang.srt.lora.dense.plan import DenseLoraKind, Overlap
 from sglang.srt.lora.lora_manager import LoRAManager
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.lora.utils import Phase
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.capture_mode import capture_lora_variant
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -84,6 +86,30 @@ class TestDecodeMetadataReuse(CustomTestCase):
         self.prepare(width=2)
         self.prepare(width=2)
         self.assert_writes(6)
+
+    def test_target_verify_reuses_graph_metadata_for_its_width(self):
+        self.backend.init_decode_cuda_graph_batch_info(4, 4)
+
+        self.prepare(width=4)
+        self.assertEqual(self.backend.runner.phase, Phase.PREFILL)
+        self.assertEqual(self.backend.runner.num_tokens, 8)
+        self.prepare(width=4)
+        self.assert_writes(1)
+
+    def test_target_verify_selects_prefill_dense_plan(self):
+        self.backend.init_decode_cuda_graph_batch_info(4, 4)
+        self.prepare(width=4)
+
+        plan = self.backend.runner.plan_for(
+            DenseLoraKind.LINEAR,
+            max_rank=1,
+            in_features=512,
+            out_features=512,
+            num_tokens=8,
+        )
+        self.assertEqual(self.backend.runner.phase, Phase.PREFILL)
+        self.assertEqual(plan.overlap, Overlap.NONE)
+        self.assertNotIn("SPLIT_K", plan.a_tiles)
 
     def test_slot_notification_and_route_reset_invalidate(self):
         self.prepare()

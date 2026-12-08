@@ -14,6 +14,7 @@ from sglang.srt.lora.backend.triton_backend import (  # noqa: E402
 )
 from sglang.srt.lora.backend.triton_v2_backend import TritonV2LoRABackend  # noqa: E402
 from sglang.srt.lora.dense.plan import DenseLoraKind  # noqa: E402
+from sglang.srt.lora.utils import Phase  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.runtime_context import reset_context  # noqa: E402
 from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
@@ -201,6 +202,56 @@ def test_eager_target_verify_batch_uses_the_draft_width():
     verified = layer(x)[0].clone()
     _prepare(ours, _batch([draft] * bs, slots, decode=False))
     torch.testing.assert_close(verified, layer(x)[0], rtol=0, atol=0)
+
+
+def test_target_verify_prefill_plan_matches_base_and_legacy():
+    """Verify uses the shipped prefill plan across the canary paths."""
+    wrap_col, k_col = _layers("column")
+    draft, bs, slots = 4, 3, [0, 1, 3]
+    verify = SimpleNamespace(
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        batch_size=bs,
+        extend_seq_lens=None,
+        extend_seq_lens_cpu=None,
+        extend_num_tokens=None,
+        spec_info=SimpleNamespace(draft_token_num=draft),
+        return_logprob=False,
+        extend_logprob_start_lens_cpu=None,
+    )
+    x = torch.randn(bs * draft, k_col, device=DEVICE, dtype=DTYPE)
+
+    ours = TritonV2LoRABackend(SLOTS, DEVICE)
+    ours_layer = wrap_col(ours)
+    _prepare_batch(
+        ours, verify, slots, list(RANKS), list(SCALINGS), use_decode_cuda_graph=False
+    )
+    verify_output = ours_layer(x)[0].clone()
+    assert ours.runner.phase is Phase.PREFILL
+
+    _prepare(ours, _batch([draft] * bs, slots, decode=False))
+    prefill_output = ours_layer(x)[0]
+    torch.testing.assert_close(
+        verify_output.float(), prefill_output.float(), rtol=2e-2, atol=2e-2
+    )
+
+    legacy = TritonLoRABackend(SLOTS, DEVICE)
+    legacy_layer = wrap_col(legacy)
+    _prepare_batch(
+        legacy, verify, slots, list(RANKS), list(SCALINGS), use_decode_cuda_graph=False
+    )
+    legacy_output = legacy_layer(x)[0]
+    torch.testing.assert_close(
+        verify_output.float(), legacy_output.float(), rtol=2e-2, atol=2e-2
+    )
+
+    _prepare_batch(
+        ours, verify, slots, [0] * SLOTS, [0.0] * SLOTS, use_decode_cuda_graph=False
+    )
+    zero_adapter_output = ours_layer(x)[0]
+    base_output = torch.nn.functional.linear(x, ours_layer.base_layer.weight)
+    torch.testing.assert_close(
+        zero_adapter_output.float(), base_output.float(), rtol=0, atol=0
+    )
 
 
 @pytest.mark.parametrize("request_capacity", [None, 48])

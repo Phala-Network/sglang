@@ -16,7 +16,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskOutput,
 )
-from sglang.srt.managers import io_struct
+from sglang.srt.managers import cc_d2h_helper, io_struct
 from sglang.srt.managers.auxiliary_output import append_auxiliary_output
 from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
@@ -55,13 +55,13 @@ logger = logging.getLogger(__name__)
 # Async copy of the top logprobs to the host: one copy for the [rows, k] tensor
 # (every row asks the same k), or one batched copy for the per-row list.
 def _async_d2h_top_logprobs(
-    rows: Optional[Union[torch.Tensor, List]],
+    rows: Optional[Union[torch.Tensor, List]], d2h=None
 ) -> Optional[Union[torch.Tensor, List]]:
     if rows is None:
         return None
     if torch.is_tensor(rows):
-        return _async_d2h(rows)
-    return _async_d2h_rows(rows)
+        return (d2h or _async_d2h)(rows)
+    return _async_d2h_rows(rows, d2h)
 
 
 def allocate_distinct_stream(device_module, avoid_streams):
@@ -88,15 +88,16 @@ def is_war_barrier_enabled() -> bool:
     )
 
 
-def _async_d2h_rows(rows: List[Any]) -> List[Any]:
+def _async_d2h_rows(rows: List[Any], d2h=None) -> List[Any]:
     """`_async_d2h` over per-request rows with one host buffer and one copy.
 
     The rows come back as host views with their shapes, in order; entries that
     are not tensors pass through.
     """
+    d2h = d2h or _async_d2h
     tensors = [row for row in rows if torch.is_tensor(row)]
     if len(tensors) < 2 or len({row.dtype for row in tensors}) > 1:
-        return [_async_d2h(row) if torch.is_tensor(row) else row for row in rows]
+        return [d2h(row) if torch.is_tensor(row) else row for row in rows]
     flat = torch.cat([row.reshape(-1) for row in tensors])
     device = flat.device
     if device.type != "cpu" and is_pin_memory_available(device):
@@ -104,7 +105,7 @@ def _async_d2h_rows(rows: List[Any]) -> List[Any]:
         stream = torch.get_device_module(device).current_stream()
         for row in tensors:
             row.record_stream(stream)
-    host = _async_d2h(flat)
+    host = d2h(flat)
     host_rows = iter(
         chunk.view(row.shape)
         for chunk, row in zip(host.split([row.numel() for row in tensors]), tensors)
@@ -244,43 +245,56 @@ class GenerationBatchResult:
         Only the tensors which are needed for processing results are copied,
         e.g., next_token_ids, logits outputs
         """
+        if cc_d2h_helper.enabled() and self.copy_done is not None:
+            cc_d2h_helper.copy_result_to_cpu(
+                self,
+                self._copy_to_cpu,
+                _async_d2h,
+                return_logprob,
+                return_hidden_states,
+            )
+            return
+        self._copy_to_cpu(_async_d2h, return_logprob, return_hidden_states)
+
+    def _copy_to_cpu(
+        self, d2h, return_logprob: bool, return_hidden_states: bool
+    ) -> None:
         if return_logprob:
             if self.logits_output.next_token_logprobs is not None:
-                self.logits_output.next_token_logprobs = _async_d2h(
+                self.logits_output.next_token_logprobs = d2h(
                     self.logits_output.next_token_logprobs
                 )
             if self.logits_output.input_token_logprobs is not None:
-                self.logits_output.input_token_logprobs = _async_d2h(
+                self.logits_output.input_token_logprobs = d2h(
                     self.logits_output.input_token_logprobs
                 )
             self.logits_output.next_token_top_logprobs_val = _async_d2h_top_logprobs(
-                self.logits_output.next_token_top_logprobs_val
+                self.logits_output.next_token_top_logprobs_val, d2h
             )
             self.logits_output.next_token_top_logprobs_idx = _async_d2h_top_logprobs(
-                self.logits_output.next_token_top_logprobs_idx
+                self.logits_output.next_token_top_logprobs_idx, d2h
             )
             if self.logits_output.next_token_token_ids_logprobs_val is not None:
                 self.logits_output.next_token_token_ids_logprobs_val = _async_d2h_rows(
-                    self.logits_output.next_token_token_ids_logprobs_val
+                    self.logits_output.next_token_token_ids_logprobs_val, d2h
                 )
         if return_hidden_states and self.logits_output.hidden_states is not None:
-            self.logits_output.hidden_states = _async_d2h(
-                self.logits_output.hidden_states
-            )
-        self.next_token_ids = _async_d2h(self.next_token_ids)
+            self.logits_output.hidden_states = d2h(self.logits_output.hidden_states)
+        self.next_token_ids = d2h(self.next_token_ids)
 
         if self.accept_lens is not None:
-            self.accept_lens = _async_d2h(self.accept_lens)
+            self.accept_lens = d2h(self.accept_lens)
 
         if self.block_accept_lens is not None:
-            self.block_accept_lens = _async_d2h(self.block_accept_lens)
+            self.block_accept_lens = d2h(self.block_accept_lens)
 
         if self.cap_lens is not None:
-            self.cap_lens = _async_d2h(self.cap_lens)
+            self.cap_lens = d2h(self.cap_lens)
 
         # Sub-objects only declare their device fields; the single copy+safety
-        # primitive (_async_d2h: pinned D2H + record_stream) is injected here so
-        # all device->host copying and lifetime safety lives in one place.
+        # primitive (d2h, by default _async_d2h: pinned D2H + record_stream) is
+        # injected here so all device->host copying and lifetime safety lives in
+        # one place.
         sampling_mask_output = (
             self.logits_output.sampling_mask_output
             if self.logits_output is not None
@@ -294,20 +308,20 @@ class GenerationBatchResult:
             self.expert_distribution_metrics,
         ):
             if holder is not None:
-                holder.map_device_tensors(_async_d2h)
+                holder.map_device_tensors(d2h)
 
-        self.copy_auxiliary_output_to_cpu()
+        self.copy_auxiliary_output_to_cpu(d2h)
 
         self.copy_done.record()
 
-    def copy_auxiliary_output_to_cpu(self) -> None:
+    def copy_auxiliary_output_to_cpu(self, d2h=None) -> None:
         if self.logits_output is None or self.auxiliary_host_output is not None:
             return
         device_output = append_auxiliary_output(
             self.forward_auxiliary_output, self.logits_output.auxiliary_device_output
         )
         if device_output is not None:
-            self.auxiliary_host_output = device_output.copy_to_host(_async_d2h)
+            self.auxiliary_host_output = device_output.copy_to_host(d2h or _async_d2h)
             self.logits_output.auxiliary_device_output = None
             self.forward_auxiliary_output = None
 

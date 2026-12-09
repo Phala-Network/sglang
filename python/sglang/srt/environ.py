@@ -2986,6 +2986,13 @@ class Envs:
     # General plugins that must load and run; startup fails otherwise.
     SGLANG_REQUIRED_PLUGINS = EnvStr("")
 
+    # phala: cc perf
+    # NVIDIA CC: copy overlap results to the host from a helper process, so the
+    # scheduler does not block on the forward (managers/cc_d2h_helper.py).
+    SGLANG_CC_D2H_HELPER = EnvBool(False)
+    SGLANG_CC_D2H_HELPER_SLOTS = EnvInt(32)
+    SGLANG_CC_D2H_HELPER_SLOT_KB = EnvInt(1024)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

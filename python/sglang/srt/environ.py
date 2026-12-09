@@ -3052,6 +3052,11 @@ class Envs:
     SGLANG_PREFILL_DECODE_TIME_RATIO = EnvFloat(0.0)
     SGLANG_PREFILL_DECODE_TIME_MIN_S = EnvFloat(0.2)
 
+    # phala: mamba
+    # Share of --hicache-size for the mamba host pool of hybrid models; unset splits it
+    # in proportion to the device pools.
+    SGLANG_HICACHE_MAMBA_SHARE = EnvFloat(None)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

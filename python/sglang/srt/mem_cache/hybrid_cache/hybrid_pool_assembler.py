@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
@@ -224,8 +225,17 @@ def build_kv_host_pool(
 
 
 def _split_hicache_size(
-    hicache_size: int, kv_pools: tuple[Any, ...]
+    hicache_size: int, kv_pools: tuple[Any, ...], last_share: Optional[float] = None
 ) -> tuple[float, ...]:
+    """Split the host budget in proportion to the device pools, or give the last pool
+    `last_share` of it and split the rest that way."""
+    if last_share is not None:
+        if not 0 < last_share < 1:
+            raise ValueError(
+                f"SGLANG_HICACHE_MAMBA_SHARE must be in (0, 1), got {last_share}"
+            )
+        rest = _split_hicache_size(hicache_size * (1 - last_share), kv_pools[:-1])
+        return (*rest, hicache_size * last_share)
     device_pool_sizes = []
     for kv_pool in kv_pools:
         size_bytes = kv_pool.host_capacity_bytes
@@ -1282,7 +1292,9 @@ def build_hybrid_mamba_stack(
     kv_host_size, mamba_host_size = None, 0
     if get_memory().hicache_size > 0:
         kv_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (kv_pool, mamba_pool)
+            get_memory().hicache_size,
+            (kv_pool, mamba_pool),
+            envs.SGLANG_HICACHE_MAMBA_SHARE.get(),
         )
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
@@ -1355,7 +1367,9 @@ def build_hybrid_mamba_swa_stack(
     kv_host_size, swa_host_size, mamba_host_size = None, None, 0
     if get_memory().hicache_size > 0:
         kv_host_size, swa_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (full_kv_pool, swa_kv_pool, mamba_pool)
+            get_memory().hicache_size,
+            (full_kv_pool, swa_kv_pool, mamba_pool),
+            envs.SGLANG_HICACHE_MAMBA_SHARE.get(),
         )
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
@@ -1487,12 +1501,18 @@ def build_unified_host_stack(
 
     host_sizes = {s.name: 0 if s.holds_state else None for s in sub_pools}
     if memory.hicache_size > 0 and envelope is None:
+        order, share = sub_pools, envs.SGLANG_HICACHE_MAMBA_SHARE.get()
+        if share is not None:
+            # A state sub-pool goes last, where the share applies.
+            order = sorted(sub_pools, key=lambda s: s.holds_state)
+            share = share if order[-1].holds_state else None
         host_sizes = dict(
             zip(
-                host_sizes,
+                (s.name for s in order),
                 _split_hicache_size(
                     memory.hicache_size,
-                    tuple(storage.view(s.name) for s in sub_pools),
+                    tuple(storage.view(s.name) for s in order),
+                    share,
                 ),
             )
         )

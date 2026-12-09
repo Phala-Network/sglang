@@ -1128,7 +1128,11 @@ class SchedulerBatchResultProcessor:
                 if req is batch.chunked_req:
                     output_ids.append([])
                     continue
-                if req.grammar is not None and still_in_batch_rows[i]:
+                if (
+                    req.grammar is not None
+                    and still_in_batch_rows[i]
+                    and req.discard_output_reason is None
+                ):
                     self._accept_grammar_tokens(req, next_token_ids[i])
                 if self.uocr_runtime is not None and self.uocr_runtime.splices_prefill(
                     req

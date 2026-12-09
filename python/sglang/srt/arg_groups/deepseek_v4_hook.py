@@ -53,7 +53,29 @@ def _attention_is_tensor_parallel(cfg) -> bool:
 
 def _lora_requested(cfg) -> bool:
     # --lora-paths becomes enable_lora only later, in check_lora_server_args
-    return bool(cfg.enable_lora) or (cfg.enable_lora is None and bool(cfg.lora_paths))
+    enable_lora = getattr(cfg, "enable_lora", False)
+    return bool(enable_lora) or (
+        enable_lora is None and bool(getattr(cfg, "lora_paths", None))
+    )
+
+
+def _validate_deepseek_v4_lora(cfg) -> None:
+    if not _lora_requested(cfg):
+        return
+    unsupported = (
+        # decode attention TP slices the raw attention linears, not a LoRA wrapper or its A/B
+        ("--enable-cp-decode-attn-tp", cfg.enable_cp_decode_attn_tp),
+        # the TBO MoE runs on rows the LoRA batch info does not describe
+        ("--enable-two-batch-overlap", cfg.enable_two_batch_overlap),
+        # these fold the shared expert into the routed MoE, dropping its LoRA
+        ("--moe-a2a-backend megamoe", cfg.moe_a2a_backend == "megamoe"),
+        ("--enforce-shared-experts-fusion", cfg.enforce_shared_experts_fusion),
+        # waterfill enforces shared-experts fusion
+        ("--enable-waterfill", cfg.enable_waterfill),
+    )
+    for flag, enabled in unsupported:
+        if enabled:
+            raise ValueError(f"DeepSeekV4 {flag} does not support LoRA yet.")
 
 
 def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
@@ -260,13 +282,9 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
 
 
 def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
-    """Validate DeepSeek V4 context-parallel configuration."""
+    """Validate DeepSeek V4 context-parallel and LoRA configuration."""
     cfg = resolving_view(server_args)
-    if cfg.enable_cp_decode_attn_tp and _lora_requested(cfg):
-        # decode attention TP slices the raw attention linears, not a LoRA wrapper or its A/B
-        raise ValueError(
-            "DeepSeekV4 --enable-cp-decode-attn-tp does not support LoRA yet."
-        )
+    _validate_deepseek_v4_lora(cfg)
     if not cfg.enable_prefill_cp:
         return
 

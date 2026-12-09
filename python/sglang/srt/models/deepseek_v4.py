@@ -3119,13 +3119,15 @@ class MQALayer(MqaAttentionBase):
         # a fused inverse RoPE leaves no wo_a input for the adapter, and its delta
         # must join wo_a's bf16 output before wo_b's input is quantized
         wo_a_lora = isinstance(self.wo_a, ColumnParallelLinearWithLoRA)
+        # a LoRA wrapper mirrors only weight/bias; scales and quant state are the base's
+        wo_a_base = unwrap_lora_layer(self.wo_a)
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
             o = _wo_a_fp8_mxscale_prequant(
                 *o,
-                self.wo_a.weight.view(G, self.o_lora_rank, -1),
-                self.wo_a.weight_scale_inv.data,
+                wo_a_base.weight.view(G, self.o_lora_rank, -1),
+                wo_a_base.weight_scale_inv.data,
             )
         elif (
             self.wo_a_fp8
@@ -3145,8 +3147,8 @@ class MQALayer(MqaAttentionBase):
                 cos_c,
                 sin_c,
                 G,
-                self.wo_a.weight.view(G, self.o_lora_rank, -1),
-                self.wo_a.weight_scale_inv.data,
+                wo_a_base.weight.view(G, self.o_lora_rank, -1),
+                wo_a_base.weight_scale_inv.data,
             )
         else:
             fuse_mxfp8_quant = (
@@ -3194,7 +3196,7 @@ class MQALayer(MqaAttentionBase):
             wo_a_input = o
 
             if fuse_rope_wo_a:
-                wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+                wo_a = wo_a_base.weight.view(self.n_local_groups, self.o_lora_rank, -1)
                 out = fused_rope_wo_a_bf16(
                     o,
                     wo_a,
@@ -3209,12 +3211,12 @@ class MQALayer(MqaAttentionBase):
                 )
                 o = npu_matmul_ops.transpose_quant_batchmatmul(
                     o,
-                    self.wo_a.weight,
+                    wo_a_base.weight,
                     dtype=torch.bfloat16,
                     bias=None,
                     group_sizes=(0, 0, 32),
                     x1_scale=o_scale.view(torch.float8_e8m0fnu),
-                    x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
+                    x2_scale=wo_a_base.weight_scale_inv.view(torch.float8_e8m0fnu),
                     perm_x1=(1, 0, 2),
                     perm_x2=(0, 1, 2),
                     perm_y=(1, 0, 2),
@@ -3226,8 +3228,8 @@ class MQALayer(MqaAttentionBase):
                 T, G, D = o.shape
                 o = _wo_a_fp8_mxscale(
                     o,
-                    self.wo_a.weight.view(G, self.o_lora_rank, D),
-                    self.wo_a.weight_scale_inv.data,
+                    wo_a_base.weight.view(G, self.o_lora_rank, D),
+                    wo_a_base.weight_scale_inv.data,
                 )
             elif self.wo_a_fp8:
                 T, G, D = o.shape
@@ -3257,12 +3259,12 @@ class MQALayer(MqaAttentionBase):
                 o = _fp8_wo_a_einsum(
                     o_fp8,
                     o_s,
-                    self.wo_a.weight.view(G, R, D),
-                    self.wo_a.weight_scale_inv.data,
+                    wo_a_base.weight.view(G, R, D),
+                    wo_a_base.weight_scale_inv.data,
                     recipe=recipe,
                 )
             else:
-                wo_a_weight = getattr(self.wo_a, "weight", None)
+                wo_a_weight = getattr(wo_a_base, "weight", None)
                 if wo_a_weight is not None:
                     if (
                         _NPU_BF16_WO_A_GEMM
@@ -3296,8 +3298,8 @@ class MQALayer(MqaAttentionBase):
                 else:
                     o = _apply_gguf_grouped_wo_a(
                         o,
-                        self.wo_a.qweight,
-                        self.wo_a.qweight_type.weight_type,
+                        wo_a_base.qweight,
+                        wo_a_base.qweight_type.weight_type,
                         self.o_lora_rank,
                     )
             if wo_a_lora:

@@ -4,10 +4,16 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.lora.backend.triton_backend import TritonLoRABackend
 from sglang.srt.lora.layers import ColumnParallelLinearWithLoRA
 from sglang.srt.lora.lora_config import get_normalized_target_modules
+from sglang.srt.lora.mem_pool import LoRAMemoryPool
+from sglang.srt.lora.utils import LoRABatchInfo
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -15,6 +21,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM as Model
 from sglang.srt.models.deepseek_v4 import MQALayer
+from sglang.srt.models.gpt_oss import GptOssForCausalLM
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
@@ -172,21 +179,93 @@ class TestMegaAttentionUnderLoRA(CustomTestCase):
                 )
 
 
-class TestCpDecodeAttnTpUnderLoRA(CustomTestCase):
-    """Decode attention TP slices the raw linears, not a LoRA wrapper."""
+class TestUnsupportedFeaturesUnderLoRA(CustomTestCase):
+    """CP decode attention TP slices the raw linears; TBO runs the MoE on rows the
+    LoRA batch info does not describe; MegaMoE and shared-experts fusion fold the
+    shared expert into the routed MoE, dropping its adapter."""
+
+    FEATURES = {
+        "cp_decode_attn_tp": {"enable_cp_decode_attn_tp": True},
+        "tbo": {"enable_two_batch_overlap": True},
+        "megamoe": {"moe_a2a_backend": "megamoe"},
+        "shared_experts_fusion": {"enforce_shared_experts_fusion": True},
+        "waterfill": {"enable_waterfill": True},
+    }
 
     def test_rejected_for_every_lora_request(self):
-        deepseek_v4_hook.validate_deepseek_v4_cp(
-            _server_args(enable_cp_decode_attn_tp=True, **LORA_DISABLED)
+        for feature, flags in self.FEATURES.items():
+            deepseek_v4_hook.validate_deepseek_v4_cp(
+                _server_args(**flags, **LORA_DISABLED)
+            )
+            for name, lora in LORA_REQUESTS.items():
+                with (
+                    self.subTest(feature=feature, lora=name),
+                    self.assertRaisesRegex(ValueError, "does not support LoRA"),
+                ):
+                    deepseek_v4_hook.validate_deepseek_v4_cp(
+                        _server_args(**flags, **lora)
+                    )
+
+
+class TestHasMoeModuleAfterWrapping(CustomTestCase):
+    """init_lora_modules() wraps the experts before the pool asks, so an anchored
+    should_apply_lora (gpt-oss) must still see them at `<name>.base_layer`."""
+
+    @staticmethod
+    def _model(wrap: bool):
+        experts = FusedMoE.__new__(FusedMoE)
+        torch.nn.Module.__init__(experts)
+        if wrap:
+            wrapper = torch.nn.Module()
+            wrapper.base_layer = experts
+            experts = wrapper
+        model = torch.nn.Module()
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        model.model.layers[0].mlp = torch.nn.Module()
+        model.model.layers[0].mlp.experts = experts
+        model.should_apply_lora = lambda name: bool(
+            GptOssForCausalLM._lora_pattern_moe.match(name)
         )
-        for name, lora in LORA_REQUESTS.items():
-            with (
-                self.subTest(name),
-                self.assertRaisesRegex(ValueError, "does not support LoRA"),
-            ):
-                deepseek_v4_hook.validate_deepseek_v4_cp(
-                    _server_args(enable_cp_decode_attn_tp=True, **lora)
-                )
+        return model
+
+    def test_wrapped_and_unwrapped_experts_count_as_moe(self):
+        for wrap in (False, True):
+            with self.subTest(wrap=wrap):
+                self.assertTrue(LoRAMemoryPool._has_moe_module(self._model(wrap)))
+
+    def test_deepseek_v4_routed_experts_get_no_moe_buffers(self):
+        model = self._model(wrap=False)
+        model.should_apply_lora = lambda name: Model.should_apply_lora(Model, name)
+        self.assertFalse(LoRAMemoryPool._has_moe_module(model))
+
+
+class TestGroupedSgemmBatchInfos(CustomTestCase):
+    def test_segments_repeat_per_group_and_b_routes_to_the_group_slice(self):
+        info = LoRABatchInfo(
+            use_cuda_graph=False,
+            bs=2,
+            num_segments=2,
+            seg_indptr=torch.tensor([0, 3, 5], dtype=torch.int32),
+            weight_indices=torch.tensor([1, 0], dtype=torch.int32),
+            lora_ranks=torch.tensor([8, 16], dtype=torch.int32),
+            scalings=torch.tensor([0.5, 2.0]),
+            max_len=3,
+            seg_lens=torch.tensor([3, 2], dtype=torch.int32),
+        )
+        backend = TritonLoRABackend.__new__(TritonLoRABackend)
+        backend._sgemm_info = lambda: info
+        a, b = backend.grouped_sgemm_batch_infos(num_groups=2, num_tokens=5)
+        for x in (a, b):
+            self.assertEqual((x.bs, x.num_segments, x.expected_tokens), (4, 4, 10))
+            self.assertEqual(x.seg_indptr.tolist(), [0, 3, 5, 8, 10])
+            self.assertEqual(x.seg_lens.tolist(), [3, 2, 3, 2])
+        self.assertEqual(a.weight_indices.tolist(), [1, 0, 1, 0])
+        self.assertEqual(a.lora_ranks.tolist(), [8, 16])
+        # adapter * num_groups + group
+        self.assertEqual(b.weight_indices.tolist(), [2, 0, 3, 1])
+        self.assertEqual(b.lora_ranks.tolist(), [8, 8, 16, 16])
+        self.assertEqual(b.scalings.tolist(), [0.5, 0.5, 2.0, 2.0])
 
 
 class TestWoAFusedQuantUnderLoRA(CustomTestCase):

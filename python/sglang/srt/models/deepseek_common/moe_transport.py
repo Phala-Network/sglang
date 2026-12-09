@@ -309,7 +309,14 @@ class MoeRowTransport(ComputeTransport):
             )
         with (
             get_forward().scoped(
-                mlp_reduce_scatter=self.mlp_reduce_scatter, defer_moe_finalize=False
+                mlp_reduce_scatter=self.mlp_reduce_scatter,
+                defer_moe_finalize=False,
+                # the MLP runs on the rows gathered from every attention-DP rank
+                lora_batch_layout=(
+                    LoRABatchLayout.TP_GLOBAL
+                    if self._use_tp_moe_gather
+                    else get_forward().lora_batch_layout
+                ),
             ),
             self.gathered_rows,
             row_layout,
@@ -478,10 +485,7 @@ def _tbo_run_moe(layer, hidden, batch, do_shared_local):
         # micro-batch together and no kernel launches on zero rows.
         return hidden
     global_ids = batch._tbo_global_input_ids
-    # the TBO MoE runs on the rows gathered from every attention-DP rank
-    with get_forward().scoped(
-        mlp_reduce_scatter=True, lora_batch_layout=LoRABatchLayout.TP_GLOBAL
-    ):
+    with get_forward().scoped(mlp_reduce_scatter=True):
         return layer.mlp(
             hidden,
             batch,

@@ -213,6 +213,9 @@ class OpenAIServingCompletion(OpenAIServingBase):
             first_chunk = await generator.__anext__()
         except ValueError as e:
             return self.create_error_response(str(e))
+        if (error := self.initial_stream_error(first_chunk)) is not None:
+            await generator.aclose()
+            return error
 
         async def prepend_first_chunk():
             try:

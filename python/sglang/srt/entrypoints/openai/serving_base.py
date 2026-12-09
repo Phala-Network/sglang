@@ -253,6 +253,31 @@ class OpenAIServingBase(ABC):
         )
         return ORJSONResponse(content=error.model_dump(), status_code=status_code)
 
+    def initial_stream_error(self, first_chunk: str) -> Optional[ORJSONResponse]:
+        """The HTTP error response for a stream whose first event is an error.
+
+        An abort with a status (e.g. a grammar that fails to compile) reaches
+        the stream as an SSE error event. Before any output the headers are
+        not sent yet, so it keeps its status instead of a 200.
+        """
+        if not isinstance(first_chunk, str) or not first_chunk.startswith("data:"):
+            return None
+        try:
+            error = json.loads(first_chunk[5:]).get("error")
+        except (AttributeError, ValueError):
+            return None
+        if not isinstance(error, dict):
+            return None
+        status = error.get("code", 400)
+        if type(status) is not int or not 400 <= status <= 599:
+            return None
+        return self.create_error_response(
+            message=error.get("message", "Request failed before output"),
+            err_type=error.get("type", "BadRequestError"),
+            status_code=status,
+            param=error.get("param"),
+        )
+
     def create_streaming_error_response(
         self,
         message: str,

@@ -1245,7 +1245,14 @@ class ModelConfig:
             context_length=(
                 context_length if context_length is not None else cfg.context_length
             ),
-            model_override_args=cfg.json_model_override_args,
+            # The target's overrides (e.g. its YaRN rope_parameters) do not fit a
+            # DFlash draft, which has its own rope and no text_config.
+            model_override_args=(
+                "{}"
+                if is_draft_model
+                and (cfg.speculative_algorithm or "").upper() == "DFLASH"
+                else cfg.json_model_override_args
+            ),
             is_embedding=cfg.is_embedding,
             enable_multimodal=(
                 False if cfg.disable_multimodal else cfg.enable_multimodal

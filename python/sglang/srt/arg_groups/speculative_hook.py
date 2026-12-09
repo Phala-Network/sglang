@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import os
 from typing import TYPE_CHECKING, Optional
@@ -1056,13 +1055,13 @@ def _handle_dspark(server_args: ServerArgs) -> None:
 
 
 def _load_draft_hf_config(cfg):
+    # The draft's own config: --json-model-override-args is the target's.
     from sglang.srt.hf_transformers import get_config
 
     return get_config(
         cfg.speculative_draft_model_path,
         trust_remote_code=cfg.trust_remote_code,
         revision=cfg.speculative_draft_model_revision,
-        model_override_args=json.loads(cfg.json_model_override_args),
     )
 
 

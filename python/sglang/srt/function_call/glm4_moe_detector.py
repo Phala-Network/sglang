@@ -1190,10 +1190,28 @@ def _glm_build_tool_call_rules(
             )
             prop_kv_pairs[prop_name] = pair
 
-        # Non-strict arguments may be omitted, repeated, or emitted in any order.
         all_props = list(properties.keys())
+        # A forced call carries its required arguments: each key at most once, the
+        # required ones in schema order and always. Top-level ones only: under a
+        # composition the required keys depend on the branch.
+        declared = params.get("required")
+        required_keys = (
+            [k for k in all_props if k in declared]
+            if required
+            and isinstance(declared, list)
+            and not any(k in params for k in ("allOf", "anyOf", "oneOf"))
+            else None
+        )
 
-        if all_props:
+        if required_keys is not None and all_props:
+            items = []
+            for k in all_props:
+                sep = kv_separator if items else ""
+                pair = f"{sep} {prop_kv_pairs[k]}"
+                items.append(pair if k in required_keys else f"( {pair} )?")
+            arguments_rule = " ".join(items)
+        elif all_props:
+            # Non-strict arguments may be omitted, repeated, or emitted in any order.
             all_choices = " | ".join(prop_kv_pairs[k] for k in all_props)
             arguments_rule = (
                 f"( ( {all_choices} ) ( {kv_separator} ( {all_choices} ) )* )?"
@@ -1206,8 +1224,11 @@ def _glm_build_tool_call_rules(
                 f'"{special_tokens.end_of_value}" {kv_separator} )*'
             )
 
+        call_arguments = f"arguments_{namehash} {extra_seperator}"
+        if not required_keys:
+            call_arguments = f"( {call_arguments} )?"
         rules.append(
-            f'call_{namehash} ::= "{tool_name}" {extra_seperator} ( arguments_{namehash} {extra_seperator} )?'
+            f'call_{namehash} ::= "{tool_name}" {extra_seperator} {call_arguments}'
         )
         rules.append(f"arguments_{namehash} ::= {arguments_rule}")
 
@@ -1315,8 +1336,13 @@ def generate_glm_grammar(
         )
     )
 
+    # A forced call (tool_choice required or named) admits no free text before the
+    # calls: the grammar only ends after a call, so a model that starts answering in
+    # text would write until max_tokens.
     ebnf_lines.append(
-        f"text_block ::= ( {extra_seperator} text_without_special_tokens )?"
+        'text_block ::= ""'
+        if required and functions
+        else f"text_block ::= ( {extra_seperator} text_without_special_tokens )?"
     )
 
     if functions:

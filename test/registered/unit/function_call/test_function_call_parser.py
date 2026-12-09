@@ -4124,7 +4124,7 @@ class TestGlm47FullAssistantGrammar(unittest.TestCase):
                         )
                         self.assertEqual(
                             self._accepts(grammar, prefix + alpha * 2),
-                            parallel and choice != "none",
+                            parallel and choice in ("auto", "required"),
                         )
 
     def test_enum_json_types_and_boolean_schemas(self):

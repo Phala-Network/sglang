@@ -423,7 +423,9 @@ class FunctionCallParser:
                         accommodate_chat_template=True,
                         allow_multiple_assistant_turns=False,
                         required=is_required,
-                        parallel_tool_calls=parallel_tool_calls,
+                        # A named tool_choice asks for that one call.
+                        parallel_tool_calls=parallel_tool_calls
+                        and not isinstance(tool_choice, ToolChoice),
                     ),
                 )
             # Highest priority: model-native structural_tag when available.

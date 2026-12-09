@@ -51,6 +51,7 @@ from sglang.srt.entrypoints.openai import (
     chat_encoding_adapters,
     encoding_dsv32,
 )
+from sglang.srt.entrypoints.openai.glm53_reasoning import Glm53ReasoningMixin
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
@@ -392,7 +393,7 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
     return config or None
 
 
-class OpenAIServingChat(OpenAIServingBase):
+class OpenAIServingChat(Glm53ReasoningMixin, OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
 
     _default_sampling_params_logged = False
@@ -570,6 +571,7 @@ class OpenAIServingChat(OpenAIServingBase):
             # Only process string content, ignore multimodal content (lists)
             if isinstance(last_content, str):
                 if request.continue_final_message:
+                    self._check_glm53_continuation(request, last_content)
                     # Extract content and remove the assistant message
                     assistant_prefix = last_content
                     request._continuation_prefix = assistant_prefix
@@ -1342,7 +1344,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 f"Harmony does not support reasoning effort {reasoning_effort}"
             )
 
-        if reasoning_effort is not None:
+        if reasoning_effort is not None and not (
+            self._uses_glm53_chat_template() and request.reasoning_effort == "none"
+        ):
             request.reasoning_effort = reasoning_effort
 
     def _convert_to_internal_request(
@@ -1402,6 +1406,23 @@ class OpenAIServingChat(OpenAIServingBase):
             processed_messages.require_reasoning
             and self._continues_open_reasoning(request),
         )
+        max_thinking_tokens = None
+        if processed_messages.require_reasoning:
+            if self._uses_glm53_chat_template():
+                max_thinking_tokens = self._glm53_max_thinking_tokens(
+                    request.reasoning_effort,
+                    sampling_params.get("max_new_tokens"),
+                    request.reasoning_max_tokens,
+                )
+                if max_thinking_tokens is not None:
+                    # With a per-request thinking budget the reasoner backend owns
+                    # the thinking block, so the GLM47 grammar is the suffix only.
+                    sampling_params.pop("ebnf_full_assistant", None)
+            else:
+                max_thinking_tokens = self._deepseek_v4_max_thinking_tokens(
+                    sampling_params.get("max_new_tokens"),
+                    request.reasoning_max_tokens,
+                )
 
         # Handle single vs multiple requests
         if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
@@ -1466,14 +1487,7 @@ class OpenAIServingChat(OpenAIServingBase):
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
             require_reasoning=processed_messages.require_reasoning,
-            max_thinking_tokens=(
-                self._deepseek_v4_max_thinking_tokens(
-                    sampling_params.get("max_new_tokens"),
-                    request.reasoning_max_tokens,
-                )
-                if processed_messages.require_reasoning
-                else None
-            ),
+            max_thinking_tokens=max_thinking_tokens,
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
             custom_labels=custom_labels,
@@ -1905,6 +1919,14 @@ class OpenAIServingChat(OpenAIServingBase):
             enable_thinking = (request.chat_template_kwargs or {}).get(
                 "enable_thinking"
             )
+            if self._uses_glm53_chat_template():
+                # A thinking budget hands the thinking block to the reasoner backend.
+                enable_thinking = thinking_mode and (
+                    self._glm53_max_thinking_tokens(
+                        request.reasoning_effort, None, request.reasoning_max_tokens
+                    )
+                    is None
+                )
             parser = FunctionCallParser(effective_tools, self.tool_call_parser)
             tool_call_constraint = parser.get_structure_constraint(
                 request.tool_choice,
@@ -2016,7 +2038,9 @@ class OpenAIServingChat(OpenAIServingBase):
         if request.input_ids is not None:
             result = MessageProcessingResult(
                 prompt="",
-                prompt_ids=request.input_ids,
+                prompt_ids=self._close_glm53_reasoning_prefill(
+                    request, request.input_ids
+                ),
                 image_data=request._input_image_data,
                 audio_data=None,
                 video_data=None,
@@ -2388,6 +2412,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     # and TypeError (e.g., tojson filter on Jinja2 Undefined variables)
                     # should be treated as client errors (400 BadRequest)
                     raise ValueError(str(template_error)) from template_error
+
+            closed_prompt_ids = self._close_glm53_reasoning_prefill(request, prompt_ids)
+            if closed_prompt_ids is not prompt_ids:
+                prompt_ids = closed_prompt_ids
+                decoded_prompt = None
 
             # Append assistant prefix if continue_final_message is enabled
             if assistant_prefix:
@@ -3203,10 +3232,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     )
                 )
             elif self.reasoning_parser and request.separate_reasoning:
-                force_reasoning = (
-                    self.template_manager.force_reasoning
-                    or self._get_reasoning_from_request(request)
-                )
+                force_reasoning = self._should_force_reasoning(request)
                 try:
                     parser = ReasoningParser(
                         model_type=self.reasoning_parser,
@@ -3613,10 +3639,7 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> tuple[str | None, str]:
         """Process reasoning content in streaming response"""
         if index not in reasoning_parser_dict:
-            is_force_reasoning = (
-                self.template_manager.force_reasoning
-                or self._get_reasoning_from_request(request)
-            )
+            is_force_reasoning = self._should_force_reasoning(request)
             reasoning_parser_dict[index] = ReasoningParser(
                 self.reasoning_parser,
                 request.stream_reasoning,
@@ -3838,6 +3861,9 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         if not self.reasoning_parser:
             return False
+
+        if self._uses_glm53_chat_template():
+            return self._glm53_reasoning_enabled(request)
 
         if self.reasoning_parser == "iquest_q1":
             return IQuestQ1ReasoningDetector.thinking_enabled(

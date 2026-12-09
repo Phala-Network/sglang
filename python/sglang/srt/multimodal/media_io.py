@@ -1006,6 +1006,10 @@ def _load_image(
     try:
         image = Image.open(BytesIO(image_bytes))
     except (OSError, SyntaxError) as e:
+        # phala: multimodal. Pillow's malformed-payload OSErrors carry no errno;
+        # one that does (EMFILE, ENOMEM, ...) is a server fault, not bad input.
+        if isinstance(e, OSError) and e.errno is not None:
+            raise
         raise ImageDecodeError(f"Could not decode image: {e}") from e
     image = _fully_load_pil_image(image)
     return _apply_exif_orientation(image) if apply_exif_orientation else image
@@ -1020,6 +1024,8 @@ def _fully_load_pil_image(image: Image.Image) -> Image.Image:
     try:
         image.load()
     except (OSError, SyntaxError) as e:
+        if isinstance(e, OSError) and e.errno is not None:
+            raise
         raise ImageDecodeError(f"Could not decode image: {e}") from e
     return image
 

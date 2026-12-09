@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from http import HTTPStatus
 from queue import Queue
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -110,6 +111,9 @@ from sglang.srt.mem_cache.unified_cache.components import (
     PrepareLoadBackResult,
     SWAComponent,
     TreeComponent,
+)
+from sglang.srt.mem_cache.unified_cache.components.mamba import (
+    branching_checkpoint_depth,
 )
 from sglang.srt.mem_cache.unified_cache.linker_attachment import LinkerAttachment
 from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
@@ -233,6 +237,12 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    # Host nodes whose load-back the host tier refused for good; matches end
+    # above them (see _skip_refused_host_hit) until drop_refused_host_nodes
+    # drops them. Cache mode only: buffer mode loads through its pipeline and
+    # does not mark a refusal. Rebound, never mutated in place.
+    refused_host_nodes: frozenset[NodeId] = frozenset()
+
     @property
     def supports_media_prefix(self):
         # A configured external linker can reattach to a populated tree after
@@ -571,6 +581,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
         ] = {}
+        self.refused_host_nodes = frozenset()
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
@@ -795,7 +806,112 @@ class UnifiedRadixCache(BasePrefixCache):
         # Apply the walk's actions (e.g. a pending write-through relocation on
         # a split) before the finalizers, which can evict or raise.
         self._apply_cache_actions(result.cache_actions)
+        if self.refused_host_nodes:
+            result = self._skip_refused_host_hit(result)
         return self._finalize_match_result(params, result)
+
+    def _skip_refused_host_hit(self, result: MatchResult) -> MatchResult:
+        """End a match at its device prefix if its host hit passes a node whose
+        load-back the host tier refused for good. The finalizers then take the
+        Mamba state of that device node, so the rest is recomputed from a state
+        that belongs to the prefix kept.
+
+        A refused node the device holds again is unmarked: it was recomputed,
+        and a tier that re-seals host copies from the device (ccbridge's
+        refresh) may load it again. If not, its next restore is refused once
+        more and it is marked again."""
+        device_node = result.last_device_node
+        (path,) = self.tree_core.collect_path_info([result.best_match_node])
+        node_ids = [info.node_id for info in path]
+        host_start = node_ids.index(device_node) + 1 if device_node in node_ids else 0
+        self.refused_host_nodes = self.refused_host_nodes.difference(
+            node_ids[:host_start]
+        )
+        if self.refused_host_nodes.isdisjoint(node_ids[host_start:]):
+            return result
+        device_prefix_len = result.device_prefix_len
+        branching_seqlen = result.mamba_branching_seqlen
+        mamba_host_hit_length = 0
+        mamba = self.components.get(ComponentType.MAMBA)
+        if mamba is not None:
+            if self._mamba_host_only_checkpoint():
+                # The device prefix may end past its last checkpoint: end at the
+                # deepest node of it holding a Mamba state, else at the root.
+                device_node = self.tree_core.root_node_handle()
+                device_prefix_len = 0
+                for info in reversed(path[:host_start]):
+                    on_host = self.tree_core.component_has_host_value_only(
+                        info.node_id, ComponentType.MAMBA
+                    )
+                    if on_host or (
+                        self.tree_core.get_component_device_value(
+                            info.node_id, ComponentType.MAMBA
+                        )
+                        is not None
+                    ):
+                        device_node = info.node_id
+                        device_prefix_len = info.path_end
+                        mamba_host_hit_length = int(on_host)
+                        break
+            # As the tree core computes it, with the device prefix as the boundary:
+            # checkpoint the state at the end of the FULL hit being recomputed.
+            branching_seqlen = branching_checkpoint_depth(
+                result.full_kv_hit_length,
+                device_prefix_len,
+                mamba.mamba_checkpoint_grid,
+            )
+        return result._replace(
+            device_prefix_len=device_prefix_len,
+            last_device_node=device_node,
+            best_match_node=device_node,
+            last_host_node=device_node,
+            host_hit_length=0,
+            window_host_hit_lengths=MappingProxyType({}),
+            mamba_host_hit_length=mamba_host_hit_length,
+            mamba_branching_seqlen=branching_seqlen,
+            host_hit_refused=True,
+        )
+
+    def _prune_refused_host_nodes(self) -> None:
+        """Forget the marks of nodes host eviction has removed from the tree."""
+        removed = set()
+        for node_id in self.refused_host_nodes:
+            try:
+                self.tree_core.collect_path_info([node_id])
+            except KeyError:
+                removed.add(node_id)
+        if removed:
+            self.refused_host_nodes = self.refused_host_nodes - removed
+
+    def drop_refused_host_nodes(self) -> None:
+        """Drop the host-only subtrees of refused nodes, so matches pass them no
+        more and L3 is asked for their span (insert_host keeps a host value, so
+        an L3 copy cannot replace them in place). No collective: every rank
+        holds the same tree and marks. A subtree a lock or a transfer holds,
+        such as the admission that was refused, is dropped at a later call. A
+        node whose Full KV is still on the device (its host hit was auxiliary
+        state only) stays marked until a match finds it in the device prefix."""
+        if not self.refused_host_nodes:
+            return
+        self._prune_refused_host_nodes()
+        dropped_tokens = 0
+        for node_id in sorted(self.refused_host_nodes):
+            if node_id not in self.refused_host_nodes:
+                continue
+            if not self.tree_core.is_full_device_evicted(node_id):
+                continue
+            drop = self.tree_core.drop_host_subtree(node_id)
+            if not drop.is_dropped:
+                continue
+            dropped_tokens += sum(
+                len(value) for value in drop.host_frees.get(BASE_COMPONENT_TYPE, ())
+            )
+            self._apply_eviction_result(drop)
+            self._prune_refused_host_nodes()
+        if dropped_tokens and self.storage_metrics_collector is not None:
+            self.storage_metrics_collector.log_host_refused_dropped_tokens(
+                dropped_tokens
+            )
 
     def _finalize_match_result(
         self, params: MatchPrefixParams, result: MatchResult
@@ -2242,6 +2358,8 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
+        if self.refused_host_nodes:
+            self._prune_refused_host_nodes()
         return result.tracker.get(component_type, 0)
 
     # ---- Decode retraction ----
@@ -2878,6 +2996,21 @@ class UnifiedRadixCache(BasePrefixCache):
             node_id=node_id,
             extra_pools=aux_xfers or None,
         )
+        if device_indices is None and self.cache_controller.load_refused:
+            # A retry would be refused again: later matches end above these
+            # nodes until they are dropped, and an admission waiting on this
+            # load re-matches.
+            refused = {node_id}
+            for xfer in (kv_xfer, *aux_xfers):
+                refused.update(xfer.nodes_to_load or ())
+            self._prune_refused_host_nodes()
+            self.refused_host_nodes = self.refused_host_nodes | refused
+            logger.warning(
+                "HiCache load-back of node %d refused by the host tier; "
+                "%d host nodes are no longer matched",
+                node_id,
+                len(refused),
+            )
 
         self.dec_lock_ref(node_id, ancestor_lock_params)
         if device_indices is None:
@@ -5156,7 +5289,8 @@ class UnifiedRadixCache(BasePrefixCache):
         params: InitLoadBackParams,
     ) -> Optional[tuple[int, NodeId]]:
         """None means admission retries without committing a load: buffer
-        mode, or a host-only anchor whose previous load-back is still in flight."""
+        mode, a host-only anchor whose previous load-back is still in flight,
+        or (``retry_refused``) a load the host tier refused."""
         if self.buffer_pipeline is not None:
             return self.buffer_pipeline.init_load_back(params)
         best_match_node_id = params.best_match_node
@@ -5199,6 +5333,13 @@ class UnifiedRadixCache(BasePrefixCache):
                     best_match_node_id,
                 )
                 return len(new_indices), best_match_node_id
+            if params.retry_refused and best_match_node_id in self.refused_host_nodes:
+                # Refused as if absent: the next pass drops the refused span, and
+                # the retry's shorter match asks L3 for it (a device hit loss).
+                # Without L3 the retry recomputes into a new node, whose backup
+                # is fresh; recomputed into the refused node, the expired host
+                # copy would stay under it and fail every later turn.
+                return None
 
         return 0, last_best_match_device_node_id
 
@@ -5294,6 +5435,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self._vote_prefetch_deadlines()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
+        self.drop_refused_host_nodes()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             storage_metrics = self.cache_controller.storage_backend.get_stats()
             if storage_metrics is None:

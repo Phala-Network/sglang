@@ -348,6 +348,8 @@ class InitLoadBackParams:
     host_hit_length: int
     mem_quota: Optional[int] = None
     req: Optional[Req] = None
+    # After a refused load, retry the admission once the span is dropped.
+    retry_refused: bool = False
 
 
 class MatchResult(NamedTuple):
@@ -405,6 +407,9 @@ class MatchResult(NamedTuple):
     # its device pool: by tree slot id inside the tree, by sub-pool name once
     # the cache hands the match out (`with_window_hits_by_sub_pool`).
     window_host_hit_lengths: Mapping[ComponentType | str, int] = MappingProxyType({})
+    # The match was cut back to its device prefix because its host hit passed
+    # nodes the host tier refused to load: no storage copy can serve that span.
+    host_hit_refused: bool = False
 
     def with_window_hits_by_sub_pool(
         self, sub_pool_of_slot: Callable[[ComponentType], str]

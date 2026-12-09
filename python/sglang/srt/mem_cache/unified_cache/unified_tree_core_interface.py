@@ -486,6 +486,14 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
+    def drop_host_subtree(self, node_id: NodeId) -> DropSubtreeNoHostResult:
+        """Drop a host-only node and its subtree, whose host copies the host tier
+        can no longer load back, so a storage copy can be inserted in their place
+        (insert_host keeps an existing host value); declines (is_dropped=False)
+        if a lock or an in-flight transfer holds any node of it."""
+        ...
+
+    @abstractmethod
     def demote(self, node_id: NodeId) -> DemoteResult:
         """Demote a backed-up node: drop its device value after a successful backup."""
         ...

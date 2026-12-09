@@ -3266,6 +3266,57 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok((true, result))
     }
 
+    /// Drop a host-only node and its subtree, whose host copies the host tier
+    /// can no longer load back, so a storage copy can be inserted in their
+    /// place (`insert_host` keeps an existing host value). Not dropped when a
+    /// lock or an in-flight transfer holds any node of it.
+    pub fn drop_host_subtree(
+        &mut self,
+        node_id: NodeId,
+    ) -> Result<(bool, EvictionStepResult), NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        let mut result = EvictionStepResult::default();
+        let mut nodes: Vec<NodeIdx_> = Vec::new();
+        let mut stack = vec![node_id];
+        while let Some(cur_id) = stack.pop() {
+            let cur = self.arena.node(cur_id);
+            if cur_id == self.arena.root()
+                || !cur.evicted()
+                || !cur.backuped()
+                || cur.is_device_locked()
+                || cur.is_host_locked()
+                || cur.write_through_pending_id.is_some()
+                || cur.is_load_back_pending()
+            {
+                return Ok((false, result));
+            }
+            nodes.push(cur_id);
+            stack.extend(cur.children.values().copied());
+        }
+        let parent = self.arena.node(node_id).parent();
+        // Pre-order reversed: every child goes before its parent.
+        for &id in nodes.iter().rev() {
+            self.release_all_component_layers_(
+                id,
+                StorageMedium::Cpu,
+                &mut result.tracker,
+                &mut result.device_frees,
+                &mut result.host_frees,
+                &mut result.cache_actions,
+            );
+            self.remove_leaf_from_parent_(id);
+        }
+        self.update_evictable_leaf_sets_(parent);
+        self.iteratively_delete_tombstone_leaf_(
+            parent,
+            &mut result.tracker,
+            &mut result.device_frees,
+            &mut result.host_frees,
+            &mut result.cache_actions,
+        );
+        Ok((true, result))
+    }
+
     /// Free every component layer on the node and detach it from the LRU
     /// lists and evictable leaf sets.
     pub fn release_all_component_layers_(

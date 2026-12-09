@@ -2320,6 +2320,25 @@ macro_rules! tree_core_methods {
                 })
             }
 
+            /// Drop a host-only node and its subtree the host tier cannot load back;
+            /// not dropped when a lock or transfer holds part of it.
+            fn drop_host_subtree(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<DropSubtreeResultBinding> {
+                let (dropped, result) = py
+                    .detach(move || self.core().drop_host_subtree(node_id))
+                    .map_err(node_access_error)?;
+                Ok(DropSubtreeResultBinding {
+                    dropped,
+                    tracker: tracker_to_py(result.tracker),
+                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_host_frees: frees_to_py(py, result.host_frees)?,
+                    cache_actions: cache_actions_to_py(py, result.cache_actions)?,
+                })
+            }
+
             /// Mark the nodes one write-through backup covers; returns them ancestors first.
             fn mark_write_through_pending(
                 &self,
@@ -3688,6 +3707,16 @@ macro_rules! tree_core_binding {
                 node_id: NodeId,
             ) -> PyResult<DropSubtreeResultBinding> {
                 catch_native_panic(|| self.inner.drop_subtree_no_host(py, node_id))
+            }
+
+            /// Drop a host-only node and its subtree the host tier cannot load back;
+            /// not dropped when a lock or transfer holds part of it.
+            fn drop_host_subtree(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<DropSubtreeResultBinding> {
+                catch_native_panic(|| self.inner.drop_host_subtree(py, node_id))
             }
 
             /// Mark the nodes one write-through backup covers; returns them ancestors first.

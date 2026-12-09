@@ -204,36 +204,33 @@ class TestPendingPrefillAbortGate(CustomTestCase):
         )
         self.disaggregation_mode = mode.start()
         self.addCleanup(mode.stop)
-        self.scheduler = Scheduler.__new__(Scheduler)
-        empty_request_lists(self.scheduler)
-        self.scheduler.enable_continuous_input_polling = False
-        self.scheduler.enable_skip_finishing_decode = True
-        self.scheduler.mm_receiver = None
-        self.reqs = [
-            _req(rid, [1, 2, 3])
-            for rid in ("aborted-prefill", "live-prefill", "aborted-decode")
-        ]
-        self.reqs[2].output_ids.append(7)
-        move([self.reqs[2]], self.scheduler.running_reqs)
-        self.scheduler.running_batch = ScheduleBatch(reqs=[self.reqs[2]])
-        self.batch = ScheduleBatch(
-            reqs=self.reqs,
-            forward_mode=ForwardMode.EXTEND,
-            decoding_reqs=[self.reqs[2]],
+
+    def _launch_final_prefill(self):
+        """Two requests in an in-flight final prefill, mixed with a decode row."""
+        scheduler = Scheduler.__new__(Scheduler)
+        empty_request_lists(scheduler)
+        scheduler.enable_continuous_input_polling = False
+        scheduler.enable_skip_finishing_decode = True
+        scheduler.mm_receiver = None
+        reqs = [_req(rid, [1, 2, 3]) for rid in ("aborted_0", "live", "aborted_1")]
+        reqs[2].output_ids.append(7)
+        move([reqs[2]], scheduler.running_reqs)
+        scheduler.running_batch = ScheduleBatch(reqs=[reqs[2]])
+        batch = ScheduleBatch(
+            reqs=reqs, forward_mode=ForwardMode.EXTEND, decoding_reqs=[reqs[2]]
         )
-        self.batch.add_inflight_step()
-        move(self.reqs[:2], self.scheduler.prefill_launched_reqs)
-        self.scheduler.last_batch = self.batch
+        batch.add_inflight_step()
+        move(reqs[:2], scheduler.prefill_launched_reqs)
+        scheduler.last_batch = batch
+        return scheduler, batch, reqs
 
     def test_abort_discards_only_the_inflight_prefill_before_decode(self):
         """An abort between final-prefill launch and commit must not schedule
         another step; a decode row in the same batch keeps its partial output."""
         for message in (None, "Running request timeout"):
             with self.subTest(message=message):
-                self.scheduler.abort_request(
-                    AbortReq(rid="aborted", abort_message=message)
-                )
-                prefill, live, decode = self.reqs
+                scheduler, batch, (prefill, live, decode) = self._launch_final_prefill()
+                scheduler.abort_request(AbortReq(rid="aborted", abort_message=message))
                 self.assertIsInstance(prefill.discard_output_reason, FINISH_ABORT)
                 self.assertIs(prefill.discard_output_reason, prefill.to_finish)
                 self.assertEqual(prefill.to_finish.message, message or "Aborted")
@@ -245,10 +242,8 @@ class TestPendingPrefillAbortGate(CustomTestCase):
                 self.assertIsInstance(decode.to_finish, FINISH_ABORT)
                 self.assertEqual(list(decode.output_ids), [7])
                 self.assertFalse(prefill.finished())
-                self.assertEqual(
-                    self.scheduler._reqs_finishing_inflight(self.batch), [prefill]
-                )
-                next_batch = self.scheduler.update_running_batch(
+                self.assertEqual(scheduler._reqs_finishing_inflight(batch), [prefill])
+                next_batch = scheduler.update_running_batch(
                     ScheduleBatch(reqs=[prefill])
                 )
                 self.assertTrue(next_batch.is_empty())
@@ -263,9 +258,9 @@ class TestPendingPrefillAbortGate(CustomTestCase):
         ):
             with self.subTest(mode=mode):
                 self.disaggregation_mode.return_value = mode
-                prefill = self.reqs[0]
+                scheduler, _, (prefill, _, _) = self._launch_final_prefill()
                 prefill.inflight_steps = inflight_steps
-                self.scheduler.abort_request(AbortReq(rid=prefill.rid))
+                scheduler.abort_request(AbortReq(rid=prefill.rid))
                 self.assertIsInstance(prefill.to_finish, FINISH_ABORT)
                 self.assertIsNone(prefill.discard_output_reason)
 

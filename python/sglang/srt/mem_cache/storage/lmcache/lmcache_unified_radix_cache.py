@@ -190,12 +190,13 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         cache_salt: Optional[str] = None,
         storage_hit_end: Optional[int] = None,
         *,
+        storage_hit_end_kv_only: bool = False,
         kv_hints: Optional[KvHintsEnvelope] = None,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ) -> None:
         assert not media_identity.boundaries
-        del last_hash, prefix_keys, storage_hit_end, kv_hints
+        del last_hash, prefix_keys, storage_hit_end, storage_hit_end_kv_only, kv_hints
         req_id = request.rid
         if req_id in self._external_flows:
             return

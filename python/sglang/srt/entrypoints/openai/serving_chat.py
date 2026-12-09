@@ -84,6 +84,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     TopLogprob,
 )
+from sglang.srt.entrypoints.openai.qwen35_chat import Qwen35ChatMixin
 from sglang.srt.entrypoints.openai.serving_base import (
     ClosingStreamingResponse,
     OpenAIServingBase,
@@ -381,7 +382,7 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
     return config or None
 
 
-class OpenAIServingChat(Glm53ReasoningMixin, OpenAIServingBase):
+class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
 
     _default_sampling_params_logged = False
@@ -1406,6 +1407,13 @@ class OpenAIServingChat(Glm53ReasoningMixin, OpenAIServingBase):
                     # With a per-request thinking budget the reasoner backend owns
                     # the thinking block, so the GLM47 grammar is the suffix only.
                     sampling_params.pop("ebnf_full_assistant", None)
+            elif self._uses_qwen35_chat_template():
+                bounds = self._qwen35_reasoning_effort_token_range(
+                    request.reasoning_effort,
+                    sampling_params.get("max_new_tokens"),
+                    request.reasoning_max_tokens,
+                )
+                max_thinking_tokens = bounds[1] if bounds is not None else None
             else:
                 max_thinking_tokens = self._deepseek_v4_max_thinking_tokens(
                     sampling_params.get("max_new_tokens"),
@@ -2192,7 +2200,9 @@ class OpenAIServingChat(Glm53ReasoningMixin, OpenAIServingBase):
             if self._thinking_requested(request)
             else ThinkingMode.CHAT
         )
-        messages = [msg.model_dump() for msg in request.messages]
+        messages = self._prepare_qwen35_messages(
+            [msg.model_dump() for msg in request.messages], request.reasoning_effort
+        )
         history_tool_call_arguments = (
             self._encoding_adapter.history_tool_call_arguments
             if self._encoding_adapter is not None
@@ -2322,7 +2332,9 @@ class OpenAIServingChat(Glm53ReasoningMixin, OpenAIServingBase):
                 )
             extra_template_kwargs = {}
             if request.reasoning_effort is not None:
-                extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
+                extra_template_kwargs["reasoning_effort"] = (
+                    self._qwen35_template_reasoning_effort(request.reasoning_effort)
+                )
             if request.chat_template_kwargs:
                 extra_template_kwargs.update(request.chat_template_kwargs)
             uses_image_placeholders = uses_mistral_common_image_placeholders(

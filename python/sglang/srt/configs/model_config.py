@@ -46,6 +46,7 @@ from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
 )
+from sglang.srt.configs.request_static_yarn import RequestStaticYarnConfig
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -915,6 +916,9 @@ class ModelConfig:
         rope_scaling = getattr(self.hf_text_config, "rope_parameters", None) or getattr(
             self.hf_text_config, "rope_scaling", {}
         )
+        self.request_static_yarn_config = RequestStaticYarnConfig.from_hf_config(
+            self.hf_text_config
+        )
         # Text-only serving comes from either the checkpoint's own declaration
         # or the --language-model-only flag; every capability flag below
         # (is_multimodal, is_*_understandable_model) must see both sources,
@@ -964,6 +968,13 @@ class ModelConfig:
                 )
             else:
                 enable_multimodal = True
+
+        if self.request_static_yarn_config is not None:
+            # Check the source wrapper before embedded MTP rewrites its arch.
+            self.request_static_yarn_config.validate_model_support(
+                self.hf_config.architectures,
+                enable_multimodal and not self.is_lm_only,
+            )
 
         # Config draft model
         self._config_draft_model()

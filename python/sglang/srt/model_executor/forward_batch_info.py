@@ -85,6 +85,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
+    async_h2d,
     async_h2d_stack,
     is_cuda,
     is_pin_memory_available,
@@ -1333,6 +1334,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 )
             else:
                 ret._compute_mrope_positions(model_runner, batch)
+            ret._apply_request_static_yarn_offsets(model_runner, batch)
 
         # Init lora information
         if (
@@ -1620,6 +1622,51 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             verify_lens=None if ragged_layout is None else ragged_layout.verify_lens,
         )
         self.mrope_positions = (seq_positions + token_deltas).unsqueeze(0).repeat(3, 1)
+
+    def _apply_request_static_yarn_offsets(
+        self, model_runner: ModelRunner, batch: ScheduleBatch
+    ):
+        """phala: shift each request's mRoPE positions into its YaRN table.
+        Physical positions, lengths and KV indices stay untouched."""
+        if (
+            getattr(model_runner.model_config, "request_static_yarn_config", None)
+            is None
+        ):
+            return
+        num_tokens = self.mrope_positions.shape[-1]
+        if not num_tokens:
+            return
+        profiles = [req.rope_profile for req in batch.reqs]
+        if any(profile is None for profile in profiles):
+            raise RuntimeError("Request-static YaRN profile missing at model forward")
+        offsets = [profile.offset for profile in profiles]
+        if len(set(offsets)) == 1:
+            # One profile in the batch (all factor 1 is the common case): no copy.
+            if offsets[0]:
+                self.mrope_positions = self.mrope_positions + offsets[0]
+            return
+        # Tokens per request as the position paths laid them out: ragged verify
+        # lengths, extend lengths, or an even split (decode, verify, draft).
+        if self.ragged_verify_layout is not None:
+            lens = self.ragged_verify_layout.verify_lens
+        elif self.forward_mode.is_extend_without_speculative():
+            lens = self.extend_seq_lens
+            if sum(batch.extend_lens) != num_tokens:
+                raise RuntimeError("Request-static YaRN extend token layout mismatch")
+        else:
+            lens = None
+            if num_tokens % len(profiles):
+                raise RuntimeError(
+                    "Request-static YaRN speculative token layout is not uniform"
+                )
+        token_offsets = spec_mrope_token_deltas(
+            deltas=async_h2d(
+                offsets, dtype=torch.int64, device=self.mrope_positions.device
+            ),
+            num_tokens=num_tokens,
+            verify_lens=lens,
+        )
+        self.mrope_positions = self.mrope_positions + token_offsets.unsqueeze(0)
 
     def _expand_mrope_from_input(
         self,

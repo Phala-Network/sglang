@@ -766,6 +766,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Init model config
         self.init_model_config()
         self._validate_cuda_vmm_feature_transport_support()
+        if getattr(self.model_config, "request_static_yarn_config", None) is not None:
+            # phala: truncation would change the budget the profile was chosen for.
+            self.allow_auto_truncate = False
 
         # Initialize tokenizer and multimodalprocessor
         self.init_tokenizer_and_processor()
@@ -2333,6 +2336,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Build return object
         if isinstance(obj, GenerateReqInput):
+            if getattr(
+                self.model_config, "request_static_yarn_config", None
+            ) is not None and (obj.session_id is not None or obj.session_params):
+                raise ValueError(
+                    "Request-static YaRN does not support session continuation"
+                )
             session_params = (
                 SessionParams(**obj.session_params) if obj.session_params else None
             )

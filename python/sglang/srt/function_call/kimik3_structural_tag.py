@@ -316,30 +316,6 @@ def _argument_value_variants(
     ]
 
 
-def _known_argument_format(
-    key: str,
-    schema: Union[bool, Dict[str, Any]],
-    root_schema: Dict[str, Any],
-) -> Optional[Format]:
-    escaped_key = _escape_attr(key)
-    variants = [
-        TagFormat(
-            begin=(
-                f'<|open|>argument key="{escaped_key}" '
-                f'type="{_JSON_TO_XTML_TYPE[json_type]}"<|sep|>'
-            ),
-            content=value_format,
-            end=ARGUMENT_CLOSE,
-        )
-        for json_type, value_format in _argument_value_variants(schema, root_schema)
-    ]
-    if not variants:
-        return None
-    if len(variants) == 1:
-        return variants[0]
-    return OrFormat(elements=variants)
-
-
 def _dynamic_argument_format(
     schema: Union[bool, Dict[str, Any]],
     root_schema: Dict[str, Any],

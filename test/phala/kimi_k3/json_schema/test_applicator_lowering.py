@@ -280,15 +280,23 @@ def _pet(name, required_discriminator):
     }
 
 
-@pytest.mark.parametrize("required_discriminator", [True, False])
-def test_pydantic_discriminated_union_compiles(required_discriminator):
-    schema = {
+def _pets(required_discriminator):
+    return {
         "$defs": {
             "Cat": _pet("cat", required_discriminator),
             "Dog": _pet("dog", required_discriminator),
         },
         "oneOf": [{"$ref": "#/$defs/Cat"}, {"$ref": "#/$defs/Dog"}],
     }
+
+
+def test_pydantic_defaulted_discriminator_overlaps():
+    # Open objects: {"cat": true, "dog": true} satisfies both branches.
+    assert_refused(_pets(False), "overlapping_one_of")
+
+
+def test_pydantic_discriminated_union_compiles():
+    schema = _pets(True)
     assert_exact(
         schema,
         [
@@ -410,7 +418,12 @@ def test_values_xgrammar_cannot_compile_are_refused(schema):
 @pytest.mark.parametrize(
     "schema",
     [
-        {"type": "object", "properties": {"a": {}}, "minProperties": 2},
+        {
+            "type": "object",
+            "properties": {"a": {}},
+            "additionalProperties": False,
+            "minProperties": 2,
+        },
         {"type": "object", "minProperties": 2, "maxProperties": 1},
         {
             "type": "object",
@@ -445,12 +458,19 @@ def test_counted_containers_stay_open(schema, accepted, rejected):
     "schema, accepted, rejected",
     [
         (
-            {"type": ["object", "null"], "properties": {"a": {}}, "minProperties": 2},
+            {
+                "type": ["object", "null"],
+                "properties": {"a": {}},
+                "additionalProperties": False,
+                "minProperties": 2,
+            },
             "null",
             '{"a": 1}',
         ),
         ({"type": ["integer", "string"], "minimum": 5, "maximum": 1}, '"x"', "3"),
         ({"type": ["string", "null"], "minLength": 2, "maxLength": 1}, "null", '"x"'),
+        ({"type": ["integer", "string"], "minimum": 1.2, "maximum": 1.8}, '"x"', "1"),
+        ({"type": ["integer", "number"], "minimum": 1.2, "maximum": 1.8}, "1.5", "2"),
     ],
 )
 def test_contradictory_bounds_narrow_type_lists(schema, accepted, rejected):
@@ -465,6 +485,196 @@ def test_items_reference_to_an_empty_definition_is_inlined():
         "type": "array",
         "items": {"$ref": "#/$defs/Never"},
         "$defs": {"Never": {"type": "string", "enum": [1]}},
+    }
+    bound = validate_k3_value_schema(schema)
+    grammar = xgr.Grammar.from_json_schema(json.dumps(bound), strict_mode=True)
+    assert _is_grammar_accept_string(grammar, "[]")
+    assert not _is_grammar_accept_string(grammar, '["x"]')
+
+
+# Round-3 review: proofs read objects as JSON Schema does (open unless
+# additionalProperties is false), and explicit open defaults never hide
+# unevaluated* keywords.
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "object", "minProperties": 1, "unevaluatedProperties": False},
+        {
+            "type": "object",
+            "minProperties": 1,
+            "unevaluatedProperties": {"type": "integer"},
+        },
+        {
+            "type": "array",
+            "prefixItems": [{}],
+            "minItems": 2,
+            "unevaluatedItems": False,
+        },
+        {"type": "array", "minItems": 1, "unevaluatedItems": {"type": "integer"}},
+        {
+            "oneOf": [
+                {"type": "object", "properties": {"a": {}}, "minProperties": 2},
+                {"type": "object"},
+            ]
+        },
+        {
+            "oneOf": [
+                {
+                    "type": ["object", "string"],
+                    "properties": {"a": {}},
+                    "minProperties": 2,
+                },
+                {"type": "object"},
+            ]
+        },
+        {
+            "oneOf": [
+                {"type": "object", "properties": {"a": {}}, "required": ["a"]},
+                {
+                    "type": "object",
+                    "properties": {"b": {}},
+                    "required": ["b"],
+                    "additionalProperties": True,
+                },
+            ]
+        },
+    ],
+)
+def test_open_objects_never_widen(schema):
+    try:
+        assert_not_wider(schema, OPEN_INSTANCES)
+    except UnsupportedJSONSchemaFeature:
+        pass
+
+
+def assert_not_wider(schema, instances):
+    bound = validate_k3_value_schema(schema)
+    grammar = xgr.Grammar.from_json_schema(json.dumps(bound), strict_mode=True)
+    oracle = validators.validator_for(schema)(schema)
+    for instance in instances:
+        if _is_grammar_accept_string(grammar, json.dumps(instance)):
+            assert oracle.is_valid(instance), (schema, bound, instance)
+    return grammar
+
+
+OPEN_INSTANCES = [
+    {},
+    {"a": 1},
+    {"a": "x"},
+    {"b": 1},
+    {"a": 1, "b": 2},
+    {"b": 1, "a": 1},
+    [],
+    [1],
+    [1, 2],
+    [1, "x"],
+    "x",
+]
+
+
+def test_open_branches_are_not_disjoint_by_absence():
+    assert_refused(
+        {
+            "oneOf": [
+                {"type": "object", "properties": {"a": {}}, "required": ["a"]},
+                {
+                    "type": "object",
+                    "properties": {"b": {}},
+                    "required": ["b"],
+                    "additionalProperties": True,
+                },
+            ]
+        },
+        "overlapping_one_of",
+    )
+    assert_refused(
+        {
+            "oneOf": [
+                {"type": "object", "properties": {"a": {}}, "minProperties": 2},
+                {"type": "object"},
+            ]
+        },
+        "overlapping_one_of",
+    )
+
+
+def test_explicitly_closed_branches_are_disjoint():
+    grammar = assert_not_wider(
+        {
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {"a": {}},
+                    "required": ["a"],
+                    "additionalProperties": False,
+                },
+                {"type": "object", "properties": {"b": {}}, "required": ["b"]},
+            ]
+        },
+        OPEN_INSTANCES,
+    )
+    assert _is_grammar_accept_string(grammar, '{"a": 1}')
+    assert _is_grammar_accept_string(grammar, '{"b": 1}')
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "integer", "minimum": 1.5},
+        {"type": ["integer", "number"], "minimum": 1.5, "maximum": 3},
+        {
+            "type": "array",
+            "minItems": 1,
+            "items": {"$ref": "#/$defs/Never"},
+            "$defs": {"Never": {"type": "string", "enum": [1]}},
+        },
+        {"type": "array", "prefixItems": [{}], "minItems": 2, "items": False},
+        {"type": "object", "minProperties": 1, "unevaluatedProperties": False},
+        {"type": "array", "minItems": 1, "unevaluatedItems": False},
+        {"type": "array", "prefixItems": [{}, {}], "maxItems": 1},
+        # Another node's unevaluated* could see an explicit open default.
+        {
+            "type": "object",
+            "properties": {
+                "x": {"type": "object", "minProperties": 1},
+                "y": {"type": "object", "unevaluatedProperties": False},
+            },
+        },
+    ],
+)
+def test_counts_xgrammar_cannot_compile_are_refused(schema):
+    assert_refused(schema, "unsupported_schema_constraint")
+
+
+def test_no_keys_left_for_min_properties_is_refused():
+    assert_refused(
+        {
+            "type": "object",
+            "minProperties": 2,
+            "additionalProperties": {"$ref": "#/$defs/Never"},
+            "$defs": {"Never": {"type": "string", "enum": [1]}},
+        },
+        "unsatisfiable_value_domain",
+    )
+
+
+def test_min_properties_beyond_declared_stays_open():
+    grammar = assert_not_wider(
+        {"type": "object", "properties": {"a": {}}, "minProperties": 2},
+        OPEN_INSTANCES,
+    )
+    assert _is_grammar_accept_string(grammar, '{"a": 1, "b": 2}')
+    assert not _is_grammar_accept_string(grammar, '{"a": 1}')
+
+
+def test_reference_chain_to_an_empty_definition_is_inlined():
+    schema = {
+        "type": "array",
+        "items": {"$ref": "#/$defs/B"},
+        "$defs": {
+            "B": {"$ref": "#/$defs/Never"},
+            "Never": {"type": "string", "enum": [1]},
+        },
     }
     bound = validate_k3_value_schema(schema)
     grammar = xgr.Grammar.from_json_schema(json.dumps(bound), strict_mode=True)

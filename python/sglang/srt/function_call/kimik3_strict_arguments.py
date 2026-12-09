@@ -27,8 +27,16 @@ the close marker (e.g. ``minLength`` alone), which the detector would split
 on: a known gap.
 
 What this guarantees: no value or presence logic that XGrammar 0.2.9 would
-silently widen. XGrammar's own narrowings remain (declaration order, closed
-objects that declare properties, full-match ``pattern``).
+silently widen. XGrammar's own narrowings remain and are tolerated:
+
+- declaration order of arguments and object keys;
+- strict-mode closed objects: an object that declares ``properties`` takes
+  no other keys, and ``maxProperties`` without ``properties`` allows only
+  ``{}`` (``{"type": "object", "maxProperties": 5}`` rejects ``{"a": 1}``);
+- ``prefixItems`` without ``items`` takes no further items;
+- full-match ``pattern``;
+- constrained JSON strings, including nested length-bounded strings, cannot
+  carry JSON escapes.
 """
 
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
@@ -569,7 +577,7 @@ def _union_branches(schema: Dict[str, Any], root):
     if keyword == "oneOf":
         for index, left in enumerate(branches):
             for right in branches[index + 1 :]:
-                if not disjoint_schemas(left, right, root, closed_objects=False):
+                if not disjoint_schemas(left, right, root):
                     _refuse(
                         "unordered_constraints_unsupported",
                         "oneOf branches that are not provably disjoint",

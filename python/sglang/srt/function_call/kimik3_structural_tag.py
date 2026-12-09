@@ -316,30 +316,6 @@ def _argument_value_variants(
     ]
 
 
-def _known_argument_format(
-    key: str,
-    schema: Union[bool, Dict[str, Any]],
-    root_schema: Dict[str, Any],
-) -> Optional[Format]:
-    escaped_key = _escape_attr(key)
-    variants = [
-        TagFormat(
-            begin=(
-                f'<|open|>argument key="{escaped_key}" '
-                f'type="{_JSON_TO_XTML_TYPE[json_type]}"<|sep|>'
-            ),
-            content=value_format,
-            end=ARGUMENT_CLOSE,
-        )
-        for json_type, value_format in _argument_value_variants(schema, root_schema)
-    ]
-    if not variants:
-        return None
-    if len(variants) == 1:
-        return variants[0]
-    return OrFormat(elements=variants)
-
-
 def _dynamic_argument_format(
     schema: Union[bool, Dict[str, Any]],
     root_schema: Dict[str, Any],
@@ -369,54 +345,6 @@ def _dynamic_argument_format(
     )
 
 
-def _strict_arguments_format(parameters: Dict[str, Any]) -> Format:
-    properties = parameters.get("properties", {})
-    if not isinstance(properties, dict):
-        raise ValueError("Kimi K3 tool parameters 'properties' must be an object")
-    required = parameters.get("required", [])
-    if not isinstance(required, list) or not all(
-        isinstance(item, str) for item in required
-    ):
-        raise ValueError("Kimi K3 tool parameters 'required' must be a string list")
-
-    required_set = set(required)
-    missing = required_set.difference(properties)
-    if missing:
-        raise ValueError(
-            f"Kimi K3 required parameters are missing schemas: {sorted(missing)!r}"
-        )
-
-    elements: List[Format] = []
-    for key, schema in properties.items():
-        if not isinstance(key, str) or not isinstance(schema, (bool, dict)):
-            raise ValueError("Kimi K3 tool property schemas must be JSON schemas")
-        argument = _known_argument_format(key, schema, parameters)
-        if argument is None:
-            if key in required_set:
-                raise ValueError(
-                    f"Kimi K3 required parameter {key!r} accepts no values"
-                )
-            continue
-        elements.append(
-            argument if key in required_set else OptionalFormat(content=argument)
-        )
-
-    additional = parameters.get("additionalProperties", True)
-    if additional is True:
-        elements.append(StarFormat(content=_dynamic_argument_format(True, parameters)))
-    elif isinstance(additional, dict):
-        elements.append(
-            StarFormat(content=_dynamic_argument_format(additional, parameters))
-        )
-    elif additional is not False:
-        raise ValueError(
-            "Kimi K3 tool parameters 'additionalProperties' must be a schema"
-        )
-    if not elements:
-        return ConstStringFormat(value="")
-    return SequenceFormat(elements=elements)
-
-
 def _tool_arguments_format(tool: Tool) -> Format:
     parameters = tool.function.parameters
     if not tool.function.strict:
@@ -432,12 +360,12 @@ def _tool_arguments_format(tool: Tool) -> Format:
         raise ValueError(
             f"Kimi K3 strict tool {tool.function.name!r} must define parameters"
         )
-    schema_types = _schema_types(parameters, parameters)
-    if "object" not in schema_types:
-        raise ValueError(
-            f"Kimi K3 tool {tool.function.name!r} parameters must be an object schema"
-        )
-    return _strict_arguments_format(parameters)
+    # phala: bind references and refuse what XGrammar 0.2.9 cannot enforce.
+    from sglang.srt.function_call.kimik3_strict_arguments import (
+        strict_arguments_format,
+    )
+
+    return strict_arguments_format(parameters)
 
 
 def _tool_call_tag(tool: Tool, arguments_format: Optional[Format] = None) -> TagFormat:

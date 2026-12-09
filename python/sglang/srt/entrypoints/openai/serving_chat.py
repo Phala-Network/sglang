@@ -1966,6 +1966,7 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                     effective_tools,
                     self.tool_call_parser,
                     tokenizer=self.tokenizer_manager.tokenizer,
+                    chat_encoding_spec=self.chat_encoding_spec,
                 )
                 tool_call_constraint = parser.get_structure_constraint(
                     request.tool_choice,

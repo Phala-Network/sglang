@@ -1,6 +1,7 @@
 """Synthetic dialect/annotation contracts and native XGrammar acceptance."""
 
 import copy
+import json
 import unittest
 from unittest.mock import patch
 
@@ -346,6 +347,57 @@ class DialectNormalization(unittest.TestCase):
 
 
 class NativeDialectIntegration(unittest.TestCase):
+    def test_actual_k3_helper_and_native_annotation_controls(self):
+        import xgrammar as xgr
+        from xgrammar.testing import _is_grammar_accept_string
+
+        from sglang.srt.entrypoints.openai.protocol import Tool
+        from sglang.srt.function_call.kimik3_structural_tag import (
+            _tool_arguments_format,
+        )
+
+        for declaration in (None, *DECLARATIONS):
+            schema = object_schema(
+                **{
+                    "ordinaryNote": {"not": {}, "$schema": "unavailable"},
+                    "$vocabulary": {"ordinary": True},
+                    "contentSchema": {"not": {}},
+                }
+            )
+            if declaration:
+                schema["$schema"] = declaration
+            original = copy.deepcopy(schema)
+            fmt = _tool_arguments_format(
+                Tool(
+                    type="function",
+                    function={
+                        "name": "synthetic",
+                        "parameters": schema,
+                        "strict": True,
+                    },
+                )
+            )
+            native = xgr.Grammar.from_structural_tag(
+                json.dumps(
+                    {
+                        "type": "structural_tag",
+                        "format": fmt.model_dump(exclude_none=True),
+                    }
+                )
+            )
+
+            def wire(value):
+                return (
+                    '<|open|>argument key="v" type="string"<|sep|>'
+                    + value
+                    + "<|close|>argument<|sep|>"
+                )
+
+            self.assertTrue(_is_grammar_accept_string(native, wire("ok")))
+            self.assertFalse(_is_grammar_accept_string(native, wire("x")))
+            self.assertFalse(_is_grammar_accept_string(native, ""))
+            self.assertEqual(schema, original)
+
     def test_actual_native_mixed_resource_dialect_assertions(self):
         import xgrammar as xgr
         from xgrammar.testing import _is_grammar_accept_string
@@ -371,6 +423,37 @@ class NativeDialectIntegration(unittest.TestCase):
                 _is_grammar_accept_string(native, '"x"'),
                 declaration in DECLARATIONS[:2],
             )
+
+    def test_actual_k3_helper_checks_associated_vocabulary(self):
+        from sglang.srt.entrypoints.openai.protocol import Tool
+        from sglang.srt.function_call.kimik3_structural_tag import (
+            _tool_arguments_format,
+        )
+
+        tool = Tool(
+            type="function",
+            function={
+                "name": "synthetic",
+                "parameters": object_schema(),
+                "strict": True,
+            },
+        )
+        uri = dialects.DEFAULT_JSON_SCHEMA_DIALECT
+        for required in (False, True):
+            vocabularies = dict(dialects._LOCAL_META_SCHEMAS[uri]["$vocabulary"])
+            vocabularies["https://example.invalid/unknown"] = required
+            registry = dict(
+                dialects._LOCAL_META_SCHEMAS, **{uri: {"$vocabulary": vocabularies}}
+            )
+            with patch.object(dialects, "_LOCAL_META_SCHEMAS", registry):
+                if required:
+                    with self.assertRaises(UnsupportedJSONSchemaFeature) as caught:
+                        _tool_arguments_format(tool)
+                    self.assertEqual(
+                        caught.exception.reason_code, "unknown_required_vocabulary"
+                    )
+                else:
+                    _tool_arguments_format(tool)
 
 
 if __name__ == "__main__":

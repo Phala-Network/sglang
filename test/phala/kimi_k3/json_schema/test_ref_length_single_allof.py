@@ -289,6 +289,105 @@ def test_conflicting_finite_types_are_proven_empty(
     )
 
 
+def _tool_arguments(definitions):
+    from sglang.srt.entrypoints.openai.protocol import Tool
+    from sglang.srt.function_call.kimik3_structural_tag import _tool_arguments_format
+
+    parameters = {
+        "type": "object",
+        "properties": {"v": {"$ref": "#/$defs/Value", "minLength": 2}},
+        "required": ["v"],
+        "additionalProperties": False,
+        "$defs": definitions,
+    }
+    old = copy.deepcopy(parameters)
+    tool = Tool(
+        type="function",
+        function={"name": "synthetic", "parameters": parameters, "strict": True},
+    )
+    result = _tool_arguments_format(tool)
+    assert parameters == old
+    return parameters, result
+
+
+@pytest.mark.parametrize(
+    "target",
+    [wrap({"enum": ["a", "abc", None, 1]}), wrap({"type": "integer", "const": 1})],
+)
+def test_actual_tool_path_uses_the_shared_wrapper_reducer(target):
+    from xgrammar.structural_tag import StructuralTag, TagFormat
+
+    schema, arguments = _tool_arguments({"Value": target})
+    tag = StructuralTag(format=TagFormat(begin="[", end="]", content=arguments))
+    compiled = xgr.GrammarCompiler(
+        xgr.TokenizerInfo(["x", "EOS"], stop_token_ids=1)
+    ).compile_structural_tag(tag)
+    oracle = validators.validator_for(schema)(schema)
+    for value in ["", "a", "ab", "abc", "abcd", "ABC", "甲乙", 0, 1, 2, None, True]:
+        if isinstance(value, str):
+            # Raw K3.1 text, or a JSON string where raw text cannot carry it.
+            forms = [("string", value), ("json-string", json.dumps(value))]
+        else:
+            kind = (
+                "null"
+                if value is None
+                else "boolean"
+                if isinstance(value, bool)
+                else "number"
+            )
+            forms = [(kind, json.dumps(value))]
+        accepted = False
+        for kind, text in forms:
+            matcher = xgr.GrammarMatcher(compiled)
+            wire = (
+                f'[<|open|>argument key="v" type="{kind}"<|sep|>'
+                + text
+                + "<|close|>argument<|sep|>]"
+            )
+            accepted |= matcher.accept_string(wire) and matcher.is_completed()
+        assert accepted == oracle.is_valid({"v": value}), value
+
+
+def test_tool_path_refuses_pattern_with_wrapper_length():
+    target = wrap({"type": "string", "pattern": "^[a-z]*$", "maxLength": 3})
+    with pytest.raises(UnsupportedJSONSchemaFeature) as caught:
+        _tool_arguments({"Value": target})
+    assert caught.value.reason_code == "combined_string_constraints"
+
+
+@pytest.mark.parametrize(
+    "leaf",
+    [
+        {"type": "integer", "multipleOf": 2},
+        {"type": "integer", "minimum": 0},
+        {"enum": [1, 2], "minimum": 2},
+        {"type": "string", "enum": ["ab"], "pattern": "^a"},
+        {"type": "string", "const": "abc", "pattern": "^a"},
+        {"type": "array", "items": {"type": "integer", "multipleOf": 2}},
+    ],
+)
+def test_unproved_wrapper_values_refuse_in_tool(leaf):
+    definitions = reference(wrap(leaf), minLength=2)["$defs"]
+    with pytest.raises(ValueError, match="unsupported_reference_intersection"):
+        _tool_arguments(definitions)
+
+
+@pytest.mark.parametrize(
+    "leaf",
+    [
+        {"type": "integer", "const": "abc"},
+        {"type": "integer", "enum": ["abc"]},
+        {"type": "string", "enum": [1, None]},
+        {"type": "null", "const": True},
+    ],
+)
+def test_conflicting_finite_types_make_the_tool_accept_no_values(leaf):
+    definitions = reference(wrap(leaf), minLength=2)["$defs"]
+    with pytest.raises(UnsupportedJSONSchemaFeature) as caught:
+        _tool_arguments(definitions)
+    assert caught.value.reason_code == "empty_tool_arguments"
+
+
 if __name__ == "__main__":
     import sys
 

@@ -427,6 +427,69 @@ class ResourceNormalization(unittest.TestCase):
 
 
 class NativeResourceNormalization(unittest.TestCase):
+    def test_pointer_scope_controls_native(self):
+        import xgrammar as xgr
+        from xgrammar.testing import _is_grammar_accept_string
+
+        from sglang.srt.entrypoints.openai.protocol import Tool
+        from sglang.srt.function_call.kimik3_structural_tag import (
+            _tool_arguments_format,
+        )
+
+        selected = {
+            "properties_member_id_ref",
+            "defs_member_id_ref",
+            "literal_target_becomes_resource",
+        }
+        for name, schema, good, bad in fixtures():
+            if name not in selected:
+                continue
+            with self.subTest(name=name):
+                grammar = xgr.Grammar.from_json_schema(
+                    normalize(schema), strict_mode=False
+                )
+                self.assertTrue(_is_grammar_accept_string(grammar, json.dumps(good)))
+                self.assertFalse(_is_grammar_accept_string(grammar, json.dumps(bad)))
+                tool = Tool(
+                    type="function",
+                    function={
+                        "name": "synthetic",
+                        "parameters": schema,
+                        "strict": True,
+                    },
+                )
+                fmt = _tool_arguments_format(tool)
+                grammar = xgr.Grammar.from_structural_tag(
+                    json.dumps(
+                        {
+                            "type": "structural_tag",
+                            "format": fmt.model_dump(exclude_none=True),
+                        }
+                    )
+                )
+
+                def wire(value):
+                    key, content = next(iter(value.items()))
+                    kind = (
+                        "array"
+                        if isinstance(content, list)
+                        else "number"
+                        if isinstance(content, int)
+                        else "json-string"
+                    )
+                    return (
+                        '<|open|>argument key="'
+                        + key
+                        + '" type="'
+                        + kind
+                        + '"<|sep|>'
+                        + json.dumps(content)
+                        + "<|close|>argument<|sep|>"
+                    )
+
+                self.assertTrue(_is_grammar_accept_string(grammar, wire(good)))
+                self.assertFalse(_is_grammar_accept_string(grammar, wire(bad)))
+
     def test_actual_native(self):
         import xgrammar as xgr
         from xgrammar.testing import _is_grammar_accept_string
@@ -447,6 +510,85 @@ class NativeResourceNormalization(unittest.TestCase):
                 self.assertFalse(accepts(grammar, bad))
                 self.assertFalse(accepts(grammar, {}))
                 self.assertFalse(accepts(grammar, dict(good, extra=1)))
+
+    def test_allof_unproven_siblings_and_intersections_refused(self):
+        from sglang.srt.entrypoints.openai.protocol import Tool
+        from sglang.srt.function_call.kimik3_structural_tag import (
+            _tool_arguments_format,
+        )
+
+        for schema in [
+            {"allOf": [{"type": "object"}, {"required": ["v"]}]},
+            {"allOf": [{"type": "object"}], "required": ["v"]},
+            {"type": "object", "allOf": [{"type": "string"}]},
+            {"allOf": [{"$ref": "#"}]},
+        ]:
+            with self.subTest(schema=schema), self.assertRaises(ValueError):
+                _tool_arguments_format(
+                    Tool(
+                        type="function",
+                        function={
+                            "name": "synthetic",
+                            "parameters": schema,
+                            "strict": True,
+                        },
+                    )
+                )
+
+    def test_actual_tool_builder_and_native(self):
+        import xgrammar as xgr
+        from xgrammar.testing import _is_grammar_accept_string
+
+        from sglang.srt.entrypoints.openai.protocol import Tool
+        from sglang.srt.function_call.kimik3_structural_tag import (
+            _tool_arguments_format,
+        )
+
+        for name, schema, good, bad in fixtures():
+            with self.subTest(name=name):
+                tool = Tool(
+                    type="function",
+                    function={
+                        "name": "synthetic",
+                        "parameters": schema,
+                        "strict": True,
+                    },
+                )
+                fmt = _tool_arguments_format(tool)
+                grammar = xgr.Grammar.from_structural_tag(
+                    json.dumps(
+                        {
+                            "type": "structural_tag",
+                            "format": fmt.model_dump(exclude_none=True),
+                        }
+                    )
+                )
+
+                def wire(value):
+                    key, content = next(iter(value.items()))
+                    kind = (
+                        "object"
+                        if isinstance(content, dict)
+                        else "array"
+                        if isinstance(content, list)
+                        else "null"
+                        if content is None
+                        else "number"
+                        if isinstance(content, int)
+                        else "json-string"
+                    )
+                    return (
+                        '<|open|>argument key="'
+                        + key
+                        + '" type="'
+                        + kind
+                        + '"<|sep|>'
+                        + json.dumps(content, separators=(",", ":"))
+                        + "<|close|>argument<|sep|>"
+                    )
+
+                self.assertTrue(_is_grammar_accept_string(grammar, wire(good)))
+                self.assertFalse(_is_grammar_accept_string(grammar, wire(bad)))
 
 
 if __name__ == "__main__":

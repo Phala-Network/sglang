@@ -261,6 +261,12 @@ def normalize_json_schema_types(schema: Any) -> None:
     if not isinstance(schema, dict):
         return
 
+    # Some SDKs send the optional ``required`` / ``properties`` as null, which
+    # means omitted but fails Draft 2020-12 validation.
+    for key in ("required", "properties"):
+        if key in schema and schema[key] is None:
+            del schema[key]
+
     if "type" in schema:
         t = schema["type"]
         if isinstance(t, str):

@@ -477,6 +477,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         model_error = self._validate_model(request.model)
         if model_error is not None:
             return model_error
+        # phala: the K3 output contract covers chat completions only.
+        if self.chat_encoding_spec == "kimi_k3":
+            from sglang.srt.entrypoints.openai.kimi_k3_output import responses_refusal
+
+            if (refusal := responses_refusal(request)) is not None:
+                return self.create_error_response(refusal, param="tool_choice")
 
         # FIXME: If the engine is dead, raise an error
         # This is required for the streaming case

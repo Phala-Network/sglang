@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import sys
 import time
 import uuid
 from collections import OrderedDict
@@ -89,6 +90,7 @@ from sglang.srt.entrypoints.openai.qwen35_chat import Qwen35ChatMixin
 from sglang.srt.entrypoints.openai.serving_base import (
     ClosingStreamingResponse,
     OpenAIServingBase,
+    log_request_rejection,
 )
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
@@ -1395,6 +1397,9 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 and self._encoding_adapter.renders_response_format
             ),
         )
+        # phala: K3 constraint preflight and JSON answer (kimi_k3_output).
+        if prepare := getattr(self._encoding_adapter, "prepare_sampling_params", None):
+            prepare(request, sampling_params, processed_messages)
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
         )
@@ -2908,6 +2913,7 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                         content = {**content, "text": text}
 
                 # Generate streaming content (override in subclass for custom behavior)
+                sent = False
                 async for chunk in self._generate_stream_content(
                     content=content,
                     index=index,
@@ -2925,10 +2931,30 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                     completion_tokens=completion_tokens,
                     wire=wire,
                 ):
+                    sent = True
                     yield chunk
+                # phala: K3 output contract (kimi_k3_output).
+                if finish_reason_type and (
+                    check := getattr(wire, "check_stream_finish", None)
+                ):
+                    check(request, index, finish_reason_type)
+                if (progress := getattr(wire, "stream_progress", None)) and (
+                    comment := progress(
+                        index,
+                        completion_tokens[index],
+                        sent=sent,
+                        finished=finish_reason_type is not None,
+                    )
+                ):
+                    yield comment
 
             # Send finish_reason chunks for each index that completed
-            for chunk in end_frames(close_open_choices=interrupted):
+            for chunk in end_frames(
+                close_open_choices=interrupted
+                or (
+                    stream_started and getattr(wire, "closes_unfinished_choices", False)
+                )
+            ):
                 yield chunk
 
             # Send hidden states if requested
@@ -3092,8 +3118,12 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 logger.warning(
                     "Stream failed mid-response, ending its open choices: %s",
                     e,
-                    exc_info=not isinstance(e, ValueError),
+                    # phala: a failed output check (choice_index) has no trace.
+                    exc_info=not isinstance(e, ValueError)
+                    and not hasattr(e, "choice_index"),
                 )
+                # A choice that failed a check ends interrupted, not finished.
+                finish_reasons.pop(getattr(e, "choice_index", None), None)
                 for chunk in end_frames(close_open_choices=True):
                     yield chunk
             else:
@@ -3139,7 +3169,9 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 adapted_request, raw_request
             ).__anext__()
         except ValueError as e:
-            return self.create_error_response(str(e))
+            return self.create_error_response(
+                str(e), err_type=getattr(e, "error_type", "BadRequestError")
+            )
 
         if not isinstance(ret, list):
             ret = [ret]
@@ -3305,6 +3337,18 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 )
             if allowed_tools.disallowed_call(request, tool_calls):
                 return allowed_tools.response_error(self)
+            # phala: K3 output contract (kimi_k3_output).
+            if (check := getattr(wire, "check_tool_calls", None)) and (
+                error := check(
+                    request,
+                    tool_calls,
+                    finish_reason,
+                    allowed_tools.output_tools(request, effective_tools),
+                )
+            ):
+                return self.create_error_response(
+                    error, err_type="InternalServerError", status_code=500
+                )
 
             # Extract prompt_token_ids if requested
             choice_prompt_token_ids = (
@@ -3488,6 +3532,7 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
         body = self.chat_wire.error_body(error)
         if body is None:
             return super().create_error_response(message, err_type, status_code, param)
+        log_request_rejection(status_code, sys.exc_info()[1])  # phala
         return ORJSONResponse(content=body, status_code=status_code)
 
     def _process_tool_call_id(
@@ -4056,6 +4101,9 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
         segments = allowed_tools.admit_stream_segments(
             request, parser, segments, has_tool_calls, index
         )
+        # phala: K3 output contract (kimi_k3_output).
+        if check := getattr(wire, "check_stream_tool_calls", None):
+            check(index, parser, effective_tools)
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
         for normal_text, calls in segments:

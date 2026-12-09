@@ -13,6 +13,8 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.kimik3_format import (
+    ARGUMENT_CLOSE,
+    CALL_CLOSE,
     MESSAGE_CLOSE,
     RESPONSE_CLOSE,
     RESPONSE_OPEN,
@@ -29,16 +31,20 @@ from sglang.srt.function_call.kimik3_structural_tag import (
 
 logger = logging.getLogger(__name__)
 
-_CALL_RE = re.compile(
-    r"<\|open\|>call\s+(?P<attrs>(?:(?!<\|sep\|>).)*?)<\|sep\|>"
-    r"(?P<body>.*?)<\|close\|>call<\|sep\|>",
-    re.DOTALL,
+_CALL_OPEN_RE = re.compile(
+    r"<\|open\|>call\s+(?P<attrs>(?:(?!<\|sep\|>).)*?)<\|sep\|>", re.DOTALL
 )
-_ARG_RE = re.compile(
-    r"<\|open\|>argument\s+(?P<attrs>(?:(?!<\|sep\|>).)*?)<\|sep\|>"
-    r"(?P<val>.*?)<\|close\|>argument<\|sep\|>",
-    re.DOTALL,
+_ARG_OPEN_RE = re.compile(
+    r"<\|open\|>argument\s+(?P<attrs>(?:(?!<\|sep\|>).)*?)<\|sep\|>", re.DOTALL
 )
+_CALL_BOUNDARY_RE = re.compile(
+    "|".join(map(re.escape, ("<|open|>argument", CALL_CLOSE, TOOLS_CLOSE)))
+)
+_TYPED_VALUE_SCAN_RE = re.compile(r'["\\]|' + re.escape(ARGUMENT_CLOSE))
+_WIRE_TYPES = frozenset(
+    ("string", "json-string", "number", "boolean", "array", "object", "null")
+)
+_INVALID = object()
 _ATTR_RE = re.compile(r'(?P<k>\w+)="(?P<v>[^"]*)"')
 
 
@@ -48,6 +54,33 @@ def _unescape_attr(value: str) -> str:
 
 def _parse_attrs(attrs: str) -> dict:
     return {m["k"]: _unescape_attr(m["v"]) for m in _ATTR_RE.finditer(attrs)}
+
+
+def _scan_typed_value(text: str, pos: int, in_string: bool) -> tuple[int, int, bool]:
+    """Find the argument close that ends a JSON value: the first one outside
+    a JSON string. Returns (end or -1, resume pos, resume in_string)."""
+    while m := _TYPED_VALUE_SCAN_RE.search(text, pos):
+        token = m.group()
+        if token == ARGUMENT_CLOSE:
+            if not in_string:
+                return m.start(), pos, in_string
+        elif token == '"':
+            in_string = not in_string
+        elif in_string:
+            pos = m.end() + 1  # Skip the escaped character.
+            continue
+        pos = m.end()
+    return -1, pos, in_string
+
+
+def _decode_typed_value(wire_type: str, raw: str):
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return _INVALID
+    if wire_type == "json-string" and not isinstance(value, str):
+        return _INVALID
+    return value
 
 
 class KimiK3Detector(BaseFormatDetector):
@@ -65,9 +98,11 @@ class KimiK3Detector(BaseFormatDetector):
     <|close|>tools<|sep|>
     ```
 
-    ``type="string"`` argument values are raw text; other types are
-    JSON-decoded. Attribute values reverse the template's ``&amp;``/``&quot;``
-    escaping.
+    ``type="string"`` argument values are raw text and end at the first
+    argument close; the other types are JSON values (``json-string`` a JSON
+    string), which end at the first argument close outside a JSON string. A
+    malformed call ends parsing; calls before it are kept. Attribute values
+    reverse the template's ``&amp;``/``&quot;`` escaping.
     """
 
     def __init__(self):
@@ -78,8 +113,9 @@ class KimiK3Detector(BaseFormatDetector):
         self._tool_pos = None
         self._in_call = False
         self._argument_type = None
-        self._argument_value = ""
         self._argument_count = 0
+        self._value_scan = (0, False)
+        self._malformed = False
         self.incomplete_tool_call_indices: set[int] = set()
 
     def has_tool_call(self, text: str) -> bool:
@@ -122,35 +158,58 @@ class KimiK3Detector(BaseFormatDetector):
             parallel_tool_calls=parallel_tool_calls,
         )
 
-    def _decode_call(self, attrs: str, body: str) -> dict | None:
-        call_attrs = _parse_attrs(attrs)
-        tool_name = call_attrs.get("tool", "")
-        if not tool_name:
+    def _parse_argument(self, text: str, start: int) -> tuple[str, object, int] | None:
+        arg = _ARG_OPEN_RE.match(text, start)
+        if arg is None:
             return None
-        arguments = {}
-        for arg in _ARG_RE.finditer(body):
-            arg_attrs = _parse_attrs(arg["attrs"])
-            key = arg_attrs.get("key", "")
-            arg_type = arg_attrs.get("type", "string")
-            raw_value = arg["val"]
-            if arg_type == "string":
-                arguments[key] = raw_value
-            else:
-                try:
-                    arguments[key] = json.loads(raw_value)
-                except json.JSONDecodeError:
-                    arguments[key] = raw_value
-        return {
-            "name": tool_name,
-            "arguments": json.dumps(arguments, ensure_ascii=False),
-        }
+        attrs = _parse_attrs(arg["attrs"])
+        wire_type = attrs.get("type", "string")
+        if wire_type not in _WIRE_TYPES:
+            return None
+        if wire_type == "string":
+            end = text.find(ARGUMENT_CLOSE, arg.end())
+            value = text[arg.end() : end]
+        else:
+            end = _scan_typed_value(text, arg.end(), False)[0]
+            value = _decode_typed_value(wire_type, text[arg.end() : end])
+        if end == -1 or value is _INVALID:
+            return None
+        return attrs.get("key", ""), value, end + len(ARGUMENT_CLOSE)
 
     def _parse_calls(self, section: str) -> List[dict]:
-        return [
-            call
-            for m in _CALL_RE.finditer(section)
-            if (call := self._decode_call(m["attrs"], m["body"])) is not None
-        ]
+        calls = []
+        pos = 0
+        while call := _CALL_OPEN_RE.search(section, pos):
+            tools_end = section.find(TOOLS_CLOSE, pos)
+            if tools_end != -1 and tools_end < call.start():
+                break
+            pos = call.end()
+            arguments = {}
+            while boundary := _CALL_BOUNDARY_RE.search(section, pos):
+                if section[pos : boundary.start()].strip():
+                    return calls
+                marker = boundary.group()
+                if marker == TOOLS_CLOSE:
+                    return calls
+                if marker == CALL_CLOSE:
+                    tool_name = _parse_attrs(call["attrs"]).get("tool", "")
+                    if tool_name:
+                        calls.append(
+                            {
+                                "name": tool_name,
+                                "arguments": json.dumps(arguments, ensure_ascii=False),
+                            }
+                        )
+                    pos = boundary.end()
+                    break
+                argument = self._parse_argument(section, boundary.start())
+                if argument is None:
+                    return calls
+                key, value, pos = argument
+                arguments[key] = value
+            else:
+                break
+        return calls
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         open_idx = text.find(self.bot_token)
@@ -161,13 +220,8 @@ class KimiK3Detector(BaseFormatDetector):
         # the client.
         before = strip_response_wrappers(text[:open_idx])
         try:
-            section_start = open_idx + len(self.bot_token)
-            close_idx = text.find(self.eot_token, section_start)
-            section = (
-                text[section_start:]
-                if close_idx == -1
-                else text[section_start:close_idx]
-            )
+            # A tools close inside an argument value does not end the section.
+            section = text[open_idx + len(self.bot_token) :]
             calls = [
                 ToolCallItem(
                     tool_index=i,
@@ -207,16 +261,14 @@ class KimiK3Detector(BaseFormatDetector):
             self._tool_pos = None
             self._in_call = False
             self._argument_type = None
-            self._argument_value = ""
             self._argument_count = 0
+            self._malformed = False
             return StreamingParseResult()
 
     def _stream_calls(self) -> list[ToolCallItem]:
         """Convert XTML to JSON as it arrives; a non-string argument waits for its
-        close marker so invalid JSON falls back to a string as in `_decode_call`."""
+        close marker. Malformed XTML leaves the open call incomplete."""
         calls = []
-        argument_close = "<|close|>argument<|sep|>"
-        call_close = "<|close|>call<|sep|>"
 
         def emit(fragment: str, source: str, name: str | None = None):
             if fragment or name:
@@ -230,52 +282,52 @@ class KimiK3Detector(BaseFormatDetector):
                     )
                 )
 
-        while self._tool_pos < len(self._buffer):
+        while not self._malformed and self._tool_pos < len(self._buffer):
             remaining = self._buffer[self._tool_pos :]
-            if self._argument_type is not None:
-                end = remaining.find(argument_close)
+            if self._argument_type == "string":
+                end = remaining.find(ARGUMENT_CLOSE)
                 count = (
                     end
                     if end >= 0
                     else len(remaining)
-                    - partial_suffix_len(remaining, [argument_close])
+                    - partial_suffix_len(remaining, [ARGUMENT_CLOSE])
                 )
                 value = remaining[:count]
                 self._tool_pos += count
-                if self._argument_type == "string":
-                    emit(json.dumps(value, ensure_ascii=False)[1:-1], value)
-                else:
-                    self._argument_value += value
+                emit(json.dumps(value, ensure_ascii=False)[1:-1], value)
                 if end < 0:
                     break
-                if self._argument_type == "string":
-                    emit('"', argument_close)
-                else:
-                    try:
-                        value = json.loads(self._argument_value)
-                    except json.JSONDecodeError:
-                        value = self._argument_value
-                    emit(
-                        json.dumps(value, ensure_ascii=False),
-                        self._argument_value + argument_close,
-                    )
-                self._tool_pos += len(argument_close)
+                emit('"', ARGUMENT_CLOSE)
+                self._tool_pos += len(ARGUMENT_CLOSE)
                 self._argument_type = None
-                self._argument_value = ""
+                continue
+            if self._argument_type is not None:
+                end, *scan = _scan_typed_value(self._buffer, *self._value_scan)
+                self._value_scan = tuple(scan)
+                if end < 0:
+                    break
+                raw = self._buffer[self._tool_pos : end]
+                value = _decode_typed_value(self._argument_type, raw)
+                if value is _INVALID:
+                    self._malformed = True
+                    break
+                emit(json.dumps(value, ensure_ascii=False), raw + ARGUMENT_CLOSE)
+                self._tool_pos = end + len(ARGUMENT_CLOSE)
+                self._argument_type = None
                 continue
 
             # Whitespace between XTML elements is not part of any argument.
             stripped = remaining.lstrip()
             self._tool_pos += len(remaining) - len(stripped)
             remaining = stripped
-            if self._in_call and remaining.startswith(call_close):
-                emit("}", call_close)
+            if self._in_call and remaining.startswith(CALL_CLOSE):
+                emit("}", CALL_CLOSE)
                 self.prev_tool_call_arr[self.current_tool_id]["arguments"] = json.loads(
                     self.streamed_args_for_tool[self.current_tool_id]
                 )
                 self.incomplete_tool_call_indices.discard(self.current_tool_id)
                 self._in_call = False
-                self._tool_pos += len(call_close)
+                self._tool_pos += len(CALL_CLOSE)
                 continue
 
             tag = "argument" if self._in_call else "call"
@@ -291,10 +343,10 @@ class KimiK3Detector(BaseFormatDetector):
                 name = attrs.get("tool", "")
                 if not name:
                     # Skip the whole call, as the non-streaming decoder does.
-                    end = remaining.find(call_close, header.end())
+                    end = remaining.find(CALL_CLOSE, header.end())
                     if end < 0:
                         break
-                    self._tool_pos += end + len(call_close)
+                    self._tool_pos += end + len(CALL_CLOSE)
                     continue
                 self.current_tool_id += 1
                 self.prev_tool_call_arr.append({"name": name})
@@ -307,11 +359,15 @@ class KimiK3Detector(BaseFormatDetector):
                 prefix = ", " if self._argument_count else ""
                 prefix += json.dumps(attrs.get("key", ""), ensure_ascii=False) + ": "
                 self._argument_type = attrs.get("type", "string")
+                if self._argument_type not in _WIRE_TYPES:
+                    self._malformed = True
+                    break
                 if self._argument_type == "string":
                     prefix += '"'
                 emit(prefix, header[0])
                 self._argument_count += 1
             self._tool_pos += header.end()
+            self._value_scan = (self._tool_pos, False)
         return calls
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:

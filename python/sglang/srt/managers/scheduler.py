@@ -380,7 +380,9 @@ from sglang.srt.managers.utils import (
     validate_input_length,
 )
 from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.base_prefix_cache import MambaCowAllocError
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -571,6 +573,7 @@ class Scheduler(
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
+    is_hybrid_ssm: bool = False
     # Optional admission knobs; all off until init_chunked_prefill reads them.
     phala_admission: PhalaAdmission = PhalaAdmission()
     # phala: request-static YaRN profiles; None keeps every hook off.
@@ -5198,6 +5201,24 @@ class Scheduler(
             f"picked-rids={picked_rids}{more}"
         )
 
+    def _state_slots_fit(self, req: Req, admitted: List[Req]) -> bool:
+        """Whether a static state pool has the slots that ``req`` and the
+        requests admitted before it still take, evicting cached states for
+        them. A resuming streaming turn takes none: it borrows its session's
+        record, which holds them."""
+        session = getattr(self.tree_cache, "session", None)
+        lends_state = (
+            session is not None
+            and session.will_lend_record(req)
+            and session.slots[req.session.session_id].kv.holds_mamba
+        )
+        return ensure_mamba_capacity(
+            self.req_to_token_pool,
+            self.token_to_kv_pool_allocator.state,
+            admitted if lends_state else [*admitted, req],
+            self.tree_cache,
+        )
+
     def _drop_unadmitted_match(self, req: Req) -> None:
         """Undo what the prefix match staged for a request this pass does not admit."""
         # init_next_round_input() may stage deferred Mamba COW/clear metadata,
@@ -5249,8 +5270,14 @@ class Scheduler(
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
-        if self.enable_priority_preemption or self.is_hybrid_swa:
-            # Reset batch_is_full to try preemption with a prefill adder.
+        if (
+            self.enable_priority_preemption
+            or self.is_hybrid_swa
+            or (self.is_hybrid_ssm and self.tree_cache.supports_mamba())
+        ):
+            # Reset batch_is_full to try preemption with a prefill adder. Cache
+            # eviction can restore Mamba capacity without the running batch
+            # shrinking, so a previous refusal must be retried.
             running_batch.batch_is_full = False
         if running_batch.is_empty():
             # An empty batch has no request left to leave, and only a leaving
@@ -5426,13 +5453,15 @@ class Scheduler(
             getattr(getattr(adder, "memory_budget", None), "has_state_slots", False)
             is True
         )
-        use_mamba_alloc_group = (
+        # Admission does not price a static state pool's slots: gate each request
+        # on the slots it and those admitted before it still take, before its
+        # match takes one, so a shortage leaves it queued rather than failing
+        # the row allocation. No group allocation then: it would hide free slots.
+        gate_state_slots = (
             mamba_allocator is not None
             and not state_aware_admission
             and not shares_memory(self.token_to_kv_pool_allocator)
         )
-        if use_mamba_alloc_group:
-            mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # A parked chunk found no budget in this pass: admit no one ahead of it,
         # so no batch carries a chunked request it does not run.
@@ -5542,7 +5571,27 @@ class Scheduler(
             defer_cow_slot = state_aware_admission or shares_memory(
                 self.token_to_kv_pool_allocator
             )
-            req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            refused = gate_state_slots and not self._state_slots_fit(
+                req, adder.can_run_list
+            )
+            if not refused:
+                try:
+                    req.init_next_round_input(
+                        self.tree_cache, defer_cow_slot=defer_cow_slot
+                    )
+                except MambaCowAllocError:
+                    # A matched prefix can outlive the free slot for its copy.
+                    self._drop_unadmitted_match(req)
+                    refused = True
+            if refused:
+                # No Mamba state slot: refused as for KV, the request stays queued.
+                if self.phala_admission.skip_kv_refusal(req, adder):
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    continue
+                running_batch.batch_is_full = adder.batch_is_full_after_rejection(req)
+                self.prefill_admission_no_token = True
+                break
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
@@ -5619,9 +5668,6 @@ class Scheduler(
                     "nothing that holds memory will free it."
                 ),
             )
-
-        if use_mamba_alloc_group:
-            mamba_allocator.alloc_group_end()
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list

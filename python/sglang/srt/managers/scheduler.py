@@ -154,6 +154,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers import cc_d2h_helper
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
@@ -6528,7 +6529,9 @@ class Scheduler(
         if batch_result.side_stream_done is not None:
             self.copy_stream.wait_event(batch_result.side_stream_done)
         with self.copy_stream_ctx:
-            if not self.enable_async_d2h_copy:
+            if not self.enable_async_d2h_copy or cc_d2h_helper.enabled():
+                # The CC D2H helper already keeps this thread off the copy; its
+                # fallback copies (past a slot, or no free slot) block it under CC.
                 copy_fn()
             elif batch.return_hidden_states or batch.spec_algorithm.is_dspark():
                 # Hidden states and the DSpark accept lengths are views of CUDA

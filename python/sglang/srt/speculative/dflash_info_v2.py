@@ -9,6 +9,7 @@ from typing import List, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers import cc_d2h_helper
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import (
@@ -136,14 +137,18 @@ class DFlashDraftInputV2(SpecInput):
             return max(n, 32, current * 2 if current > 0 else 0)
 
         # The CPU scratch buffers grow together (batch is int64 non-pinned, the
-        # kv lens pair is int32 pinned).
+        # kv lens pair is int32). Under GPU CC a pinned H2D waits for the
+        # stream's pending work; a pageable one returns once the driver staged it.
         if needs_cpu_alloc(self._prepare_batch_seq_lens_cpu_buf, bs):
             capacity = grown_capacity(self._prepare_batch_seq_lens_cpu_buf, bs)
             self._prepare_batch_seq_lens_cpu_buf = torch.empty(
                 (capacity,), dtype=torch.int64, device="cpu"
             )
             self._prepare_kv_lens_cpu_buf = torch.empty(
-                (2 * capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
+                (2 * capacity,),
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=pin_memory and not cc_d2h_helper.enabled(),
             )
 
         if needs_gpu_alloc(self._prepare_kv_lens_gpu_buf, 2 * bs):

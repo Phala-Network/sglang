@@ -2986,6 +2986,19 @@ class Envs:
     # General plugins that must load and run; startup fails otherwise.
     SGLANG_REQUIRED_PLUGINS = EnvStr("")
 
+    # phala: cc perf
+    # NVIDIA CC: copy overlap results to the host from a helper process, so the
+    # scheduler does not block on the forward (managers/cc_d2h_helper.py).
+    SGLANG_CC_D2H_HELPER = EnvBool(False)
+    SGLANG_CC_D2H_HELPER_SLOTS = EnvInt(32)
+    SGLANG_CC_D2H_HELPER_SLOT_KB = EnvInt(1024)
+    # Under CC, stage a small `async_h2d` as a non-blocking copy from pageable
+    # memory rather than wait for the stream.
+    SGLANG_CC_ASYNC_SMALL_H2D = EnvBool(False)
+    # When pinned memory is unavailable (CC), copy the grammar verify tree to the
+    # host on a side stream after the target verify launch.
+    SGLANG_GRAMMAR_TREE_COPY_AFTER_VERIFY_LAUNCH = EnvBool(False)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

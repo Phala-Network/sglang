@@ -413,7 +413,7 @@ class TestGlm53ThinkingBudget(Glm53TestCase):
         )
         from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
         from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
-        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.req import Req
         from sglang.srt.managers.tokenizer_manager import TokenizerManager
         from sglang.srt.parser.reasoning_parser import ReasoningParser
         from sglang.srt.sampling.sampling_params import SamplingParams

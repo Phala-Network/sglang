@@ -84,7 +84,7 @@ def make_parser(monkeypatch):
             },
         }
     )
-    return FunctionCallParser([request_tool], "kimi_k3")
+    return FunctionCallParser([request_tool], "kimi_k3", chat_encoding_spec="kimi_k3")
 
 
 def test_parser_failure_reports_original_strict_and_preserves_failure(
@@ -170,11 +170,37 @@ def test_strict_refusal_is_a_request_error_with_its_reason_only(choice):
 
     if choice == "named":
         choice = ToolChoice(function={"name": "private_tool"})
-    parser = FunctionCallParser([_strict_tool(_UNENFORCEABLE)], "kimi_k3")
+    parser = FunctionCallParser(
+        [_strict_tool(_UNENFORCEABLE)], "kimi_k3", chat_encoding_spec="kimi_k3"
+    )
     with pytest.raises(ValueError) as caught:
         parser.get_structure_constraint(choice)
     assert "(combined_string_constraints)" in str(caught.value)
     assert "private" not in str(caught.value)
+
+
+def test_failure_log_carries_no_tool_or_parameter_names(caplog):
+    from sglang.srt.function_call.function_call_parser import FunctionCallParser
+
+    tool = _strict_tool(
+        {"type": "object", "properties": {"private_param": {"$ref": "#/$defs/x"}}}
+    )
+    parser = FunctionCallParser([tool], "kimi_k3", chat_encoding_spec="kimi_k3")
+    with pytest.raises(ValueError):
+        parser.get_structure_constraint("required")
+    assert caplog.records
+    assert not [r for r in caplog.records if "private" in r.getMessage()]
+
+
+def test_other_encoders_keep_the_upstream_fallback():
+    """Without the K3 encoder, serving falls back to the JSON-schema constraint."""
+    from sglang.srt.function_call.function_call_parser import FunctionCallParser
+
+    for spec in (None, "dsv4"):
+        parser = FunctionCallParser(
+            [_strict_tool(_UNENFORCEABLE)], "kimi_k3", chat_encoding_spec=spec
+        )
+        assert parser.get_structure_constraint("required") is None
 
 
 def test_loose_auto_failure_keeps_the_unconstrained_fallback(monkeypatch):

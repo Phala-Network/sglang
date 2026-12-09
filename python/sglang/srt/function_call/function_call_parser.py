@@ -142,8 +142,11 @@ class FunctionCallParser:
         tool_choice=None,
         prefix: str = "",
         constrained: bool = False,
+        chat_encoding_spec: Optional[str] = None,
     ):
         self.tools = tools
+        # phala: K3 constraint failures refuse only under the K3 encoder.
+        self.chat_encoding_spec = chat_encoding_spec
         self.tool_strict_level = envs.SGLANG_TOOL_STRICT_LEVEL.get()
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
         if detector_class:
@@ -473,9 +476,16 @@ class FunctionCallParser:
                 )
                 return ("json_schema", json_schema)
         except Exception as e:
-            logger.error(f"Error getting structure constraint: {e}")
-            if isinstance(self.detector, KimiK3Detector) and (
-                is_required or should_constrain_auto
+            # phala: exception text can carry tool and parameter names.
+            logger.error(
+                "Error getting structure constraint: %s (%s)",
+                type(e).__name__,
+                getattr(e, "reason_code", "no reason code"),
+            )
+            if (
+                self.chat_encoding_spec == "kimi_k3"
+                and isinstance(self.detector, KimiK3Detector)
+                and (is_required or should_constrain_auto)
             ):
                 # phala: K3 skips the JSON fallback; never generate unconstrained.
                 from sglang.srt.function_call.kimik3_constraint_diagnostics import (

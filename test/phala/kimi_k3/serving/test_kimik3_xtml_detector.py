@@ -165,11 +165,14 @@ def test_malformed_argument_cannot_be_closed_by_enclosing_marker(body):
     "kind,raw",
     [("object", '{"incomplete":'), ("array", '["incomplete"'), ("number", "1e")],
 )
-def test_malformed_or_truncated_typed_json_never_emits_partial_call(kind, raw):
+def test_invalid_typed_value_falls_back_to_its_raw_text(kind, raw):
+    """As upstream: the call keeps the raw text; strict tools are checked
+    against their schema downstream (kimi_k3_output)."""
     body = f'<|open|>argument key="payload" type="{kind}"<|sep|>{raw}{ARGUMENT_CLOSE}'
     text = TOOLS_OPEN + _call("fixture", body) + TOOLS_CLOSE
-    assert _parser().parse_non_stream(text)[1] == []
-    assert _stream(text, text) == ("", [])
+    _, calls = _parser().parse_non_stream(text)
+    assert [json.loads(call.parameters) for call in calls] == [{"payload": raw}]
+    assert _stream(text, text) == ("", [call.model_dump() for call in calls])
 
 
 def test_first_tools_close_is_terminal_outside_arguments():

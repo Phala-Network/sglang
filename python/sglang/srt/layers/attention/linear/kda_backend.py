@@ -15,6 +15,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,
     causal_conv1d_update,
 )
+from sglang.srt.configs.model_config import is_kimi_k31
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear.kda_prefill_graph import (
@@ -56,6 +57,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_memory,
+    get_model,
     get_platform,
     get_spec,
     mamba_cache_chunk_size,
@@ -573,6 +575,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 enable_two_batch_overlap=get_exec().overlap.enable_two_batch_overlap,
                 prefill_cuda_graph_backend=get_exec().graph.cuda_graph_config.prefill.backend,
             )
+            self._precompile_flashinfer_extend(model_runner)
         # One-shot; emitted at the first fused-decode interception below.
         self._fused_override_notice = (
             "K3 fused KDA decode engaged: --linear-attn-decode-backend "
@@ -627,6 +630,26 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 dtype=torch.int32,
                 device=model_runner.device,
             )
+
+    def _precompile_flashinfer_extend(self, model_runner: ModelRunner) -> None:
+        """Compile at init what the first eager extends would: FlashInfer's packed
+        prefill and, on Kimi-K3.1, the Triton extend of one-token batches (every
+        /health), about 75 s of autotuning otherwise."""
+        lower_bound = get_model().linear_attn_facts.kda_gate_lower_bound
+        if lower_bound is None:
+            return
+        mamba_cache = self.state_pool.mamba_cache
+        self.kernel_dispatcher.extend_kernel.precompile(
+            lower_bound, mamba_cache.temporal.dtype
+        )
+        if is_kimi_k31(model_runner.model_config.hf_config):
+            self.kernel_dispatcher.triton_kernel.precompile_one_token_extend(
+                state=mamba_cache.temporal,
+                qkv_dtype=mamba_cache.conv[0].dtype,
+                lower_bound=lower_bound,
+                max_seqs=self.req_to_token_pool.size,
+            )
+            rank0_log("Precompiled the Kimi-K3.1 one-token KDA extend kernels.")
 
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:

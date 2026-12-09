@@ -125,6 +125,7 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
     prepare_kv_shard_forward,
 )
 from sglang.srt.layers.attention.trtllm_mla_backend import (
+    finite_kv,
     grow_multi_ctas_kv_counter_buffer_if_needed,
     make_persistent_multi_ctas_kv_counter_buffer,
     trtllm_padded_heads,
@@ -840,6 +841,8 @@ class DeepseekSparseAttnBackend(
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
+    # Set in __init__; the default serves backends built with __new__ (test stubs).
+    flashmla_prefill_token_packing: bool = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1625,6 +1628,21 @@ class DeepseekSparseAttnBackend(
         if self.draft_decode_len:
             return seq_lens + self.draft_decode_len
         return seq_lens
+
+    def _kv_rows_to_store(
+        self, k: torch.Tensor, k_rope: Optional[torch.Tensor]
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """K, k_rope with non-finite values zeroed when prefill token packing is on.
+
+        A packed group's tokens, also of different requests, read the union of their
+        top-k rows. FlashMLA weighs a row a token did not pick by zero, and 0 * NaN is
+        NaN, so one NaN-poisoned request's rows would reach the requests packed with
+        it. Rows outlive their forward (radix cache, tiers), so keep them finite
+        where they are stored, on both the prefill and the decode path.
+        """
+        if not self.flashmla_prefill_token_packing:
+            return k, k_rope
+        return finite_kv(k), None if k_rope is None else finite_kv(k_rope)
 
     def _graph_page_table_width(self, metadata: DSAMetadata) -> int:
         """Column count to scan req_to_token during graph replay. Reads the wide
@@ -3017,8 +3035,7 @@ class DeepseekSparseAttnBackend(
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
                     KVWriteLoc.for_layer(forward_batch, layer),
-                    k,
-                    k_rope,
+                    *self._kv_rows_to_store(k, k_rope),
                 )
 
         # Use MHA kernel if in MHA_ONE_SHOT mode
@@ -3454,8 +3471,7 @@ class DeepseekSparseAttnBackend(
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
                     KVWriteLoc.for_layer(forward_batch, layer),
-                    k,
-                    k_rope,
+                    *self._kv_rows_to_store(k, k_rope),
                 )
 
         # Do absorbed multi-latent attention
@@ -4470,8 +4486,8 @@ class DeepseekSparseAttnBackend(
             seq_lens = metadata.cache_seqlens_int32
             out = flashinfer.prefill.trtllm_ragged_attention_deepseek(
                 query=q,
-                key=k,
-                value=v,
+                key=finite_kv(k),
+                value=finite_kv(v),
                 workspace_buffer=self.workspace_buffer,
                 seq_lens=seq_lens,
                 max_q_len=metadata.max_seq_len_q,

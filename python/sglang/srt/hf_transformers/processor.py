@@ -39,6 +39,7 @@ from .common import (
     get_tokenizer_from_processor,
     resolve_runai_obj_uri,
 )
+from .kimi_k31 import load_kimi_k31_processor, load_kimi_k31_tokenizer
 from .mistral_utils import (
     is_mistral_common_tokenizer,
     is_mistral_model,
@@ -427,6 +428,10 @@ def _get_processor(
     # Checkpoints with language_model_only=True are text-only despite their
     # multimodal-family config; route to tokenizer instead of the mm processor.
     if getattr(config, "language_model_only", False):
+        if config.model_type == "kimi_k31":
+            return load_kimi_k31_tokenizer(
+                tokenizer_name, *args, revision=revision, **kwargs
+            )
         return AutoTokenizer.from_pretrained(
             tokenizer_name,
             *args,
@@ -443,7 +448,15 @@ def _get_processor(
         trust_remote_code = False
 
     try:
-        if config.model_type == "minimax_m3_vl":
+        if config.model_type == "kimi_k31":
+            if image_processor_backend == "torchvision":
+                raise ValueError(
+                    "Kimi-K3.1's pinned image processor uses the PIL backend"
+                )
+            processor = load_kimi_k31_processor(
+                tokenizer_name, *args, revision=revision, **kwargs
+            )
+        elif config.model_type == "minimax_m3_vl":
             processor = _get_minimax_m31_processor(tokenizer_name, config, revision)
         elif "InternVL3_5" in tokenizer_name:
             processor = AutoTokenizer.from_pretrained(
@@ -511,15 +524,16 @@ def _get_processor(
         else:
             raise
 
-    processor = _apply_image_processor_backend(
-        processor,
-        tokenizer_name,
-        args,
-        trust_remote_code,
-        revision,
-        image_processor_backend,
-        kwargs,
-    )
+    if config.model_type != "kimi_k31":
+        processor = _apply_image_processor_backend(
+            processor,
+            tokenizer_name,
+            args,
+            trust_remote_code,
+            revision,
+            image_processor_backend,
+            kwargs,
+        )
     if (
         isinstance(processor, PreTrainedTokenizerBase)
         and getattr(config, "model_type", None) == "pixtral"

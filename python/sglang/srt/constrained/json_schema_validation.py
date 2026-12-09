@@ -3,6 +3,8 @@
 from collections.abc import Iterator
 from typing import Any
 
+from sglang.srt.environ import envs
+
 
 class UnsupportedJSONSchemaFeature(ValueError):
     """A schema uses constraints that the selected backend cannot preserve."""
@@ -168,6 +170,11 @@ def validate_xgrammar_json_schema(schema: Any) -> None:
     """Reject constraints XGrammar 0.2.x accepts without fully enforcing."""
     for subschema, pointer in _iter_subschemas(schema):
         unsupported = sorted(_XGRAMMAR_UNSUPPORTED_KEYWORDS.intersection(subschema))
+        if "uniqueItems" in unsupported and (
+            subschema["uniqueItems"] is False
+            or envs.SGLANG_XGRAMMAR_ALLOW_UNIQUE_ITEMS.get()
+        ):
+            unsupported.remove("uniqueItems")
         if unsupported:
             _raise_unsupported(
                 "xgrammar",

@@ -37,10 +37,8 @@ from sglang.srt.constrained.base_grammar_backend import (
     GrammarStats,
     InvalidGrammarObject,
 )
-from sglang.srt.constrained.json_schema_validation import (
-    UnsupportedJSONSchemaFeature,
-    validate_xgrammar_json_schema,
-)
+from sglang.srt.constrained.json_schema_resources import bound_xgrammar_json_schema
+from sglang.srt.constrained.json_schema_validation import UnsupportedJSONSchemaFeature
 from sglang.srt.constrained.utils import is_legacy_structural_tag
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
@@ -401,12 +399,10 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 # Note: This builtin JSON grammar includes *all* valid JSON (including, for example, arrays at the root)
                 ctx = self.grammar_compiler.compile_builtin_json_grammar()
             else:
-                # Inspect the decoded schema for semantic loss, then give the
-                # original string to XGrammar to preserve its parser behavior.
-                schema = json.loads(key_string)
-                validate_xgrammar_json_schema(schema)
+                # Inspect the decoded schema for semantic loss, then give
+                # XGrammar the original string unless binding rewrote it.
                 ctx = self.grammar_compiler.compile_json_schema(
-                    schema=key_string,
+                    schema=bound_xgrammar_json_schema(key_string),
                     any_whitespace=self.any_whitespace,
                     max_whitespace_cnt=self.max_whitespace_cnt,
                 )

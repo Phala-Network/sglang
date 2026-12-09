@@ -15,7 +15,7 @@ from sglang.srt.constrained.base_grammar_backend import (
     InvalidGrammarObject,
     _grammar_key_contains_nul,
 )
-from sglang.srt.constrained.json_schema_validation import validate_xgrammar_json_schema
+from sglang.srt.constrained.json_schema_resources import bound_xgrammar_json_schema
 from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
     set_token_filter_torch,
 )
@@ -40,7 +40,7 @@ _PROTOCOL_IDS = frozenset(INKLING_SPECIAL_TOKEN_IDS.values())
 def json_response_grammar(schema: str, *, continue_final_message: bool = False) -> str:
     if _grammar_key_contains_nul("json", schema):
         raise ValueError("NUL bytes (\\u0000) are not allowed in JSON schemas")
-    validate_xgrammar_json_schema(json.loads(schema))
+    schema = bound_xgrammar_json_schema(schema)
     try:
         json_grammar = Grammar.from_json_schema(
             schema, any_whitespace=True, max_whitespace_cnt=16

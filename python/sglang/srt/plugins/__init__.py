@@ -7,7 +7,8 @@ Supports two types of plugins via setuptools entry_points:
 
 Plugins are discovered automatically when installed via pip.
 - Platform plugins: use ``SGLANG_PLATFORM`` to select when multiple are installed.
-- General plugins: use ``SGLANG_PLUGINS`` (comma-separated) to restrict which are loaded.
+- General plugins: use ``SGLANG_PLUGINS`` (comma-separated) to restrict which are loaded,
+  and ``SGLANG_REQUIRED_PLUGINS`` to fail startup unless the named ones load and run.
 """
 
 import logging
@@ -125,6 +126,15 @@ def load_plugins():
         GENERAL_PLUGINS_GROUP,
         excluded_dists=_get_excluded_dists(),
     )
+    required = {
+        x.strip() for x in envs.SGLANG_REQUIRED_PLUGINS.get().split(",") if x.strip()
+    }
+    missing = required - plugins.keys()
+    if missing:
+        _plugins_loaded = False
+        raise RuntimeError(
+            f"Required plugins not loaded (SGLANG_REQUIRED_PLUGINS): {sorted(missing)}"
+        )
 
     for name, (func, dist_name) in plugins.items():
         source = HookSource(plugin_name=name, dist_name=dist_name)
@@ -133,6 +143,9 @@ def load_plugins():
             func()
             logger.info("Executed general plugin: %s", name)
         except Exception:
+            if name in required:
+                _plugins_loaded = False
+                raise
             logger.exception("Failed to execute general plugin: %s", name)
         finally:
             _current_plugin_source.reset(token)

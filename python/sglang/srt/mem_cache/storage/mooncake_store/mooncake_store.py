@@ -1057,6 +1057,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             logger.error("Failed to register buffer to Mooncake Store: %s", err)
             raise TypeError("Mooncake Store Register Buffer Error.") from err
 
+    def _has_physical_kv(self) -> bool:
+        """Whether the KV anchor has data of its own, rather than being a
+        logical anchor whose pages are carried by the v2 side pools."""
+        return self.mem_pool_host.kv_buffer is not None
+
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         # KV anchor memory is already registered via register_mem_pool_host().
         # v2 here only registers additional hybrid pools.
@@ -1383,7 +1388,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         probe: bool = True,
     ) -> PoolTransferResult:
         probe = probe and self.use_probe_key
-        if self.mem_pool_host.kv_buffer is None:
+        if not self._has_physical_kv():
             # Logical anchor: no physical KV object exists in Mooncake, so the
             # usable prefix is determined entirely by required sidecar objects.
             kv_pages = len(keys)

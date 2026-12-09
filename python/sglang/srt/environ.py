@@ -2982,6 +2982,10 @@ class Envs:
     # flat regular all-reduce.
     SGLANG_K3_UNICAST_FLAT_LARGE = EnvBool(False)
 
+    # phala: ccbridge seams
+    # General plugins that must load and run; startup fails otherwise.
+    SGLANG_REQUIRED_PLUGINS = EnvStr("")
+
 
 envs = Envs()
 EnvField._allow_set_name = False

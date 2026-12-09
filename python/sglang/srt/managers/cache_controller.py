@@ -1137,6 +1137,11 @@ class HiCacheController:
         if self.enable_storage:
             self._start_storage_worker_threads()
 
+    def skips_next_backup(self) -> bool:
+        """Whether the next `write` declines its backup (returns None) regardless of
+        host room, so the cache need not evict host nodes for it."""
+        return False
+
     def write(
         self,
         device_indices: torch.Tensor,

@@ -1,0 +1,373 @@
+"""allOf/anyOf/oneOf/$ref/enum siblings: lowered for XGrammar, or refused.
+
+The lowering serves strict Kimi-K3 tool values (``validate_k3_value_schema``);
+generic response_format keeps N25's validator. Each accepted schema is
+compiled as XGrammar 0.2.9's JSONSchemaFormat compiles it (strict mode) and
+compared with the jsonschema oracle on synthetic instances: never wider, and
+equal except where strict mode closes an object that declares properties.
+"""
+
+import json
+import time
+
+import pytest
+import xgrammar as xgr
+from jsonschema import validators
+from xgrammar.testing import _is_grammar_accept_string
+
+from sglang.srt.constrained.json_schema_applicators import (
+    EmptyJSONSchemaLanguage,
+    validate_k3_value_schema,
+)
+from sglang.srt.constrained.json_schema_resources import bound_xgrammar_json_schema
+from sglang.srt.constrained.json_schema_validation import (
+    UnsupportedJSONSchemaFeature,
+    _iter_subschemas,
+    validate_xgrammar_json_schema,
+)
+
+INSTANCES = [
+    None,
+    True,
+    -7,
+    0,
+    3,
+    5,
+    7,
+    10,
+    12,
+    2.5,
+    "",
+    "a",
+    "bb",
+    "ccc",
+    "2024-01-01",
+    [],
+    [1],
+    {},
+    {"a": "x"},
+    {"b": 1},
+    {"a": "x", "b": 1},
+    {"kind": "x", "a": "x"},
+    {"kind": "y", "b": 1},
+]
+
+
+def _declared(schema):
+    names = set()
+    for node, _ in _iter_subschemas(schema):
+        if isinstance(node.get("properties"), dict):
+            names.update(node["properties"])
+    return names
+
+
+def assert_exact(schema, instances=INSTANCES):
+    bound = validate_k3_value_schema(schema)
+    grammar = xgr.Grammar.from_json_schema(json.dumps(bound), strict_mode=True)
+    cls = validators.validator_for(schema)
+    oracle = cls(schema, format_checker=cls.FORMAT_CHECKER)
+    declared = _declared(schema)
+    for instance in instances:
+        accepted = _is_grammar_accept_string(grammar, json.dumps(instance))
+        valid = oracle.is_valid(instance)
+        assert valid or not accepted, ("wider", schema, bound, instance)
+        if not isinstance(instance, dict) or set(instance) <= declared:
+            assert accepted == valid, (schema, bound, instance)
+    return bound
+
+
+def assert_refused(schema, reason):
+    with pytest.raises(UnsupportedJSONSchemaFeature) as caught:
+        validate_k3_value_schema(schema)
+    assert caught.value.reason_code == reason
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"allOf": [{"type": "integer"}, {"minimum": 3}, {"maximum": 7}]},
+        {"type": "integer", "allOf": [{"minimum": 3}]},
+        {"allOf": [{"type": ["integer", "string"]}, {"type": ["number", "null"]}]},
+        {"allOf": [{"type": "string"}, {"minLength": 1}, {"maxLength": 2}]},
+        {"allOf": [{"enum": [3, 5, "a"]}, {"enum": [5, "a", 7]}, {"type": "integer"}]},
+        # The parent assertions move into each branch (S4 of the N26 review).
+        {"type": "integer", "minimum": 0, "anyOf": [{"maximum": 5}, {"minimum": 10}]},
+        {"type": "integer", "minimum": 0, "oneOf": [{"maximum": 5}, {"minimum": 10}]},
+        {"type": "string", "anyOf": [{"minLength": 2}, {"const": "a"}]},
+        {"type": "string", "anyOf": [{"maxLength": 1}, {"format": "date"}]},
+        {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+        {
+            "oneOf": [
+                {"type": "integer", "maximum": 3},
+                {"type": "integer", "minimum": 4},
+            ]
+        },
+        {
+            "type": "object",
+            "oneOf": [
+                {
+                    "properties": {"kind": {"const": "x"}, "a": {"type": "string"}},
+                    "required": ["kind"],
+                    "additionalProperties": False,
+                },
+                {
+                    "properties": {"kind": {"const": "y"}, "b": {"type": "integer"}},
+                    "required": ["kind"],
+                    "additionalProperties": False,
+                },
+            ],
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "integer"}},
+            "additionalProperties": False,
+            "anyOf": [{"required": ["a"]}],
+        },
+        # A lone allOf without sibling assertions is exact as written.
+        {"allOf": [{"$ref": "#/$defs/V"}], "$defs": {"V": {"type": "integer"}}},
+        # A parent type every referenced instance already has is redundant.
+        {
+            "type": ["integer", "null"],
+            "anyOf": [{"$ref": "#/$defs/V"}, {"type": "null"}],
+            "$defs": {"V": {"type": "integer", "minimum": 3}},
+        },
+        {
+            "type": "integer",
+            "allOf": [{"$ref": "#/$defs/V"}],
+            "$defs": {"V": {"type": "integer", "minimum": 3}},
+        },
+    ],
+)
+def test_lowered_exactly(schema):
+    assert_exact(schema)
+
+
+def test_finite_domains_drop_values_siblings_reject():
+    bound = assert_exact({"type": "string", "enum": ["a", 1, "bb"], "minLength": 2})
+    assert bound["enum"] == ["bb"]
+    bound = assert_exact(
+        {"type": "string", "format": "date", "enum": ["2024-01-01", "x", 3]}
+    )
+    assert bound["enum"] == ["2024-01-01"]
+    # Enums inside anyOf branches see the distributed parent assertions.
+    assert_exact({"type": "string", "minLength": 2, "anyOf": [{"enum": ["a", "bb"]}]})
+    assert_exact(
+        {"anyOf": [{"type": "integer", "enum": [3, "a"]}, {"type": "null"}]},
+    )
+
+
+def test_unsatisfiable_branches_are_dropped():
+    bound = assert_exact(
+        {"type": "integer", "minimum": 0, "anyOf": [{"maximum": -5}, {"minimum": 10}]}
+    )
+    assert bound == {"type": "integer", "minimum": 10}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"enum": [1], "type": "string"},
+        {"allOf": [{"type": "integer"}, {"type": "string"}]},
+        {"anyOf": [{"type": "integer", "enum": ["a"]}]},
+    ],
+)
+def test_empty_languages_are_refused(schema):
+    with pytest.raises(EmptyJSONSchemaLanguage):
+        validate_k3_value_schema(schema)
+
+
+@pytest.mark.parametrize(
+    "schema,reason",
+    [
+        ({"allOf": [{"pattern": "^a"}, {"pattern": "b$"}]}, "unsupported_all_of"),
+        (
+            {"maximum": 3, "allOf": [{"$ref": "#/$defs/V"}], "$defs": {"V": {}}},
+            "unsupported_all_of",
+        ),
+        (
+            {"pattern": "^a", "anyOf": [{"pattern": "b$"}, {"type": "null"}]},
+            "unsupported_applicator_siblings",
+        ),
+        (
+            {
+                "type": "string",
+                "anyOf": [{"$ref": "#/$defs/V"}, {"maxLength": 1}],
+                "$defs": {"V": {"type": ["string", "null"]}},
+            },
+            "unsupported_applicator_siblings",
+        ),
+        (
+            {"anyOf": [{"type": "integer"}], "oneOf": [{"type": "integer"}]},
+            "unsupported_applicator_siblings",
+        ),
+        ({"oneOf": [{"type": "integer"}, {"type": "number"}]}, "overlapping_one_of"),
+        ({"oneOf": [{"minimum": 1}, {"maximum": 5}]}, "overlapping_one_of"),
+        (
+            {
+                "$defs": {"V": {"type": "integer"}},
+                "properties": {"x": {"$ref": "#/$defs/V", "minimum": 3}},
+            },
+            "unsupported_reference_sibling",
+        ),
+        (
+            {"type": "object", "properties": {"x": {"enum": [1], "type": "string"}}},
+            "unsatisfiable_value_domain",
+        ),
+    ],
+)
+def test_loose_logic_is_refused(schema, reason):
+    assert_refused(schema, reason)
+
+
+def test_response_format_keeps_the_n25_validator():
+    """The lowering is scoped to strict K3 tool values."""
+    text = '{"allOf": [{"type": "integer"}, {"minimum": 3}]}'
+    assert bound_xgrammar_json_schema(text) is text
+    schema = {"oneOf": [{"type": "integer"}, {"type": "number"}]}
+    assert validate_xgrammar_json_schema(schema) == schema
+
+
+def test_const_and_enum_intersect():
+    assert validate_k3_value_schema({"const": "a", "enum": ["a", "b"]}) == {
+        "enum": ["a"]
+    }
+    with pytest.raises(EmptyJSONSchemaLanguage):
+        validate_k3_value_schema({"type": "string", "const": "b", "enum": ["a"]})
+
+
+def test_enum_filter_checks_only_reachable_definitions():
+    """Pydantic: an enum beside unrelated date-time definitions."""
+    schema = {
+        "$defs": {
+            "Color": {"enum": ["r", "g"], "type": "string"},
+            "When": {"type": "string", "format": "uri"},
+        },
+        "type": "object",
+        "properties": {
+            "c": {"$ref": "#/$defs/Color"},
+            "w": {"$ref": "#/$defs/When"},
+        },
+    }
+    validate_k3_value_schema(schema)
+    # Non-string values never reach a format check.
+    assert validate_k3_value_schema(
+        {"type": "integer", "format": "uri", "enum": [1, "x"]}
+    ) == {"type": "integer", "format": "uri", "enum": [1]}
+
+
+def test_enum_beside_date_time_is_filtered():
+    # jsonschema checks date-time only with an extra package: RFC 3339 here.
+    bound = validate_k3_value_schema(
+        {
+            "type": "string",
+            "format": "date-time",
+            "enum": ["2024-01-01T00:00:00Z", "2024-13-01T00:00:00Z", "x"],
+        }
+    )
+    assert bound["enum"] == ["2024-01-01T00:00:00Z"]
+
+
+def _pet(name, required_discriminator):
+    return {
+        "type": "object",
+        "properties": {
+            "pet_type": {"const": name, "type": "string"}
+            | ({} if required_discriminator else {"default": name}),
+            "noise": {"type": "integer"} if name == "cat" else {"type": "number"},
+            name: {"type": "boolean"},
+        },
+        "required": [name] + (["pet_type"] if required_discriminator else []),
+    }
+
+
+@pytest.mark.parametrize("required_discriminator", [True, False])
+def test_pydantic_discriminated_union_compiles(required_discriminator):
+    schema = {
+        "$defs": {
+            "Cat": _pet("cat", required_discriminator),
+            "Dog": _pet("dog", required_discriminator),
+        },
+        "oneOf": [{"$ref": "#/$defs/Cat"}, {"$ref": "#/$defs/Dog"}],
+    }
+    assert_exact(
+        schema,
+        [
+            {"pet_type": "cat", "cat": True},
+            {"pet_type": "dog", "dog": True},
+            {"pet_type": "dog", "cat": True},
+            {"cat": True},
+            {"cat": True, "dog": True},
+            "x",
+        ],
+    )
+
+
+def test_object_proofs_need_object_only_branches():
+    # Without a type, a string satisfies both branches.
+    assert_refused(
+        {
+            "oneOf": [
+                {"required": ["a"], "properties": {"a": {}}},
+                {"required": ["b"], "properties": {"b": {}}},
+            ]
+        },
+        "overlapping_one_of",
+    )
+
+
+def test_required_undeclared_property_is_refused():
+    assert_refused(
+        {"type": "object", "properties": {"a": {}}, "required": ["x"]},
+        "undeclared_required_property",
+    )
+
+
+@pytest.mark.parametrize("width", [5, 6])
+def test_recursive_discriminator_is_bounded(width):
+    names = [f"k{i}" for i in range(width)]
+    node = {
+        "type": "object",
+        "required": names,
+        "properties": {name: {"$ref": "#/$defs/A"} for name in names},
+    }
+    schema = {"$defs": {"A": node}, "oneOf": [{"$ref": "#/$defs/A"}] * 2}
+    start = time.monotonic()
+    assert_refused(schema, "overlapping_one_of")
+    assert time.monotonic() - start < 5
+
+
+@pytest.mark.parametrize("width", [6, 8])
+def test_chain_of_definitions_is_bounded(width):
+    names = [f"k{i}" for i in range(width)]
+    definitions = {
+        f"L{depth}": {
+            "type": "object",
+            "required": names,
+            "properties": {
+                name: (
+                    {"$ref": f"#/$defs/L{depth + 1}"}
+                    if depth < 8
+                    else {"type": "integer"}
+                )
+                for name in names
+            },
+        }
+        for depth in range(9)
+    }
+    schema = {"$defs": definitions, "oneOf": [{"$ref": "#/$defs/L0"}] * 2}
+    start = time.monotonic()
+    assert_refused(schema, "overlapping_one_of")
+    assert time.monotonic() - start < 5
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"maxLength": 1},
+        {"type": "object", "properties": {"x": {"minimum": 3}}},
+        {"anyOf": [{"exclusiveMaximum": 2}, {"type": "null"}]},
+    ],
+)
+def test_untyped_type_keywords_are_refused(schema):
+    """XGrammar 0.2.9 ignores scalar/count keywords on an untyped schema."""
+    assert_refused(schema, "untyped_type_keywords")

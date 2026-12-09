@@ -598,8 +598,27 @@ _BOUND_PAIRS = (
 )
 
 
+_COUNT_AND_NUMBER_BOUNDS = (
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "minProperties",
+    "maxProperties",
+)
+
+
 def _emptied_kinds(schema: Dict[str, Any], ctx: _Context) -> set:
     """Types whose instances the schema's own bounds leave empty."""
+    for key in _COUNT_AND_NUMBER_BOUNDS:
+        value = schema.get(key)
+        if _is_number(value) and not math.isfinite(value):
+            _refuse("unsupported_schema_constraint", f"a non-finite {key}")
     emptied = set()
     for group, pair in _BOUND_PAIRS:
         if pair is None:
@@ -619,6 +638,15 @@ def _emptied_kinds(schema: Dict[str, Any], ctx: _Context) -> set:
             empty = _is_number(low) and _is_number(high) and low > high
         if empty:
             emptied |= group
+    low, prefix = schema.get("minItems"), schema.get("prefixItems", [])
+    if (
+        _is_number(low)
+        and isinstance(prefix, list)
+        and low > len(prefix)
+        and "unevaluatedItems" not in schema
+        and ctx.resolve(schema.get("items", True)) is False
+    ):
+        emptied.add("array")
     low, high = schema.get("minProperties"), schema.get("maxProperties")
     properties = schema.get("properties", {})
     required = schema.get("required")
@@ -969,7 +997,8 @@ def _check_xgrammar_bounds(node: Dict[str, Any], has_unevaluated: bool) -> None:
             )
     high, prefix = node.get("maxItems"), node.get("prefixItems", [])
     if "array" in kinds and _is_number(high) and high < len(prefix):
-        # XGrammar requires every prefix item.
+        # XGrammar fails to compile this ("maxItems is less than the number
+        # of prefixItems").
         _refuse(
             "unsupported_schema_constraint",
             "maxItems below the number of prefixItems",
@@ -977,11 +1006,47 @@ def _check_xgrammar_bounds(node: Dict[str, Any], has_unevaluated: bool) -> None:
     bounds = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
     explicit = node["type"]
     explicit = [explicit] if isinstance(explicit, str) else explicit
-    if "integer" in explicit and not all(_whole(node.get(key)) for key in bounds):
+    if "integer" in explicit and finite_domain(node) is None:
+        # XGrammar compiles a finite domain alone, so its bounds do not matter.
+        values = [node[key] for key in bounds if _is_number(node.get(key))]
+        if not all(_whole(value) for value in values):
+            _refuse(
+                "unsupported_schema_constraint",
+                "an integer bound that is not a whole number",
+            )
+        if not all(-(2**63) <= value <= 2**63 - 1 for value in values):
+            _refuse("unsupported_schema_constraint", "an integer bound beyond int64")
+
+
+def _check_key_keywords(node: Dict[str, Any]) -> None:
+    """Refuse key keywords XGrammar 0.2.9 combines more loosely than JSON Schema.
+
+    For a declared key it accepts a value matching either ``properties`` or a
+    matching ``patternProperties`` schema (JSON Schema needs both); with an
+    additional or unevaluated schema next to ``patternProperties``, declared
+    keys fall through to that schema; and it ignores ``propertyNames`` for
+    keys named in ``properties`` or ``patternProperties``, and a false
+    additional or unevaluated schema next to ``propertyNames``.
+    """
+    if "patternProperties" in node:
+        rest = [node[key] for key in _OPEN_KEYS if key in node]
+        if "properties" in node or any(value is not False for value in rest):
+            _refuse(
+                "unsupported_schema_constraint",
+                "patternProperties next to properties or an open additional schema",
+            )
+    if "propertyNames" in node and (
+        "properties" in node
+        or "patternProperties" in node
+        or any(node.get(key) is False for key in _OPEN_KEYS)
+    ):
         _refuse(
             "unsupported_schema_constraint",
-            "an integer bound that is not a whole number",
+            "propertyNames next to declared keys or a closed object",
         )
+
+
+_OPEN_KEYS = ("additionalProperties", "unevaluatedProperties")
 
 
 def validate_k3_value_schema(schema: Any) -> Any:
@@ -1010,6 +1075,7 @@ def validate_k3_value_schema(schema: Any) -> Any:
                 "type-specific keywords on a schema without a type",
             )
         _check_xgrammar_bounds(node, has_unevaluated)
+        _check_key_keywords(node)
         required = node.get("required")
         properties = node.get("properties", {})
         if isinstance(required, list) and isinstance(properties, dict):

@@ -30,10 +30,13 @@ What this guarantees: no value or presence logic that XGrammar 0.2.9 would
 silently widen. XGrammar's own narrowings remain and are tolerated:
 
 - declaration order of arguments and object keys;
-- strict-mode closed objects: an object that declares ``properties`` takes
-  no other keys, and ``maxProperties`` without ``properties`` allows only
-  ``{}`` (``{"type": "object", "maxProperties": 5}`` rejects ``{"a": 1}``);
-- ``prefixItems`` without ``items`` takes no further items;
+- strict-mode closed containers: an object with any keyword besides
+  ``type`` and no ``additionalProperties`` takes only its declared keys
+  (``{"type": "object", "maxProperties": 5}`` or ``"minProperties": 0``
+  allows only ``{}``), and an array with any keyword besides ``type`` and no
+  ``items`` takes only its ``prefixItems`` (``{"type": "array",
+  "maxItems": 3}`` allows only ``[]``); a bare ``{"type": "object"}`` or
+  ``{"type": "array"}`` stays open;
 - full-match ``pattern``;
 - constrained JSON strings, including nested length-bounded strings, cannot
   carry JSON escapes.

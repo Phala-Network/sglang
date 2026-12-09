@@ -622,13 +622,6 @@ def test_explicitly_closed_branches_are_disjoint():
     [
         {"type": "integer", "minimum": 1.5},
         {"type": ["integer", "number"], "minimum": 1.5, "maximum": 3},
-        {
-            "type": "array",
-            "minItems": 1,
-            "items": {"$ref": "#/$defs/Never"},
-            "$defs": {"Never": {"type": "string", "enum": [1]}},
-        },
-        {"type": "array", "prefixItems": [{}], "minItems": 2, "items": False},
         {"type": "object", "minProperties": 1, "unevaluatedProperties": False},
         {"type": "array", "minItems": 1, "unevaluatedItems": False},
         {"type": "array", "prefixItems": [{}, {}], "maxItems": 1},
@@ -680,3 +673,126 @@ def test_reference_chain_to_an_empty_definition_is_inlined():
     grammar = xgr.Grammar.from_json_schema(json.dumps(bound), strict_mode=True)
     assert _is_grammar_accept_string(grammar, "[]")
     assert not _is_grammar_accept_string(grammar, '["x"]')
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {
+            "type": "array",
+            "minItems": 1,
+            "items": {"$ref": "#/$defs/Never"},
+            "$defs": {"Never": {"type": "string", "enum": [1]}},
+        },
+        {"type": "array", "prefixItems": [{}], "minItems": 2, "items": False},
+    ],
+)
+def test_closed_arrays_below_min_items_are_empty(schema):
+    with pytest.raises(EmptyJSONSchemaLanguage):
+        validate_k3_value_schema(schema)
+
+
+def test_closed_arrays_below_min_items_narrow_type_lists():
+    grammar = assert_not_wider(
+        {
+            "type": ["array", "string"],
+            "prefixItems": [{}],
+            "items": False,
+            "minItems": 2,
+        },
+        OPEN_INSTANCES,
+    )
+    assert _is_grammar_accept_string(grammar, '"x"')
+
+
+# Round-4 review: key keywords XGrammar combines loosely, and bounds it
+# cannot compile.
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {
+            "type": "object",
+            "properties": {"ab": {"type": "string"}},
+            "patternProperties": {"^a.*$": {"type": "integer"}},
+        },
+        {"properties": {"a": {"const": 2}}, "patternProperties": {"^a.*$": {}}},
+        {
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {"k": {"type": "integer"}},
+                    "patternProperties": {"^k$": {"type": "string"}},
+                    "required": ["k"],
+                },
+                {"type": "null"},
+            ]
+        },
+        {
+            "type": "object",
+            "properties": {"b": {"const": None}},
+            "patternProperties": {"^k$": {}},
+            "additionalProperties": {},
+        },
+        {
+            "type": "object",
+            "patternProperties": {"^k$": {"type": "integer"}},
+            "unevaluatedProperties": {"type": "string"},
+        },
+        {
+            "properties": {"bb": {}},
+            "required": ["bb"],
+            "propertyNames": {"type": "string", "maxLength": 1},
+        },
+        {
+            "type": "object",
+            "patternProperties": {"^k": {}},
+            "additionalProperties": False,
+            "propertyNames": {"maxLength": 1},
+        },
+        {
+            "type": ["object", "null"],
+            "additionalProperties": {"$ref": "#/$defs/F"},
+            "propertyNames": {"type": "string", "maxLength": 1},
+            "$defs": {"F": {"type": "string", "enum": [1]}},
+        },
+        {
+            "type": "object",
+            "unevaluatedProperties": False,
+            "propertyNames": {"type": "string", "maxLength": 1},
+        },
+        {"type": "integer", "minimum": float("-inf"), "maximum": 3},
+        {"type": "integer", "minimum": float("nan")},
+        {"type": "number", "maximum": float("inf")},
+        {"type": "integer", "minimum": 1e19},
+        {"type": "integer", "maximum": 2**63},
+        {"type": "integer", "minimum": -(2**63) - 1},
+    ],
+)
+def test_loose_key_keywords_and_bounds_are_refused(schema):
+    assert_refused(schema, "unsupported_schema_constraint")
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {
+            "type": "object",
+            "patternProperties": {"^k$": {"type": "integer"}},
+            "additionalProperties": False,
+        },
+        {"type": "object", "patternProperties": {"^k$": {"type": "integer"}}},
+        {
+            "type": "object",
+            "propertyNames": {"type": "string", "maxLength": 1},
+            "additionalProperties": {"type": "integer"},
+        },
+        {"type": "integer", "minimum": -(2**63), "maximum": 2**63 - 1},
+    ],
+)
+def test_safe_key_keywords_and_bounds_compile(schema):
+    extra = [{"k": 1}, {"k": "x"}, {"ab": 1}, 5]
+    assert_not_wider(schema, OPEN_INSTANCES + extra)
+
+
+def test_integer_enum_ignores_fractional_bounds():
+    assert_exact({"type": "integer", "minimum": 0.5, "enum": [0, 1, 2]})

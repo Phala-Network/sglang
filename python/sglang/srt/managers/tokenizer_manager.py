@@ -635,12 +635,12 @@ def _scheduler_time_stats(
 _MANAGER_OWNED_FIELDS = ("model_path", "served_model_name")
 
 
-# Grace period from ShutdownReq to SIGKILL for each scheduler.
-_SCHEDULER_EXIT_TIMEOUT_SECS = 15
-
-
 def wait_for_schedulers_to_exit() -> None:
-    deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
+    from sglang.srt.managers.staged_shutdown import scheduler_exit_timeout
+
+    exit_timeout = scheduler_exit_timeout()
+    logger.info(f"Waiting up to {exit_timeout:.0f}s for the schedulers to exit.")
+    deadline = time.monotonic() + exit_timeout
     while time.monotonic() < deadline and collect_scheduler_processes():
         time.sleep(0.1)
     stragglers = [proc.pid for proc in collect_scheduler_processes()]
@@ -648,7 +648,7 @@ def wait_for_schedulers_to_exit() -> None:
         # SIGKILL here lands mid-release,
         # which is how GPU memory survives a shutdown. Name the pids.
         logger.warning(
-            f"Schedulers still alive {_SCHEDULER_EXIT_TIMEOUT_SECS}s after "
+            f"Schedulers still alive {exit_timeout:.0f}s after "
             f"ShutdownReq, killing them before they released: {stragglers}"
         )
 
@@ -4636,7 +4636,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         while not self.gracefully_exit:
             await asyncio.sleep(5)
 
-        # Drain requests
+        # Drain requests, for at most SGLANG_SHUTDOWN_DRAIN_TIMEOUT (< 0: unbounded).
+        drain_timeout = envs.SGLANG_SHUTDOWN_DRAIN_TIMEOUT.get()
+        drain_deadline = (
+            time.monotonic() + drain_timeout if drain_timeout >= 0 else None
+        )
         forced = False
         while True:
             remain_num_req = len(self.rid_to_state)
@@ -4664,10 +4668,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             logger.info(
                 f"Gracefully exiting... Remaining number of requests {remain_num_req}. Remaining requests {remaining_rids=}."
             )
-            if remain_num_req > 0:
-                await asyncio.sleep(5)
-            else:
+            if remain_num_req == 0:
                 break
+            if drain_deadline is not None and time.monotonic() >= drain_deadline:
+                logger.warning(
+                    f"Gracefully exiting: {remain_num_req} request(s) still running "
+                    f"after {drain_timeout:.0f}s (SGLANG_SHUTDOWN_DRAIN_TIMEOUT); "
+                    "shutting down the schedulers anyway."
+                )
+                break
+            await asyncio.sleep(5)
 
         # Stop the watchdog: child exits are expected during shutdown, not crashes.
         if self._subprocess_watchdog is not None:

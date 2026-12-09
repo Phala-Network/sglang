@@ -83,6 +83,12 @@ def pre_normalize(body: dict[str, Any]) -> dict[str, Any]:
         # SGLang enforces the choice with its grammar, which expects the model
         # to open the calls block itself.
         request["tool_choice"] = "auto"
+    for tool in request.get("tools") or []:
+        # `{}` and schemas without a top-level type are an object of the
+        # listed properties to OpenAI clients; recipe requires the type.
+        parameters = tool["function"].get("parameters")
+        if isinstance(parameters, dict) and "type" not in parameters:
+            parameters["type"] = "object"
     messages = request["messages"]
     for message in messages:
         if message["role"] == "developer":
@@ -243,6 +249,24 @@ class DeepSeekRecipe:
     ) -> Any:
         """Convert `body` to recipe's `Conversation`; invalid requests raise ValueError.
         Pass the same `effort_budget` to `encode_conversation`."""
+        try:
+            return self._convert(body, effort_budget)
+        except ValueError:
+            tools = body.get("tools") or []
+            if not any(tool["function"].get("strict") for tool in tools):
+                raise
+        # Recipe applies DeepSeek API strict-mode rules OpenAI clients do not
+        # follow (mixed strict tools, strict beside response_format, schemas
+        # strict mode cannot express); the host grammar owns strict, so render
+        # the tools without it rather than reject the request.
+        tools = [
+            tool
+            | {"function": {k: v for k, v in tool["function"].items() if k != "strict"}}
+            for tool in tools
+        ]
+        return self._convert(body | {"tools": tools}, effort_budget)
+
+    def _convert(self, body: dict[str, Any], effort_budget: Optional[int]) -> Any:
         recipe = load_deepseek_recipe()
         normalized = pre_normalize(body)
         normalized["model"] = self.model

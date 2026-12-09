@@ -279,12 +279,23 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Set only where the vision tower casts pixel values to the model dtype
     # before any arithmetic; the processor then sends them in that dtype.
     pixel_values_in_model_dtype = False
+    # phala: multimodal. Forced CPU preprocessing decodes images with PIL and
+    # hashes the CPU features in the processor's worker, not the scheduler's loop.
+    gpu_image_decode = not envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
+    precompute_hash_before_cpu_transfer = (
+        envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
+    )
+    # phala: multimodal. Run the processor on a worker thread even with one
+    # worker: inline on the event loop, a long video stalls every stream.
+    mm_processor_off_loop = True
 
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
     ):
         self.server_args = server_args
         self.transport_mode = transport_mode
+        if kwargs.get("skip_mm_pool", False):
+            self.mm_processor_off_loop = False
         self._feature_transport = MultimodalFeatureTransport(
             get_mm().mm_feature_transport,
             base_gpu_id=server_args.base_gpu_id,

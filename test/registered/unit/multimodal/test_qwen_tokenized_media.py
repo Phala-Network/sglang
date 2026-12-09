@@ -219,9 +219,10 @@ class _VideoDecoder(VideoDecoderWrapper):
     def __len__(self):
         return len(self.frames)
 
-    def get_frames_as_tensor(self, indices):
+    def get_frames_as_tensor(self, indices, transform=None):
         self.decode_requests.append(list(indices))
-        return self.frames[indices]
+        frames = self.frames[indices]
+        return frames if transform is None else transform(frames)
 
     @property
     def frame_shape(self):

@@ -124,7 +124,8 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 {}, image_processor=MagicMock(spec=BaseImageProcessor)
             )
         self.assertEqual(proc.mm_processor_worker_num, 1)
-        self.assertIsNone(proc.mm_processor_executor)
+        # phala: multimodal. One worker still runs off the event loop.
+        self.assertIsNotNone(proc.mm_processor_executor)
 
 
 class TestStreamOrderedMmFeaturePool(CustomTestCase):

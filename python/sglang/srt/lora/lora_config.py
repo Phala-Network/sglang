@@ -166,7 +166,15 @@ def get_normalized_target_modules(
         if qualified_name in PRESERVED_LORA_TARGET_NAMES:
             result.add(qualified_name)
             continue
-        base_name = name.split(".")[-1]
+        parent, _, base_name = name.rpartition(".")
         normalized_name = params_mapping.get(base_name, base_name)
+        # a bare DSA leaf means the indexer's; under another parent it is that
+        # parent's own projection (DeepSeek-V4's attn.wq_b)
+        if (
+            normalized_name.startswith("indexer.")
+            and parent
+            and not parent.endswith("indexer")
+        ):
+            normalized_name = base_name
         result.add(normalized_name)
     return result

@@ -368,6 +368,8 @@ class ReqState:
     # Held at generate_request's pause gate; an abort_all leaves it to run
     # after the pause.
     waiting_at_pause_gate: bool = False
+    # Finish reason of a local abort of an undispatched request (shutdown).
+    abort_reason: Optional[dict] = None
 
     # Prevent duplicate releases after completion or ownership transfer.
     lora_released: bool = False
@@ -648,6 +650,16 @@ def _scheduler_time_stats(
 _MANAGER_OWNED_FIELDS = ("model_path", "served_model_name")
 
 
+# After aborting the requests a drain timeout cut, how long the tokenizer yields
+# to their responses before it blocks waiting for the schedulers.
+_SHUTDOWN_ABORT_FLUSH_SECS = 1
+_SHUTDOWN_ABORT_REASON = {
+    "type": "abort",
+    "message": "The server is shutting down.",
+    "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+}
+
+
 def wait_for_schedulers_to_exit() -> None:
     from sglang.srt.managers.staged_shutdown import scheduler_exit_timeout
 
@@ -683,6 +695,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
+    # Set once a bounded drain has aborted the requests left at its deadline.
+    _shutdown_aborted: bool = False
     # The generation requests this process sends toward each DP rank's
     # scheduler (None in a tokenizer worker, whose MultiTokenizerRouter
     # counts them), and every sender's counts, from which /v1/loads reports
@@ -1216,6 +1230,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
+        if self._shutdown_aborted:
+            raise fastapi.HTTPException(
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                detail=_SHUTDOWN_ABORT_REASON["message"],
+            )
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
@@ -3029,7 +3048,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             # Skipped by _skip_dispatch_if_aborted. Finish it here, once the
             # waiter holds its state, as the scheduler finishes a queued abort.
-            self._handle_abort_req(AbortReq(rid=obj.rid))
+            self._handle_abort_req(
+                AbortReq(rid=obj.rid, finished_reason=state.abort_reason)
+            )
         return self._stream_one_response(obj=obj, state=state, request=request)
 
     async def _stream_one_response(
@@ -4696,8 +4717,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 logger.warning(
                     f"Gracefully exiting: {remain_num_req} request(s) still running "
                     f"after {drain_timeout:.0f}s (SGLANG_SHUTDOWN_DRAIN_TIMEOUT); "
-                    "shutting down the schedulers anyway."
+                    "aborting them."
                 )
+                self._abort_requests_for_shutdown()
+                # Let the aborted responses reach their clients before the
+                # blocking wait for the schedulers below.
+                await asyncio.sleep(_SHUTDOWN_ABORT_FLUSH_SECS)
                 break
             await asyncio.sleep(5)
 
@@ -4726,6 +4751,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._server_stop_hook()
             return
         sys.exit(0)
+
+    def _abort_requests_for_shutdown(self):
+        """Abort every request on the schedulers and answer it with a 503, so
+        no HTTP response outlives the drain; refuse new ones the same way."""
+        self._shutdown_aborted = True
+        for rid, state in list(self.rid_to_state.items()):
+            self.abort_request(rid)
+            if state.dispatched:
+                self._handle_abort_req(
+                    AbortReq(rid=rid, finished_reason=_SHUTDOWN_ABORT_REASON)
+                )
+            else:
+                # Kept in rid_to_state, so it is not dispatched; its waiter
+                # finishes it with this reason.
+                state.abort_reason = _SHUTDOWN_ABORT_REASON
 
     def force_exit_handler(self):
         """Put some custom force exit logic here."""

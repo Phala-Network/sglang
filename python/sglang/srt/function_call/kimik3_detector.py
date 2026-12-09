@@ -41,10 +41,6 @@ _CALL_BOUNDARY_RE = re.compile(
     "|".join(map(re.escape, ("<|open|>argument", CALL_CLOSE, TOOLS_CLOSE)))
 )
 _TYPED_VALUE_SCAN_RE = re.compile(r'["\\]|' + re.escape(ARGUMENT_CLOSE))
-_WIRE_TYPES = frozenset(
-    ("string", "json-string", "number", "boolean", "array", "object", "null")
-)
-_INVALID = object()
 _ATTR_RE = re.compile(r'(?P<k>\w+)="(?P<v>[^"]*)"')
 
 
@@ -74,12 +70,14 @@ def _scan_typed_value(text: str, pos: int, in_string: bool) -> tuple[int, int, b
 
 
 def _decode_typed_value(wire_type: str, raw: str):
+    """A typed value, or its raw text when it is not valid for its type (as
+    upstream; strict tools are checked against their schema downstream)."""
     try:
         value = json.loads(raw)
     except json.JSONDecodeError:
-        return _INVALID
+        return raw
     if wire_type == "json-string" and not isinstance(value, str):
-        return _INVALID
+        return raw
     return value
 
 
@@ -115,7 +113,6 @@ class KimiK3Detector(BaseFormatDetector):
         self._argument_type = None
         self._argument_count = 0
         self._value_scan = (0, False)
-        self._malformed = False
         self.incomplete_tool_call_indices: set[int] = set()
 
     def has_tool_call(self, text: str) -> bool:
@@ -164,15 +161,13 @@ class KimiK3Detector(BaseFormatDetector):
             return None
         attrs = _parse_attrs(arg["attrs"])
         wire_type = attrs.get("type", "string")
-        if wire_type not in _WIRE_TYPES:
-            return None
         if wire_type == "string":
             end = text.find(ARGUMENT_CLOSE, arg.end())
             value = text[arg.end() : end]
         else:
             end = _scan_typed_value(text, arg.end(), False)[0]
             value = _decode_typed_value(wire_type, text[arg.end() : end])
-        if end == -1 or value is _INVALID:
+        if end == -1:
             return None
         return attrs.get("key", ""), value, end + len(ARGUMENT_CLOSE)
 
@@ -262,7 +257,6 @@ class KimiK3Detector(BaseFormatDetector):
             self._in_call = False
             self._argument_type = None
             self._argument_count = 0
-            self._malformed = False
             return StreamingParseResult()
 
     def _stream_calls(self) -> list[ToolCallItem]:
@@ -282,7 +276,7 @@ class KimiK3Detector(BaseFormatDetector):
                     )
                 )
 
-        while not self._malformed and self._tool_pos < len(self._buffer):
+        while self._tool_pos < len(self._buffer):
             remaining = self._buffer[self._tool_pos :]
             if self._argument_type == "string":
                 end = remaining.find(ARGUMENT_CLOSE)
@@ -308,9 +302,6 @@ class KimiK3Detector(BaseFormatDetector):
                     break
                 raw = self._buffer[self._tool_pos : end]
                 value = _decode_typed_value(self._argument_type, raw)
-                if value is _INVALID:
-                    self._malformed = True
-                    break
                 emit(json.dumps(value, ensure_ascii=False), raw + ARGUMENT_CLOSE)
                 self._tool_pos = end + len(ARGUMENT_CLOSE)
                 self._argument_type = None
@@ -359,9 +350,6 @@ class KimiK3Detector(BaseFormatDetector):
                 prefix = ", " if self._argument_count else ""
                 prefix += json.dumps(attrs.get("key", ""), ensure_ascii=False) + ": "
                 self._argument_type = attrs.get("type", "string")
-                if self._argument_type not in _WIRE_TYPES:
-                    self._malformed = True
-                    break
                 if self._argument_type == "string":
                     prefix += '"'
                 emit(prefix, header[0])

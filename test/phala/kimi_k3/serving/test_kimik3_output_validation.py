@@ -389,22 +389,29 @@ def test_forced_choice_without_a_complete_call_fails(chat, stream, choice, kind)
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_auto_malformed_call_is_dropped(chat, stream):
+def test_auto_invalid_value_fails_a_strict_tool(chat, stream):
+    """An invalid typed value parses as its raw text (as upstream), which a
+    strict tool's schema then refuses."""
     response, wire, _ = request(
         chat, [item(malformed("json"))], stream=stream, choice="auto"
     )
-    if stream:
-        # The call opened on the wire but never completed.
-        assert finishes(wire) == [(0, "stop")]
-        assert streamed_calls(wire)[(0, 0)]["arguments"].startswith("{")
-    else:
-        choice = result(response)[1]["choices"][0]
-        assert not choice["message"].get("tool_calls")
-        assert choice["finish_reason"] == "stop"
+    assert_rejected(response, wire, stream)
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_complete_call_satisfies_required_despite_a_later_bad_call(chat, stream):
+def test_auto_invalid_value_is_raw_text_for_a_loose_tool(chat, stream):
+    response, wire, _ = request(
+        chat,
+        [item(malformed("json"))],
+        stream=stream,
+        choice="auto",
+        tools=[tool(strict=False)],
+    )
+    assert_call(response, wire, stream, {"x": "{broken}"})
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_later_invalid_call_fails_closed(chat, stream):
     first = TOOLS_OPEN + call(argument("x", "number", 7))
     bad = call(
         '<|open|>argument key="x" type="number"<|sep|>{broken}' + ARGUMENT_CLOSE,
@@ -413,13 +420,9 @@ def test_complete_call_satisfies_required_despite_a_later_bad_call(chat, stream)
     full = first + bad + TOOLS_CLOSE + MESSAGE_CLOSE
     items = [item(first, finish=None), item(full)] if stream else [item(full)]
     response, wire, _ = request(chat, items, stream=stream)
+    assert_rejected(response, wire, stream, published=["fixture"])
     if stream:
-        calls = streamed_calls(wire)
-        assert json.loads(calls[(0, 0)]["arguments"]) == {"x": 7}
-        # The second call opened but never closed.
-        assert finishes(wire) == [(0, "stop")]
-    else:
-        assert_call(response, wire, stream, {"x": 7})
+        assert json.loads(streamed_calls(wire)[(0, 0)]["arguments"]) == {"x": 7}
 
 
 def test_parser_failure_cannot_bypass_a_forced_call(chat):

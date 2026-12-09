@@ -28,13 +28,17 @@ def _dequant_rows(
     BLK: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
+    RECORD: tl.constexpr = 0,
 ):
     # Dequantized fp32 values at columns `offs` of table rows `row`, whose payload
     # and e8m0 scales start at byte addresses `w_base` and `s_base`. MXFP4 rows
-    # hold two E2M1 values per byte, the even column in the low nibble.
+    # hold two E2M1 values per byte, the even column in the low nibble. A nonzero
+    # RECORD is the byte stride of interleaved records (payload, then scales).
     if MXFP4:
         byte = tl.load(
-            w_base.to(tl.pointer_type(tl.uint8)) + row * (DIM // 2) + offs // 2,
+            w_base.to(tl.pointer_type(tl.uint8))
+            + row * (RECORD if RECORD else DIM // 2)
+            + offs // 2,
             mask=mask,
             other=0,
         ).to(tl.int32)
@@ -47,12 +51,16 @@ def _dequant_rows(
         vals = (bits | ((nib & 0x8) << 28)).to(tl.float32, bitcast=True)
     else:
         vals = tl.load(
-            w_base.to(tl.pointer_type(tl.float8e4nv)) + row * DIM + offs,
+            w_base.to(tl.pointer_type(tl.float8e4nv))
+            + row * (RECORD if RECORD else DIM)
+            + offs,
             mask=mask,
             other=0.0,
         ).to(tl.float32)
     exps = tl.load(
-        s_base.to(tl.pointer_type(tl.uint8)) + row * (DIM // BLK) + offs // BLK,
+        s_base.to(tl.pointer_type(tl.uint8))
+        + row * (RECORD if RECORD else DIM // BLK)
+        + offs // BLK,
         mask=mask,
         other=0,
     ).to(tl.int32)
@@ -88,6 +96,7 @@ def _engram_gather_kernel(
     E8M0_ZERO: tl.constexpr,
     HAS_DST: tl.constexpr,
     MXFP4: tl.constexpr,
+    RECORD: tl.constexpr,
 ):
     # ROWS rows per program, so the dependent loads of a row (id, payload,
     # scales) overlap with those of the program's other rows.
@@ -110,6 +119,7 @@ def _engram_gather_kernel(
         BLK,
         E8M0_ZERO,
         MXFP4,
+        RECORD,
     )
     out = tl.where(owned[:, None], vals, 0.0)
     tl.store(
@@ -137,6 +147,7 @@ def engram_gather(
     row_hi: int = 2**62,
     sort_ids: bool = False,
     mxfp4: bool = False,
+    record: int = 0,
 ) -> torch.Tensor:
     """Gather rows ``ids`` ([N] int) into ``out`` ([N, dim] bf16, contiguous).
 
@@ -149,6 +160,10 @@ def engram_gather(
     ``sort_ids`` reads the rows in address order and writes each to its original
     position. Random rows of a host table larger than the GPU's translation reach
     miss on nearly every row; sorted, neighbouring programs share a page.
+
+    A nonzero ``record`` (bytes) reads interleaved records instead: row i's
+    payload at ``weight_ptr + i * record`` and its scales at
+    ``scale_ptr + i * record``.
     """
     assert dim > 0 and dim & (dim - 1) == 0 and block_size > 0, (dim, block_size)
     assert dim % block_size == 0, (dim, block_size)
@@ -178,6 +193,7 @@ def engram_gather(
             E8M0_ZERO=_E8M0_ZERO,
             HAS_DST=dst is not None,
             MXFP4=mxfp4,
+            RECORD=record,
         )
     return out
 

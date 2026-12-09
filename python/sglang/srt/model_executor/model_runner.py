@@ -2291,6 +2291,10 @@ class ModelRunner:
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)
+        # Partial runners (tests, tools) may not build the manager.
+        ngram = getattr(self, "ngram_embedding_manager", None)
+        if ngram is not None and ngram.engram_stager is not None:
+            ngram.engram_stager.stage_forward(forward_batch)
         if has_forward_context():
             ctx_mgr = forward_context(
                 get_forward_context(), forward_batch=forward_batch

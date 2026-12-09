@@ -100,6 +100,29 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
                 f"--engram-config: lookup 'all_to_all' needs the {columns} hash "
                 f"columns to divide over --tp-size {cfg.tp_size}."
             )
+    if config.placement == EngramPlacement.CPU_PRIVATE:
+        text_config = model_config_of(server_args).hf_text_config
+        columns = text_config.engram_n_heads * (text_config.engram_max_ngram_size - 1)
+        if cols_per_rank(columns, cfg.tp_size) is None:
+            raise ValueError(
+                f"--engram-config: placement 'cpu_private' needs the {columns} hash "
+                f"columns to divide over --tp-size {cfg.tp_size}."
+            )
+        if (
+            cfg.attn_dp_size > 1
+            or cfg.attn_cp_size > 1
+            or cfg.dcp_size > 1
+            or cfg.enable_prefill_cp
+        ):
+            raise ValueError(
+                "--engram-config: placement 'cpu_private' supports neither DP "
+                "attention nor context parallelism."
+            )
+        if cfg.enable_nvidia_megakernel:
+            raise ValueError(
+                "--engram-config: placement 'cpu_private' does not run with "
+                "--enable-nvidia-megakernel, whose Engram lookup reads the table."
+            )
     # CUDA host tables open one mapping through /proc within a TP group.
     # NPU pools instead derive node-local members from the distributed TP ranks.
     if (

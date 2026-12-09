@@ -38,6 +38,9 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
     # Kernels ignore lora_ranks and read stacked slice p at p * max_lora_rank;
     # the pool spaces stacked A at max_lora_rank and zeroes rank tails.
     uses_max_rank_spaced_lora_layout: bool = False
+    # Supporting backends implement grouped_sgemm_batch_infos(); LoRAManager
+    # rejects a grouped target on the others.
+    supports_grouped_lora: bool = False
 
     def __init__(self, max_loras_per_batch: int, device: torch.device):
         self.max_loras_per_batch = max_loras_per_batch

@@ -38,7 +38,7 @@ from sglang.srt.models.deepseek_common.amd.routed_mxfp8_gather import (
     gather_routed_mxfp8_varlen,
     routed_mxfp8_gather_applies,
 )
-from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.runtime_context import LoRABatchLayout, get_forward, get_parallel
 from sglang.srt.utils import get_bool_env_var, is_hip
 
 _is_hip = is_hip()
@@ -309,7 +309,14 @@ class MoeRowTransport(ComputeTransport):
             )
         with (
             get_forward().scoped(
-                mlp_reduce_scatter=self.mlp_reduce_scatter, defer_moe_finalize=False
+                mlp_reduce_scatter=self.mlp_reduce_scatter,
+                defer_moe_finalize=False,
+                # the MLP runs on the rows gathered from every attention-DP rank
+                lora_batch_layout=(
+                    LoRABatchLayout.TP_GLOBAL
+                    if self._use_tp_moe_gather
+                    else get_forward().lora_batch_layout
+                ),
             ),
             self.gathered_rows,
             row_layout,

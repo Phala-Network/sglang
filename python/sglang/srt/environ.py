@@ -3062,6 +3062,13 @@ class Envs:
     # late (mem_cache/hicache_async_ack_sync.py); unsupported modes stay sync.
     SGLANG_ENABLE_HICACHE_ASYNC_ACK_SYNC = EnvBool(False)
 
+    # phala: hicache prefetch IO
+    # Prefetch operations transferring at once per rank; their acks still reach the
+    # sync thread in the order the operations were taken.
+    SGLANG_HICACHE_PREFETCH_IO_WORKERS = EnvInt(1)
+    # Max pages per batched storage IO call (backup and prefetch).
+    SGLANG_HICACHE_STORAGE_BATCH_SIZE = EnvInt(128)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

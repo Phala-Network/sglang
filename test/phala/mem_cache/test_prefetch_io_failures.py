@@ -14,7 +14,7 @@ from unittest.mock import Mock
 
 import torch
 
-from sglang.srt.managers.cache_controller import STORAGE_BATCH_SIZE
+from sglang.srt.managers.cache_controller import STORAGE_BATCH_SIZE, _OrderedAcks
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
@@ -212,15 +212,23 @@ def _two_rank_failure(rank, path):
 
 class TestPrefetchIOFailures(unittest.TestCase):
     def test_missing_required_sidecar_fails_then_worker_processes_next(self):
-        cc = _controller()
-        failed, next_op = _operation(missing=True), _operation("next")
-        acks = _run_worker(cc, [failed, next_op])
-        self.assertEqual(len(acks), 6)
-        self.assertEqual(acks[1].pool_hits, {})
-        self.assertEqual(acks[4].pool_hits[PoolName.SWA], 1)
-        self.assertTrue(acks[2].completed_req)
-        self.assertTrue(acks[5].completed_req)
-        self.assertEqual(sum(bool(a.completed_req) for a in acks), 2)
+        for workers in (1, 2):
+            with self.subTest(workers=workers):
+                cc = _controller()
+                if workers > 1:
+                    cc.prefetch_sync_queue = _OrderedAcks(workers)
+                failed, next_op = _operation(missing=True), _operation("next")
+                acks = _run_worker(cc, [failed, next_op])
+                self.assertEqual(len(acks), 6)
+                self.assertEqual(
+                    [id(a.operation) for a in acks],
+                    [id(failed)] * 3 + [id(next_op)] * 3,
+                )
+                self.assertEqual(acks[1].pool_hits, {})
+                self.assertEqual(acks[4].pool_hits[PoolName.SWA], 1)
+                self.assertTrue(acks[2].completed_req)
+                self.assertTrue(acks[5].completed_req)
+                self.assertEqual(sum(bool(a.completed_req) for a in acks), 2)
 
     def test_sidecar_backend_exception_reclaims_once_without_false_hit(self):
         for cancel_after_acks in (None, 0, 1, 2):

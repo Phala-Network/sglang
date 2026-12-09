@@ -147,6 +147,52 @@ def test_pattern_with_ref_length_is_rejected_for_xgrammar():
         validate_xgrammar_json_schema(schema)
 
 
+def test_actual_k3_tool_path_preserves_length_siblings():
+    from xgrammar.structural_tag import StructuralTag, TagFormat
+
+    from sglang.srt.entrypoints.openai.protocol import Tool
+    from sglang.srt.function_call.kimik3_structural_tag import _tool_arguments_format
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "value": {
+                "$ref": "#/$defs/S",
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 3,
+            },
+        },
+        "required": ["value"],
+        "additionalProperties": False,
+        "$defs": {"S": {"type": ["string", "null"]}},
+    }
+    tool = Tool(
+        type="function",
+        function={"name": "synthetic", "parameters": schema, "strict": True},
+    )
+    tag = StructuralTag(
+        format=TagFormat(begin="[", end="]", content=_tool_arguments_format(tool))
+    )
+    compiled = xgr.GrammarCompiler(
+        xgr.TokenizerInfo(["x", "EOS"], stop_token_ids=1)
+    ).compile_structural_tag(tag)
+    for value in ["", "a", "ab", "abc", "abcd", "你好", "éé"]:
+        wire = (
+            '[<|open|>argument key="value" type="json-string"<|sep|>'
+            + json.dumps(value, ensure_ascii=False)
+            + "<|close|>argument<|sep|>]"
+        )
+        matcher = xgr.GrammarMatcher(compiled)
+        assert (matcher.accept_string(wire) and matcher.is_completed()) == (
+            2 <= len(value) <= 3
+        )
+    matcher = xgr.GrammarMatcher(compiled)
+    assert not matcher.accept_string(
+        '[<|open|>argument key="value" type="string"<|sep|>ab<|close|>argument<|sep|>]'
+    )
+
+
 if __name__ == "__main__":
     import sys
 

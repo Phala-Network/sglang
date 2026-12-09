@@ -432,12 +432,12 @@ def _tool_arguments_format(tool: Tool) -> Format:
         raise ValueError(
             f"Kimi K3 strict tool {tool.function.name!r} must define parameters"
         )
-    schema_types = _schema_types(parameters, parameters)
-    if "object" not in schema_types:
-        raise ValueError(
-            f"Kimi K3 tool {tool.function.name!r} parameters must be an object schema"
-        )
-    return _strict_arguments_format(parameters)
+    # phala: bind references and refuse what XGrammar 0.2.9 cannot enforce.
+    from sglang.srt.function_call.kimik3_strict_arguments import (
+        strict_arguments_format,
+    )
+
+    return strict_arguments_format(parameters)
 
 
 def _tool_call_tag(tool: Tool, arguments_format: Optional[Format] = None) -> TagFormat:

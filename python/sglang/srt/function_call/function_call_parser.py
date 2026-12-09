@@ -474,4 +474,15 @@ class FunctionCallParser:
                 return ("json_schema", json_schema)
         except Exception as e:
             logger.error(f"Error getting structure constraint: {e}")
+            if isinstance(self.detector, KimiK3Detector) and (
+                is_required or should_constrain_auto
+            ):
+                # phala: K3 skips the JSON fallback; never generate unconstrained.
+                from sglang.srt.function_call.kimik3_constraint_diagnostics import (
+                    constraint_failure,
+                )
+
+                raise constraint_failure(
+                    self.tools, tool_choice, self.tool_strict_level, e
+                ) from None
             return None

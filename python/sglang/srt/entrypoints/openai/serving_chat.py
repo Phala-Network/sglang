@@ -1257,6 +1257,35 @@ class OpenAIServingChat(OpenAIServingBase):
             and not processed_messages.modalities
         )
 
+    def _deepseek_v4_max_thinking_tokens(
+        self, max_new_tokens: Optional[int], reasoning_max_tokens: Optional[int]
+    ) -> Optional[int]:
+        """Bound DeepSeek-V4 reasoning by reasoning.max_tokens; effort tiers stay
+        prompt-level hints rendered by deepseek-recipe."""
+        if (
+            self.chat_encoding_spec not in ("dsv4", "dsv41")
+            or get_serving().enable_strict_thinking is not True
+            or reasoning_max_tokens is None
+        ):
+            return None
+        return self._cap_reasoning_budget(reasoning_max_tokens, max_new_tokens)
+
+    def _cap_reasoning_budget(
+        self, budget: int, max_new_tokens: Optional[int]
+    ) -> Optional[int]:
+        """Cap `budget` so the request limit leaves room for the answer."""
+        if max_new_tokens is None:
+            return budget
+        if type(max_new_tokens) is not int or max_new_tokens < 1:
+            return None
+        answer_reserve = min(1024, max(1, max_new_tokens // 4))
+        closing_tokens = len(
+            self.tokenizer_manager.tokenizer.encode(
+                "</think>", add_special_tokens=False
+            )
+        )
+        return min(budget, max(0, max_new_tokens - answer_reserve - closing_tokens))
+
     def _prepare_reasoning_effort(self, request: ChatCompletionRequest) -> None:
         reasoning_effort = None
         # mistral-common resolves the field and kwargs together in _process_messages,
@@ -1410,6 +1439,14 @@ class OpenAIServingChat(OpenAIServingBase):
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
             require_reasoning=processed_messages.require_reasoning,
+            max_thinking_tokens=(
+                self._deepseek_v4_max_thinking_tokens(
+                    sampling_params.get("max_new_tokens"),
+                    request.reasoning_max_tokens,
+                )
+                if processed_messages.require_reasoning
+                else None
+            ),
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
             custom_labels=custom_labels,

@@ -98,6 +98,10 @@ from sglang.srt.configs.model_execution import (
     resolve_model_execution_configs,
     roles_with_models,
 )
+from sglang.srt.configs.request_static_yarn import (
+    RequestStaticYarnConfig,
+    admit_request_static_yarn,
+)
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
@@ -126,6 +130,7 @@ from sglang.srt.disaggregation.utils import (
     TransferBackend,
     decode_offloads_kvcache,
     get_dsa_seed_metadata_dim,
+    is_unadmitted_reject,
     lacks_decode_peer,
     prepare_abort,
 )
@@ -568,6 +573,8 @@ class Scheduler(
     log_schedule_decisions: bool = False
     # Optional admission knobs; all off until init_chunked_prefill reads them.
     phala_admission: PhalaAdmission = PhalaAdmission()
+    # phala: request-static YaRN profiles; None keeps every hook off.
+    request_static_yarn_config: Optional[RequestStaticYarnConfig] = None
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
@@ -927,6 +934,14 @@ class Scheduler(
 
     def init_model_config(self):
         self.model_config = ModelConfig.from_server_args(self.server_args)
+        self.request_static_yarn_config = self.model_config.request_static_yarn_config
+        if self.request_static_yarn_config is not None and (
+            get_memory().enable_lmcache or get_disagg().disaggregation_mode != "null"
+        ):
+            # Neither carries the profile that namespaces and positions the KV.
+            raise ValueError(
+                "Request-static YaRN does not support LMCache or disaggregated serving"
+            )
 
     def init_metrics_collector(self) -> None:
         self.metrics_collector_context = SchedulerMetricsCollector.init_new(
@@ -4100,6 +4115,18 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
+        # phala: request-static YaRN selects from the expanded prompt and the
+        # requested output budget, before init_req_max_new_tokens clips it.
+        yarn_config = self.request_static_yarn_config
+        try:
+            admit_request_static_yarn(req, yarn_config, self.model_config.context_len)
+        except ValueError as error:
+            self._reject_bad_request(req, str(error))
+            return
+        if yarn_config is not None:
+            # The profile namespaced extra_key after the LoRA name was recorded.
+            self._record_kv_event_lora_name(req, recv_req.lora_name)
+
         # initialize before returning
         self.init_req_max_new_tokens(req)
 
@@ -4107,7 +4134,7 @@ class Scheduler(
         error_msg = validate_input_length(
             req,
             self.max_req_input_len,
-            get_serving().allow_auto_truncate,
+            get_serving().allow_auto_truncate and yarn_config is None,
             self._embedding_preserve_last_token_id,
             is_multimodal=recv_req.mm_inputs is not None,
         )
@@ -4458,6 +4485,10 @@ class Scheduler(
         finished and leaves for no list."""
         # Earlier arrivals queue first, before a rejected request's error.
         self._flush_linker_ingress_batch()
+        # phala: an intake reject may have no request-static YaRN profile.
+        if self.request_static_yarn_config is not None and is_unadmitted_reject(req):
+            self.request_retirer.retire_unadmitted(req)
+            return
         if self._uses_pp_linker_boundary():
             req.pp_linker_verdict_end = req.pp_linker_owed_verdict_end()
         # Every request the scheduler keeps owes its output from here; one rejected

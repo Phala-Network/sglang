@@ -478,6 +478,8 @@ class Req(ReqDllmMixin):
 
         self.extra_key = extra_key
         self._user_cache_salt = cache_salt or None
+        # Request-static YaRN profile, selected once at intake.
+        self.rope_profile = None
         self.mm_cache_proof: Optional[MediaCacheProof] = None
         self.media_prefix_enabled = False
         self.media_prefix_identity = EMPTY_MEDIA_PREFIX

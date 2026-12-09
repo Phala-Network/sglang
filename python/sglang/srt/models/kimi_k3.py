@@ -521,8 +521,8 @@ def _o_proj_takes_output(o_proj: RowParallelLinear) -> bool:
 
 def _k3_all_reduce_add(hidden_states, residual, forward_batch):
     """o_proj's attention-TP sum with the pending residual add in K3's fused
-    all-reduce, for an output o_proj wrote into its multicast buffer."""
-    if k3_ar_fusion.find_mc_ptr(hidden_states) is None:
+    all-reduce, for an output o_proj wrote into its symmetric buffer."""
+    if not k3_ar_fusion.in_symm_buffer(hidden_states):
         return None
     return k3_ar_fusion.all_reduce(hidden_states, residual)
 
@@ -1848,7 +1848,16 @@ class KimiK3MoE(nn.Module):
             latent = buf[:latent_numel].view(num_tokens, self.moe_hidden_size)
             shared_output = buf[latent_numel:].view(num_tokens, hidden_size)
         fused_norm = False
-        if self.alt_stream is not None and k3_ar_fusion.enabled():
+        # unicast fusion, prefill-sized batch: one regular all-reduce over the pair
+        # instead of a side-stream one, a latent one and an eager norm
+        flat_large = (
+            not scatters
+            and k3_ar_fusion.enabled()
+            and k3_ar_fusion.unicast_flat_large(
+                num_tokens, num_tokens * hidden_size * 2
+            )
+        )
+        if self.alt_stream is not None and k3_ar_fusion.enabled() and not flat_large:
             defer_finalize = (
                 not scatters
                 and self._defer_moe_finalize
@@ -1934,6 +1943,8 @@ class KimiK3MoE(nn.Module):
             if scatters:
                 latent = k3_sp_collective.sp_reduce_scatter(latent)
                 shared_output = k3_sp_collective.sp_reduce_scatter(shared_output)
+            elif flat_large:
+                buf = self._reduce_latent_and_shared(buf)
             elif self.fuse_ar_norm and k3_ar_fusion.enabled():
                 fused_norm = True
                 k3_ar_fusion.all_reduce_norm_prefix(

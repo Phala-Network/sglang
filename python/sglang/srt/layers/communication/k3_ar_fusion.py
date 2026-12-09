@@ -13,6 +13,13 @@ Call-site contract when the fusion is active: ``enabled()`` was
 checked once (which initializes the state), ``x`` is bf16 and contiguous,
 and the residual is identical on every rank (a fully reduced tensor such
 as the attn-res prefix sum) or ``None``.
+
+Unicast mode (``SGLANG_K3_AR_FUSION_UNICAST=1`` on a workspace without a
+multicast mapping, i.e. GPU confidential computing): the push kernels fan out
+with one store per peer, and there is no NVLS pull. Messages above the push
+window take the regular all-reduce plus a separate epilogue, the side-stream
+all-reduce takes the push on a few blocks, and the named buffers are plain
+device memory.
 """
 
 from __future__ import annotations
@@ -72,6 +79,12 @@ _PULL_LARGE_NUM_BLOCKS = 24
 # Measured on GB300 x8 at K3 widths (alone, not under overlap).
 _LOW_SM_PULL_BLOCKS = 4
 _LOW_SM_PULL_UNROLL = 8
+# Unicast mode: the side-stream all-reduce is a push on this many blocks.
+_UNICAST_LOW_SM_PUSH_BLOCKS = 8
+# Unicast mode, SGLANG_K3_UNICAST_FLAT_LARGE: the smallest batch whose MoE
+# [latent | shared] pair takes one flat regular all-reduce (prefill only; decode
+# batches stay on the push).
+_UNICAST_FLAT_LARGE_MIN_TOKENS = 512
 
 # :func:`symm_buffer` names: o_proj's [rows, hidden_size] output, and the MoE
 # [latent | shared] pair flattened to rows x (moe_hidden_size + hidden_size).
@@ -94,6 +107,14 @@ class _State(NamedTuple):
     @property
     def world_size(self) -> int:
         return self.lease.world_size
+
+    @property
+    def unicast(self) -> bool:
+        return not self.lease.has_multicast
+
+    @property
+    def push_max_bytes(self) -> int:
+        return min(_push_max_bytes(), self.push_slot_bytes)
 
 
 @cache_once
@@ -142,20 +163,34 @@ def _get_state() -> Optional[_State]:
             owner="k3_ar_fusion", push_slot_bytes=V2_PUSH_SLOT, semaphores=1
         ),
     )
-    if lease is None or not lease.has_multicast:
+    unicast = envs.SGLANG_K3_AR_FUSION_UNICAST.get()
+    if lease is None or not (lease.has_multicast or unicast):
+        hint = (
+            " (SGLANG_K3_AR_FUSION_UNICAST=1 takes the unicast build.)"
+            if lease is not None
+            else ""
+        )
         if explicit:
             logger.warning(
                 "SGLANG_K3_AR_FUSION requested but a multicast symmetric workspace "
-                "is unavailable; falling back to the regular all-reduce path."
+                "is unavailable; falling back to the regular all-reduce path." + hint
             )
         else:
             logger.info(
                 "K3 all-reduce fusion auto-probe: a multicast symmetric workspace "
-                "is unavailable; using the regular all-reduce path."
+                "is unavailable; using the regular all-reduce path." + hint
             )
         return None
     kimi_k3_comm.register_comm(lease.get_communicator, world_size=lease.world_size)
-    logger.info("K3 all-reduce fusion enabled (world_size=%d)", lease.world_size)
+    logger.info(
+        "K3 all-reduce fusion enabled (world_size=%d, %s)",
+        lease.world_size,
+        (
+            "multicast"
+            if lease.has_multicast
+            else "unicast: push only, larger messages on the regular all-reduce"
+        ),
+    )
     return _State(lease, group.cpu_group.group_name)
 
 
@@ -166,7 +201,7 @@ def enabled() -> bool:
 class _Buffer(NamedTuple):
     region: torch.Tensor  # flat [max_rows * width]
     base: int  # local VA of region[0]
-    mc_base: int  # multicast VA of region[0]
+    mc_base: int  # multicast VA of region[0]; 0 in unicast mode
     max_rows: int
     width: int
 
@@ -193,15 +228,27 @@ def _create_buffer(
     from torch._C._distributed_c10d import _SymmetricMemory
 
     max_rows = _max_buffer_rows()
+    device = torch.device("cuda", torch.cuda.current_device())
+    state = _get_state()
     # outside inference mode on purpose: created inside it the buffer would be an
     # inference tensor, and the in-place write from a no_grad path (CUDA graph
     # capture) is then rejected
     with torch.inference_mode(False):
+        if state is not None and state.unicast:
+            # No peer reads it in unicast mode; and the regular all-reduce, which
+            # registers it as a CUDA graph input beside cudaMalloc'd ones, refuses a
+            # VMM allocation among them.
+            region = torch.empty((max_rows * width,), dtype=dtype, device=device)
+            buf = _Buffer(
+                region.view(max_rows, width), region.data_ptr(), 0, max_rows, width
+            )
+            _BUFS.append(buf)
+            return buf
         region = _SymmetricMemory.empty_strided_p2p(
             (max_rows * width,),
             [1],
             dtype,
-            torch.device("cuda", torch.cuda.current_device()),
+            device,
             group_name,
         ).view(max_rows, width)
     handle = _SymmetricMemory.rendezvous(region)
@@ -254,14 +301,26 @@ def symm_buffer(
     return buf.region[:rows]
 
 
-def find_mc_ptr(x: torch.Tensor) -> Optional[int]:
-    """Multicast VA of ``x`` if it lies inside a named buffer, else None."""
+def _find_buffer(x: torch.Tensor) -> Optional[_Buffer]:
     ptr = int(x.data_ptr())
     end = ptr + x.numel() * x.element_size()
     for buf in _BUFS:
         if buf.base <= ptr and end <= buf.base + buf.region.nbytes:
-            return buf.mc_base + (ptr - buf.base)
+            return buf
     return None
+
+
+def in_symm_buffer(x: torch.Tensor) -> bool:
+    """Whether ``x`` lies inside a named :func:`symm_buffer`."""
+    return _find_buffer(x) is not None
+
+
+def find_mc_ptr(x: torch.Tensor) -> Optional[int]:
+    """Multicast VA of ``x`` if it lies inside a named multicast buffer, else None."""
+    buf = _find_buffer(x)
+    if buf is None or not buf.mc_base:
+        return None
+    return buf.mc_base + (int(x.data_ptr()) - buf.base)
 
 
 def get_mc_ptr(x: torch.Tensor) -> int:
@@ -274,11 +333,14 @@ def get_mc_ptr(x: torch.Tensor) -> int:
 @cache_once
 def register_sp_collective_comm() -> bool:
     """Register the TP workspace's communicator with ``sp_collective``, whose
-    direct ops barrier on it; False when another communicator owns this TP size."""
+    direct ops barrier on it; False when another communicator owns this TP size,
+    or in unicast mode (those ops address multicast buffers)."""
     from sglang.kernels.ops.communication import sp_collective
 
     state = _get_state()
     assert state is not None
+    if state.unicast:
+        return False
     try:
         sp_collective.register_comm(
             state.lease.get_communicator, world_size=state.world_size
@@ -317,8 +379,10 @@ def all_reduce(
     if x.shape[0] == 0:
         return x if residual is None else x + residual
     nbytes = x.numel() * 2
-    if nbytes <= min(_push_max_bytes(), state.push_slot_bytes):
-        _k3_push_all_reduce(state.world_size, x, residual)
+    if nbytes <= state.push_max_bytes:
+        _k3_push_all_reduce(state.world_size, x, residual, 0)
+    elif state.unicast:
+        _regular_all_reduce(x, residual)
     else:
         _k3_pull_all_reduce(
             state.world_size,
@@ -338,12 +402,22 @@ def all_reduce_low_sm(
     """In-place ``x = allreduce(x) [+ residual]``, pinned to the low-SM NVLS pull.
 
     For side-stream use: push would fan out over many blocks and steal SMs from
-    the GEMMs it overlaps.
+    the GEMMs it overlaps. Unicast mode has no pull: a push on a few blocks, or
+    the regular all-reduce above the push window. The call-site's stream joins
+    keep every other push-plane kernel off the plane meanwhile.
     """
     state = _get_state()
     assert state is not None
     if x.shape[0] == 0:
         return x if residual is None else x + residual
+    if state.unicast:
+        if x.numel() * 2 <= state.push_max_bytes:
+            _k3_push_all_reduce(
+                state.world_size, x, residual, _UNICAST_LOW_SM_PUSH_BLOCKS
+            )
+        else:
+            _regular_all_reduce(x, residual)
+        return x
     _k3_pull_all_reduce(
         state.world_size,
         x,
@@ -475,10 +549,48 @@ def _k3_push_all_reduce(
     world_size: int,
     x: torch.Tensor,
     residual: Optional[torch.Tensor],
+    num_blocks: int,
 ) -> None:
+    """``num_blocks``: the grid, or 0 for the plane's default (one block per SM)."""
+    if num_blocks:
+        state = _get_state()
+        assert state is not None
+        comm = state.lease.get_communicator(push_blocks=num_blocks)
+    else:
+        comm = kimi_k3_comm.get_comm(world_size)
     rows = _rows(x)
-    nvlink_comm.all_reduce_push(
-        kimi_k3_comm.get_comm(world_size), rows, rows, _rows(residual)
+    nvlink_comm.all_reduce_push(comm, rows, rows, _rows(residual))
+
+
+def _regular_all_reduce(
+    x: torch.Tensor, residual: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """Unicast mode above the push window: in place, the regular all-reduce then
+    the residual add (rounded after the sum, as without the fusion)."""
+    from sglang.srt.distributed.communication_op import (
+        tensor_model_parallel_all_reduce,
+    )
+
+    out = tensor_model_parallel_all_reduce(x)
+    if out is not x:
+        x.copy_(out)
+    if residual is not None:
+        x.add_(residual)
+    return x
+
+
+def unicast_flat_large(num_tokens: int, nbytes: int) -> bool:
+    """Whether the MoE [latent | shared] pair of a ``num_tokens`` batch whose
+    shared part is ``nbytes`` takes one flat regular all-reduce: unicast mode,
+    SGLANG_K3_UNICAST_FLAT_LARGE, a prefill-sized batch above the push window.
+    The same on every rank, so the collectives cannot diverge."""
+    state = _get_state()
+    return (
+        state is not None
+        and state.unicast
+        and envs.SGLANG_K3_UNICAST_FLAT_LARGE.get()
+        and num_tokens >= _UNICAST_FLAT_LARGE_MIN_TOKENS
+        and nbytes > state.push_max_bytes
     )
 
 
@@ -518,7 +630,7 @@ def all_reduce_norm_prefix(
     if x.shape[0] == 0:
         return x
     nbytes = x.numel() * 2
-    if nbytes <= min(_push_max_bytes(), state.push_slot_bytes):
+    if nbytes <= state.push_max_bytes:
         _k3_push_all_reduce_norm_prefix(
             world_size=state.world_size,
             x=x,
@@ -526,6 +638,14 @@ def all_reduce_norm_prefix(
             eps=eps,
             num_norm_rows=num_tokens,
         )
+        return x
+    if state.unicast:
+        # the regular all-reduce, then the push epilogue's fp32 RMSNorm
+        _regular_all_reduce(x, None)
+        rows = x.view(-1, norm_weight.shape[0])[:num_tokens]
+        v = rows.float()
+        v = v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + eps)
+        rows.copy_(v * norm_weight.float())
         return x
     num_blocks = (
         _PULL_SMALL_NUM_BLOCKS

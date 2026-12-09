@@ -2973,6 +2973,15 @@ class Envs:
     # of the masked tail that paged decode kernels still multiply.
     SGLANG_DISABLE_KV_PAGE_TAIL_ZERO = EnvBool(False)
 
+    # phala: k3 unicast all-reduce fusion
+    # Enable the K3 fused all-reduce on a TP workspace without a multicast mapping
+    # (GPU confidential computing): push kernels with one store per peer, the regular
+    # all-reduce above the push window. See srt/layers/communication/k3_ar_fusion.py.
+    SGLANG_K3_AR_FUSION_UNICAST = EnvBool(False)
+    # Unicast mode: prefill-sized batches reduce the MoE [latent | shared] pair in one
+    # flat regular all-reduce.
+    SGLANG_K3_UNICAST_FLAT_LARGE = EnvBool(False)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

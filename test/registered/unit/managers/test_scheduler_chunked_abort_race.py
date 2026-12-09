@@ -166,25 +166,24 @@ class TestPendingChunkedAbortRace(CustomTestCase):
         self.assertEqual(abort_req.finished_reason, req.finished_reason.to_json())
         self.assertEqual(abort_req.finished_reason["message"], _TIMEOUT_MESSAGE)
 
-    def test_timeout_abort_of_a_prefix_rid_sends_no_reason(self):
-        """A timeout of `job_1` also matches `job_10` by prefix; `job_10` must not
-        be told it timed out."""
+    def test_timeout_abort_of_a_prefix_rid_leaves_the_chunked_req(self):
+        """A timeout of `job_1` does not match `job_10`."""
         req = _FakeReq("job_10")
         sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
 
         sched.abort_request(_timeout_abort("job_1"))
+        self.assertIsNone(sched._pending_chunked_abort_req)
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
         ):
             sched.process_pending_chunked_abort()
-
-        (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
-        self.assertIsNone(abort_req.finished_reason)
+        sched.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
+        self.assertIsNone(getattr(req, "finished_reason", None))
 
     def test_prefix_match_keeps_the_chunked_reqs_own_timeout(self):
         """`job_10` and `job_1` time out together: `job_10` keeps its own 503
-        whichever abort is handled first."""
+        whichever abort is handled first (`job_1`'s does not match it)."""
         for order in (("job_10", "job_1"), ("job_1", "job_10")):
             with self.subTest(order=order):
                 req = _FakeReq("job_10")

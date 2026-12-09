@@ -460,7 +460,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         scheduler = self._prefill_abort_scheduler(
             waiting_queue=[], room_waiters=[(waiter, 8), (other, 8)]
         )
-        self._abort(scheduler, "req")
+        self._abort(scheduler, "req-retract1")
         self.assertEqual(
             list(scheduler.disagg_prefill_bootstrap_queue.room_waiters.items()),
             [(other, 8)],

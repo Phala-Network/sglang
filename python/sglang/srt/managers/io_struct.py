@@ -2708,8 +2708,16 @@ class AbortReq(BaseReq, kw_only=True):
             self.rid = ""
 
     def matches(self, rid: str) -> bool:
-        """Whether this abort targets the request `rid`."""
-        return self.abort_all or rid.startswith(self.rid)
+        """Whether this abort targets the request `rid`: the rid itself or a
+        `f"{rid}_{i}"` batch child, not every rid it prefixes (job-1 vs job-10)."""
+        if self.abort_all:
+            return True
+        if not self.rid or not rid.startswith(self.rid):
+            return False
+        suffix = rid[len(self.rid) :]
+        return not suffix or (
+            suffix[0] == "_" and suffix[1:].isascii() and suffix[1:].isdecimal()
+        )
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):

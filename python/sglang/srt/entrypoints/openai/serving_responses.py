@@ -8,7 +8,7 @@ import asyncio
 import json
 import logging
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Optional, Union
 
@@ -275,6 +275,19 @@ _TOOL_ADAPTERS = {
     "beam": BeamToolAdapter,
     "minicpm5_moe": MiniCPMToolAdapter,
 }
+
+
+async def _closing_events(events, generation):
+    """Stream `events`; then close them and the `generation` they consume,
+    which iterating them does not, however the stream ends."""
+    try:
+        async for event in events:
+            yield event
+    finally:
+        try:
+            await events.aclose()
+        finally:
+            await generation.aclose()
 
 
 class OpenAIServingResponses(OpenAIServingChat):
@@ -814,7 +827,7 @@ class OpenAIServingResponses(OpenAIServingChat):
 
             if request.stream:
                 if self.use_harmony:
-                    return self.responses_stream_generator(
+                    events = self.responses_stream_generator(
                         request,
                         sampling_params,
                         result_generator,
@@ -824,16 +837,18 @@ class OpenAIServingResponses(OpenAIServingChat):
                         request_metadata,
                         require_reasoning=require_reasoning,
                     )
-                return self.responses_stream_generator_non_harmony(
-                    request,
-                    sampling_params,
-                    result_generator,
-                    model_name,
-                    tokenizer,
-                    request_metadata,
-                    require_reasoning=require_reasoning,
-                    tool_adapter=tool_adapter,
-                )
+                else:
+                    events = self.responses_stream_generator_non_harmony(
+                        request,
+                        sampling_params,
+                        result_generator,
+                        model_name,
+                        tokenizer,
+                        request_metadata,
+                        require_reasoning=require_reasoning,
+                        tool_adapter=tool_adapter,
+                    )
+                return _closing_events(events, result_generator)
             try:
                 result: Union[
                     ORJSONResponse, ResponsesResponse
@@ -3569,10 +3584,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 adapted_request, raw_request
             )
 
-            async for res in generator:
-                context.append_output(res)
-                # NOTE(woosuk): The stop condition is handled by the engine.
-                yield context
+            async with aclosing(generator):
+                async for res in generator:
+                    context.append_output(res)
+                    # NOTE(woosuk): The stop condition is handled by the engine.
+                    yield context
 
             if not context.need_builtin_tool_call():
                 # The model did not ask for a tool call, so we're done.

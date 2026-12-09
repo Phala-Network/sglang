@@ -6,6 +6,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
+import anyio
 import orjson
 from fastapi import HTTPException, Request
 from fastapi.responses import ORJSONResponse, StreamingResponse
@@ -22,6 +23,43 @@ if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
+
+
+class ClosingStreamingResponse(StreamingResponse):
+    """Close the body iterator, then the `generation` it streams, however
+    streaming ends.
+
+    Starlette leaves the iterator suspended when a send fails, and on ASGI
+    spec >= 2.4 it also skips the background task, so nothing would abort the
+    request until the generator is garbage collected. Below 2.4 a disconnect
+    cancels the stream, so the close is shielded; closing again in __call__
+    covers a stream cancelled before it started.
+    """
+
+    def __init__(self, content, *, generation=None, **kwargs):
+        super().__init__(content, **kwargs)
+        self.generation = generation
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._close()
+
+    async def stream_response(self, send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            # Before Starlette runs the background task.
+            await self._close()
+
+    async def _close(self) -> None:
+        with anyio.CancelScope(shield=True):
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                if self.generation is not None:
+                    await self.generation.aclose()
 
 
 # Base class for specific endpoint handlers

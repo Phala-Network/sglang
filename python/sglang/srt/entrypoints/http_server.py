@@ -124,6 +124,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     TokenizeRequest,
     V1RerankReqInput,
 )
+from sglang.srt.entrypoints.openai.serving_base import ClosingStreamingResponse
 from sglang.srt.entrypoints.openai.serving_classify import OpenAIServingClassify
 from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
 from sglang.srt.entrypoints.openai.serving_decisions import OpenAIServingDecisions
@@ -2236,7 +2237,7 @@ async def v1_responses_request(request: ResponsesRequest, raw_request: Request):
 
     # Handle streaming responses
     if isinstance(result, AsyncGenerator):
-        return StreamingResponse(
+        return ClosingStreamingResponse(
             result,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},

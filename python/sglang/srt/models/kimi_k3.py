@@ -164,6 +164,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sail
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
+from sglang.srt.utils.k31_natives import require_k31_natives
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
 
 if TYPE_CHECKING:
@@ -4928,7 +4929,9 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
 
 class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
-    pass
+    def __init__(self, config, *args, **kwargs):
+        require_k31_natives()
+        super().__init__(config, *args, **kwargs)
 
 
 EntryClass = [

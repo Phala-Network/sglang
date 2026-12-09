@@ -2938,6 +2938,11 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
 
+    # phala: k31-image
+    # Serve K3.1 without its compiled parts (sgl-flash-mla native heads, FlashInfer
+    # DynBlock): correct but slower. Without this flag the model refuses to load.
+    SGLANG_K31_ALLOW_NATIVE_FALLBACK = EnvBool(False)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

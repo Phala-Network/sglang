@@ -92,6 +92,12 @@ ATTN_O_PROJ = "attn_o_proj"
 MOE_LATENT_SHARED = "moe_latent_shared"
 
 
+# Set by _get_state when it takes unicast mode: the named buffers are then plain
+# memory. A flag, so creating a buffer (k3_sp_collective does too) never runs the
+# probe.
+_UNICAST = False
+
+
 class _State(NamedTuple):
     lease: WorkspaceLease
     group_name: str
@@ -166,7 +172,7 @@ def _get_state() -> Optional[_State]:
     unicast = envs.SGLANG_K3_AR_FUSION_UNICAST.get()
     if lease is None or not (lease.has_multicast or unicast):
         hint = (
-            " (SGLANG_K3_AR_FUSION_UNICAST=1 takes the unicast build.)"
+            " (SGLANG_K3_AR_FUSION_UNICAST=1 enables unicast mode.)"
             if lease is not None
             else ""
         )
@@ -182,6 +188,9 @@ def _get_state() -> Optional[_State]:
             )
         return None
     kimi_k3_comm.register_comm(lease.get_communicator, world_size=lease.world_size)
+    if not lease.has_multicast:
+        global _UNICAST
+        _UNICAST = True
     logger.info(
         "K3 all-reduce fusion enabled (world_size=%d, %s)",
         lease.world_size,
@@ -229,12 +238,11 @@ def _create_buffer(
 
     max_rows = _max_buffer_rows()
     device = torch.device("cuda", torch.cuda.current_device())
-    state = _get_state()
     # outside inference mode on purpose: created inside it the buffer would be an
     # inference tensor, and the in-place write from a no_grad path (CUDA graph
     # capture) is then rejected
     with torch.inference_mode(False):
-        if state is not None and state.unicast:
+        if _UNICAST:
             # No peer reads it in unicast mode; and the regular all-reduce, which
             # registers it as a CUDA graph input beside cudaMalloc'd ones, refuses a
             # VMM allocation among them.
@@ -706,10 +714,13 @@ def _k3_pull_all_reduce_norm_prefix(
 
 def moe_finalize_all_reduce_norm_fits(num_tokens: int) -> bool:
     """Whether a [num_tokens, NORM_DIM] latent fits the deferred-finalize push
-    window (up to the full 2 MB V2 push slot, i.e. M <= 292 at NORM_DIM=3584)."""
+    window (up to the full 2 MB V2 push slot, i.e. M <= 292 at NORM_DIM=3584;
+    unicast mode: the push window, M <= 73, as measured there)."""
     state = _get_state()
     assert state is not None
     nbytes = num_tokens * NORM_DIM * 2
+    if state.unicast:
+        return nbytes <= state.push_max_bytes
     return nbytes <= min(_FINALIZE_PUSH_MAX_BYTES, state.push_slot_bytes)
 
 

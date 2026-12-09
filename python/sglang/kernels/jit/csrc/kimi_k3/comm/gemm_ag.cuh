@@ -25,7 +25,11 @@ namespace gemm_ag {
 // The unicast counterpart of `ptx::multimem_store_relaxed(uint32_t*)`: one peer-visible 4B Lamport atom. Here rather
 // than in ptx.cuh, whose wide inclusion would rebuild many JIT modules.
 SGL_DEVICE void store_relaxed_sys(uint32_t* ptr, uint32_t val) {
+#ifndef USE_ROCM
   asm volatile("st.relaxed.sys.global.b32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+#else
+  __hip_atomic_store(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#endif
 }
 
 using device::distributed::EpochCounter;

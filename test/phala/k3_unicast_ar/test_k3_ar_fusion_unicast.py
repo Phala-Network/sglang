@@ -48,7 +48,10 @@ class GateTest(CustomTestCase):
             register = stack.enter_context(
                 mock.patch.object(f.kimi_k3_comm, "register_comm")
             )
+            stack.enter_context(mock.patch.object(f, "_UNICAST", False))
             state = f._get_state.__wrapped__()
+            # the plain-buffer flag follows the mode
+            self.assertEqual(f._UNICAST, state is not None and state.unicast)
         self.assertEqual(register.called, state is not None)
         return state
 
@@ -149,6 +152,12 @@ class DispatchTest(CustomTestCase):
         self.assertFalse(flat(8192, on=False))
         self.assertFalse(flat(8192, unicast=False))
         self.assertFalse(f.unicast_flat_large(8192, WINDOW))
+
+    def test_deferred_finalize_window(self):
+        self.assertTrue(f.moe_finalize_all_reduce_norm_fits(73))
+        self.assertFalse(f.moe_finalize_all_reduce_norm_fits(74))
+        self.state.unicast, self.state.push_slot_bytes = False, 2 * 1024 * 1024
+        self.assertTrue(f.moe_finalize_all_reduce_norm_fits(292))
 
     def test_no_sp_collectives_in_unicast_mode(self):
         self.assertFalse(f.register_sp_collective_comm.__wrapped__())

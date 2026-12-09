@@ -1,8 +1,9 @@
 """The K3 push-plane kernels on a workspace without a multicast mapping (the GPU
 confidential-computing case), forced with TORCH_SYMM_MEM_DISABLE_MULTICAST=1 so it
-runs on any NVLink box: nvlink_comm's push all-reduce (full and low-SM grids),
-the fused-norm push, gemm_ag and moe_front_ag, against NCCL; a mixed loop over
-the shared phase word; and a CUDA graph replay.
+runs on any NVLink box: nvlink_comm's push all-reduce (full, low-SM and
+per-rank-different grids), the fused-norm and deferred-finalize pushes, gemm_ag
+and moe_front_ag, against NCCL; a mixed loop over the shared phase word; the
+decode chain fused-norm push -> GEMV producer (PDL), eager and in a CUDA graph.
 
 Usage::
 
@@ -30,6 +31,8 @@ NORM_DIM = 3584
 MB = 1024 * 1024
 FRONT_N = 896 + 3584
 LOW_SM_BLOCKS = 8
+FIN_TOPK = 16
+EPS = 1e-6
 
 
 def _device() -> torch.device:
@@ -67,7 +70,9 @@ def _init():
     register_comm_cleanup(comm)
     nccl = dist.new_group(backend="nccl", device_id=_device())
     low_sm = comm._lease.get_communicator(push_blocks=LOW_SM_BLOCKS)
-    return coord.cpu_group, nccl, comm, low_sm
+    # a grid that differs across ranks: it only shapes this rank's work
+    uneven = comm._lease.get_communicator(push_blocks=1 + 3 * dist.get_rank())
+    return coord.cpu_group, nccl, comm, low_sm, uneven
 
 
 def _get():
@@ -104,15 +109,17 @@ def _push(comm, x, residual=None):
 
 
 @pytest.mark.parametrize("bs", [1, 8, 36])
-@pytest.mark.parametrize("low_sm", [False, True])
+@pytest.mark.parametrize("grid", ["full", "low_sm", "uneven"])
 @pytest.mark.parametrize("use_residual", [False, True])
 @torch.inference_mode()
-def test_push_all_reduce(bs, low_sm, use_residual):
-    _, _, comm, low_sm_comm = _get()
+def test_push_all_reduce(bs, grid, use_residual):
+    _, _, comm, low_sm_comm, uneven = _get()
     x = _int(bs * H, bs)
     residual = _int(bs * H, bs + 7, per_rank=False) if use_residual else None
     ref = _all_reduce_ref(x, residual)
-    _push(low_sm_comm if low_sm else comm.obj, x, residual)
+    _push(
+        {"full": comm.obj, "low_sm": low_sm_comm, "uneven": uneven}[grid], x, residual
+    )
     torch.testing.assert_close(x, ref, atol=0, rtol=0)
 
 
@@ -133,6 +140,155 @@ def test_push_norm_prefix(num_tokens):
     v = reduced[:tail].view(num_tokens, NORM_DIM).float()
     v = v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + 1e-6) * weight.float()
     torch.testing.assert_close(x[:tail].view(num_tokens, NORM_DIM), v.bfloat16())
+
+
+def _permuted_layout(num_tokens: int, seed: int, w_dtype: torch.dtype):
+    """trtllm-gen permuted gemm2 rows (grouped by expert, tile-padded); routing
+    identical on every rank, gemm2 per rank."""
+    num_experts, tile = 896, 8
+    gen = torch.Generator().manual_seed(seed)
+    topk_ids = torch.stack(
+        [
+            torch.randperm(num_experts, generator=gen)[:FIN_TOPK]
+            for _ in range(num_tokens)
+        ]
+    )
+    counts = torch.bincount(topk_ids.flatten(), minlength=num_experts)
+    padded = (counts + tile - 1) // tile * tile
+    bases = torch.cumsum(padded, 0) - padded
+    fill = torch.zeros(num_experts, dtype=torch.long)
+    idx = torch.empty(num_tokens * FIN_TOPK, dtype=torch.int32)
+    for i, e in enumerate(topk_ids.flatten().tolist()):
+        idx[i] = bases[e] + fill[e]
+        fill[e] += 1
+    weights = torch.rand(num_tokens, FIN_TOPK, generator=gen).to(w_dtype)
+    g = torch.Generator().manual_seed(seed * 31 + dist.get_rank())
+    gemm2 = (torch.randn(int(padded.sum()), NORM_DIM, generator=g) * 2).bfloat16()
+    return gemm2.to(_device()), idx.to(_device()), weights.to(_device())
+
+
+def _finalize_norm_ref(gemm2, idx, weights, norm_w):
+    num_tokens = weights.shape[0]
+    idx2 = idx.view(num_tokens, FIN_TOPK).long()
+    acc = torch.zeros(num_tokens, NORM_DIM, device=gemm2.device)
+    for k in range(FIN_TOPK):
+        acc += weights[:, k, None].float() * gemm2[idx2[:, k]].float()
+    parts = [
+        torch.empty_like(acc, dtype=torch.bfloat16)
+        for _ in range(dist.get_world_size())
+    ]
+    dist.all_gather(parts, acc.bfloat16(), group=_get()[1])
+    total = sum(p.float() for p in parts)
+    total = total * torch.rsqrt(total.square().mean(-1, keepdim=True) + EPS)
+    return (total * norm_w.float()).bfloat16()
+
+
+@pytest.mark.parametrize("num_tokens", [1, 32, 73])
+@pytest.mark.parametrize("w_dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_deferred_finalize_push_norm(num_tokens, w_dtype):
+    from sglang.kernels.ops.communication import fused_all_reduce
+
+    comm = _get()[2]
+    gemm2, idx, weights = _permuted_layout(num_tokens, num_tokens + 23, w_dtype)
+    g = torch.Generator().manual_seed(77)
+    norm_w = (torch.rand(NORM_DIM, generator=g) + 0.5).bfloat16().to(_device())
+    ref = _finalize_norm_ref(gemm2, idx, weights, norm_w)
+    out = torch.empty(num_tokens, NORM_DIM, dtype=torch.bfloat16, device=_device())
+    fused_all_reduce.push.moe_finalize_all_reduce_norm(
+        comm.obj, out, gemm2, idx, weights, norm_w, EPS, cluster_size=7
+    )
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+def _norm_then_gemv(comm, latent, norm_w, w, b, c):
+    """The decode tail: the fused-norm push on the latent, then the gemm_ag GEMV
+    producer chained on it via PDL."""
+    from sglang.kernels.ops.communication import fused_all_reduce, gemm_ag
+
+    fused_all_reduce.push.all_reduce_norm_prefix(
+        comm.obj, latent, norm_w, EPS, num_norm_rows=latent.shape[0], cluster_size=7
+    )
+    return gemm_ag.gemm_ag_up_proj(
+        comm.world_size, latent, w, b, c, torch.empty_like(b)
+    )
+
+
+def _norm_then_gemv_ref(latent, norm_w, w, b, c):
+    v = _all_reduce_ref(latent).float()
+    v = (
+        v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + EPS) * norm_w.float()
+    ).bfloat16()
+    return (v.float() @ w.float().T).bfloat16() + b + c
+
+
+def _tail_weights():
+    from sglang.kernels.ops.communication import gemm_ag
+
+    g = torch.Generator().manual_seed(11)
+    w = (torch.randn(gemm_ag.N, gemm_ag.K, generator=g) / 16).bfloat16().to(_device())
+    norm_w = (torch.rand(NORM_DIM, generator=g) + 0.5).bfloat16().to(_device())
+    return w, norm_w
+
+
+def _tail_inputs(m, seed):
+    from sglang.kernels.ops.communication import gemm_ag
+
+    latent = _int(m * NORM_DIM, seed).view(m, NORM_DIM)
+    b = _int(m * gemm_ag.N, seed + 1, per_rank=False).view(m, -1)
+    c = _int(m * gemm_ag.N, seed + 2, per_rank=False).view(m, -1)
+    return latent, b, c
+
+
+@torch.inference_mode()
+def test_norm_push_chained_to_gemv():
+    from sglang.kernels.ops.communication import gemm_ag
+
+    comm = _get()[2]
+    w, norm_w = _tail_weights()
+    for it in range(96):
+        m = 1 + it % gemm_ag.GEMV_MAX_TOKENS
+        latent, b, c = _tail_inputs(m, 7000 + it)
+        ref = _norm_then_gemv_ref(latent, norm_w, w, b, c)
+        out = _norm_then_gemv(comm, latent, norm_w, w, b, c)
+        torch.testing.assert_close(out, ref, atol=0.5, rtol=2e-2)
+
+
+@torch.inference_mode()
+def test_norm_push_chained_to_gemv_graph():
+    cpu_group, _, comm, _, _ = _get()
+    w, norm_w = _tail_weights()
+    m = 8
+    latent, b, c = _tail_inputs(m, 1)
+    graph = _capture(cpu_group, lambda: _norm_then_gemv(comm, latent, norm_w, w, b, c))
+    outs = []
+    with torch.cuda.graph(graph):
+        for _ in range(4):  # several rounds per replay
+            outs.append(_norm_then_gemv(comm, latent, norm_w, w, b, c))
+    for it in range(16):
+        vl, vb, vc = _tail_inputs(m, 8000 + it)
+        ref = _norm_then_gemv_ref(vl, norm_w, w, vb, vc)
+        latent.copy_(vl)
+        b.copy_(vb)
+        c.copy_(vc)
+        dist.barrier(group=cpu_group)
+        torch.cuda.synchronize()
+        graph.replay()
+        torch.cuda.synchronize()
+        # rounds after the first re-normalize the already reduced latent
+        torch.testing.assert_close(outs[0], ref, atol=0.5, rtol=2e-2)
+
+
+def _capture(cpu_group, fn) -> torch.cuda.CUDAGraph:
+    """Warm ``fn`` up on a side stream, then return an empty graph to capture into."""
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        fn()
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    dist.barrier(group=cpu_group)
+    return torch.cuda.CUDAGraph()
 
 
 @pytest.mark.parametrize("num_tokens", [1, 12, 64])
@@ -183,12 +339,12 @@ def test_mixed_rounds_share_the_phase():
     # every kernel commits the one phase word; the low-SM grid is interleaved
     from sglang.kernels.ops.communication import gemm_ag, moe_front_ag
 
-    _, _, comm, low_sm_comm = _get()
+    _, _, comm, low_sm_comm, uneven = _get()
     world = comm.world_size
     for it in range(48):
         x = _int((1, 8, 36)[it % 3] * H, 3000 + it)
         ref = _all_reduce_ref(x)
-        _push((comm.obj, low_sm_comm)[it % 2], x)
+        _push((comm.obj, low_sm_comm, uneven)[it % 3], x)
         torch.testing.assert_close(x, ref, atol=0, rtol=0)
         if it % 3 == 0:
             block = torch.randn(24, FRONT_N // world, device=_device())
@@ -204,7 +360,7 @@ def test_mixed_rounds_share_the_phase():
 
 @torch.inference_mode()
 def test_graph_capture():
-    cpu_group, _, comm, low_sm_comm = _get()
+    cpu_group, _, comm, low_sm_comm, uneven = _get()
     n = 8 * H
     res = _int(n, 99, per_rank=False)
     gx = torch.zeros(n, dtype=torch.bfloat16, device=_device())
@@ -214,14 +370,7 @@ def test_graph_capture():
         _push(comm.obj, gx, res)
         _push(low_sm_comm, gy, res)
 
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run()
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
-    dist.barrier(group=cpu_group)
-    graph = torch.cuda.CUDAGraph()
+    graph = _capture(cpu_group, run)
     with torch.cuda.graph(graph):
         run()
     for it in range(4):

@@ -1944,6 +1944,7 @@ class KimiK3MoE(nn.Module):
                 latent = k3_sp_collective.sp_reduce_scatter(latent)
                 shared_output = k3_sp_collective.sp_reduce_scatter(shared_output)
             elif flat_large:
+                assert not sharded  # its row window ends below the flat one
                 buf = self._reduce_latent_and_shared(buf)
             elif self.fuse_ar_norm and k3_ar_fusion.enabled():
                 fused_norm = True

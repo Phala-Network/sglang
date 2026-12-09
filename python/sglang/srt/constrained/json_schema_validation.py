@@ -9,6 +9,13 @@ from sglang.srt.environ import envs
 class UnsupportedJSONSchemaFeature(ValueError):
     """A schema uses constraints that the selected backend cannot preserve."""
 
+    def __init__(
+        self, message: str, reason_code: str = "unsupported_schema_constraint"
+    ):
+        super().__init__(message)
+        # Safe to show to clients: never contains schema content.
+        self.reason_code = reason_code
+
 
 _SINGLE_SUBSCHEMA_KEYWORDS = frozenset(
     {
@@ -34,6 +41,7 @@ _SUBSCHEMA_MAP_KEYWORDS = frozenset(
 _XGRAMMAR_UNSUPPORTED_KEYWORDS = frozenset(
     {
         "contains",
+        "dependencies",
         "dependentRequired",
         "dependentSchemas",
         "else",
@@ -166,8 +174,18 @@ def _can_describe_string(schema: dict[str, Any]) -> bool:
     )
 
 
-def validate_xgrammar_json_schema(schema: Any) -> None:
-    """Reject constraints XGrammar 0.2.x accepts without fully enforcing."""
+def validate_xgrammar_json_schema(schema: Any) -> Any:
+    """Reject constraints XGrammar 0.2.x accepts without fully enforcing.
+
+    Returns the schema with local references, resources and dialects bound
+    (see json_schema_resources), which is what XGrammar must compile.
+    """
+    # Imported here: json_schema_resources builds on this module.
+    from sglang.srt.constrained.json_schema_resources import (
+        normalize_json_schema_resources,
+    )
+
+    schema = normalize_json_schema_resources(schema)
     for subschema, pointer in _iter_subschemas(schema):
         unsupported = sorted(_XGRAMMAR_UNSUPPORTED_KEYWORDS.intersection(subschema))
         if "uniqueItems" in unsupported and (
@@ -205,6 +223,7 @@ def validate_xgrammar_json_schema(schema: Any) -> None:
                 pointer,
                 f"constraints {', '.join(groups)} cannot be enforced together",
             )
+    return schema
 
 
 def validate_outlines_json_schema(schema: Any) -> None:

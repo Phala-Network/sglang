@@ -586,17 +586,6 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                     "by the tokenizer."
                 )
         self._enable_strict_thinking = enable_strict_thinking
-        # phala: a K3 JSON answer is constrained from the first token (see
-        # kimik3_json_schema). That takes XGrammar structural tags, whose JSON
-        # admits any whitespace.
-        self._kimik3_json = False
-        if isinstance(detector, KimiK3Detector):
-            from .xgrammar_backend import XGrammarGrammarBackend
-
-            self._kimik3_json = (
-                isinstance(grammar_backend, XGrammarGrammarBackend)
-                and grammar_backend.any_whitespace
-            )
         self._answer_frame = reasoning_parser.detector.get_answer_frame()
         if self._answer_frame is not None:
             self.grammar_backend.reserve_framing_tokens(
@@ -619,6 +608,18 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                 "filtering (e.g., xgrammar) or disable strict reasoning mode."
             )
         self._token_filter_fn = self.grammar_backend.set_token_filter
+        # phala: a K3 JSON answer is constrained from the first token (see
+        # kimik3_json_schema). That takes XGrammar structural tags, whose JSON
+        # admits any whitespace, and leaves no room for the strict-thinking
+        # filter, so thinking bounds keep the deferred path.
+        self._kimik3_json = False
+        if isinstance(detector, KimiK3Detector) and not self.enable_token_filter:
+            from .xgrammar_backend import XGrammarGrammarBackend
+
+            self._kimik3_json = (
+                isinstance(grammar_backend, XGrammarGrammarBackend)
+                and grammar_backend.any_whitespace
+            )
 
     def _get_think_excluded_token_ids(
         self,

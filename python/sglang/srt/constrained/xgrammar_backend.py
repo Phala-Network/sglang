@@ -259,12 +259,10 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             self.cache_limit_bytes if self.cache_limit_bytes > 0 else 1 << 62,
             256 << 20,
         )
-        # phala: two native compile threads (the default is 8), as many as
-        # BaseGrammarBackend.COMPILER_WORKERS.
         self.grammar_compiler = GrammarCompiler(
             tokenizer_info=tokenizer_info,
             cache_limit_bytes=compiler_limit,
-            max_threads=2,
+            max_threads=self.COMPILER_WORKERS,
         )
         self._framing_compiler = self._new_framing_compiler(tokenizer_info)
         self.vocab_size = vocab_size

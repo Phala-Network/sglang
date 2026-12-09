@@ -1,4 +1,5 @@
-"""A rank-local 503 (compile capacity) aborts the request on every TP rank alike."""
+"""A rank-local grammar failure (503 capacity, 500 compiler exception, 504
+timeout) aborts the request on every TP rank alike, uncached."""
 
 import datetime
 import tempfile
@@ -79,7 +80,37 @@ def manager(rank, group):
     return mgr
 
 
-def worker(rank, rendezvous):
+SECRET = "synthetic-private-schema"
+
+
+def resolve(rank, req, case):
+    if rank == 1:
+        req.grammar.set_result(BaseGrammarObject())
+    elif case == "capacity":
+        req.grammar.set_result(
+            InvalidGrammarObject(
+                "Grammar compilation capacity exhausted; retry later",
+                status_code=503,
+                error_type="ServiceUnavailableError",
+            )
+        )
+    elif case == "exception":
+        req.grammar.set_exception(RuntimeError(SECRET))
+    # "timeout": rank 0's compile never finishes
+
+
+EXPECTED = {
+    "capacity": ("capacity exhausted", 503, "ServiceUnavailableError"),
+    "exception": (
+        "Grammar compilation failed (RuntimeError)",
+        500,
+        "InternalServerError",
+    ),
+    "timeout": ("timed out", 504, "TimeoutError"),
+}
+
+
+def worker(rank, rendezvous, case):
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo",
@@ -90,33 +121,37 @@ def worker(rank, rendezvous):
     )
     try:
         mgr = manager(rank, dist.new_group([0, 1], backend="gloo"))
-        req = Request("r")
-        req.grammar.set_result(
-            InvalidGrammarObject(
-                "Grammar compilation capacity exhausted; retry later",
-                status_code=503,
-                error_type="ServiceUnavailableError",
-            )
-            if rank == 0
-            else BaseGrammarObject()
-        )
+        mgr.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = 3
+        req = Request(SECRET)
+        resolve(rank, req, case)
         mgr.grammar_queue = [req]
-        assert mgr.get_ready_grammar_requests() == [req]
+        returned = []
+        while not returned:  # the timeout case polls a few rounds
+            returned = mgr.get_ready_grammar_requests()
+        assert returned == [req]
         reason, kwargs = req.abort
-        assert "capacity exhausted" in reason, reason
-        assert kwargs == {
-            "status_code": 503,
-            "err_type": "ServiceUnavailableError",
-        }, kwargs
+        text, status, err_type = EXPECTED[case]
+        assert text in reason and SECRET not in reason, reason
+        assert kwargs == {"status_code": status, "err_type": err_type}, kwargs
         assert not mgr.grammar_backend.cache
     finally:
         dist.destroy_process_group()
 
 
+def run(case):
+    with tempfile.TemporaryDirectory(prefix=f"grammar-{case}-") as folder:
+        mp.spawn(worker, args=(str(Path(folder) / "rdzv"), case), nprocs=2, join=True)
+
+
 class TestCapacitySync(unittest.TestCase):
     def test_peer_compiled_but_both_ranks_abort_with_503(self):
-        with tempfile.TemporaryDirectory(prefix="grammar-503-") as folder:
-            mp.spawn(worker, args=(str(Path(folder) / "rdzv"),), nprocs=2, join=True)
+        run("capacity")
+
+    def test_compiler_exception_on_one_rank_is_a_500_on_both(self):
+        run("exception")
+
+    def test_timeout_on_one_rank_is_a_504_on_both(self):
+        run("timeout")
 
 
 if __name__ == "__main__":

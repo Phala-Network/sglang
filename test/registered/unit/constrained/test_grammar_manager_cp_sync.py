@@ -161,8 +161,8 @@ def _worker(rank, rendezvous):
                 isinstance(requests[i].grammar, InvalidGrammarObject)
                 for i in (25, 27, 28, 29)
             )
-            assert "rank-local compiler failure" in requests[27].abort_reason
-            assert "early rank-local failure" in requests[28].abort_reason
+            assert "compilation failed (RuntimeError)" in requests[27].abort_reason
+            assert "compilation failed (RuntimeError)" in requests[28].abort_reason
             assert "timed out" in requests[32].abort_reason
             # Deterministic InvalidGrammarObject across all peers is cached;
             # rank-local exceptions and timeouts are never cached on any peer.
@@ -224,7 +224,7 @@ def _worker(rank, rendezvous):
             assert pp1_reqs[0].grammar_key in pp1_mgr.grammar_backend.cache
             assert pp1_reqs[1].finished()
             assert isinstance(pp1_reqs[1].grammar, InvalidGrammarObject)
-            assert "pp1 rank-local failure" in pp1_reqs[1].abort_reason
+            assert "compilation failed (RuntimeError)" in pp1_reqs[1].abort_reason
             # PP0 already admitted and cached index 1, so every PP1+ peer
             # caches the agreed InvalidGrammarObject to keep retry admission
             # paths aligned across stages (avoiding a PP1 recv_object hang).
@@ -338,7 +338,7 @@ class TestGrammarCpSync(unittest.TestCase):
         self.assertEqual(mgr.get_ready_grammar_requests(), [req])
         self.assertTrue(req.finished())
         self.assertIsInstance(req.grammar, InvalidGrammarObject)
-        self.assertIn("transient compiler error", req.abort_reason)
+        self.assertIn("compilation failed (RuntimeError)", req.abort_reason)
         self.assertNotIn(req.grammar_key, mgr.grammar_backend.cache)
 
     def test_pp0_single_rank_exception_propagates_as_failed_so_both_stages_retry(self):

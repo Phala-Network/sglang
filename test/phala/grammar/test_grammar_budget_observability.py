@@ -138,6 +138,16 @@ class TestTypedFailures(unittest.TestCase):
         _, error, cacheable = mgr._resolve_future(req)
         self.assertEqual(error[1:], (500, "InternalServerError"))
         self.assertFalse(cacheable)
+        self.assertNotIn(SECRET, error[0])
+
+    def test_cancelled_compile_is_a_retryable_503(self):
+        mgr = manager(Backend())
+        req = request(SECRET, "r1")
+        mgr.process_req_with_grammar(req)
+        req.grammar.cancel()
+        _, error, cacheable = mgr._resolve_future(req)
+        self.assertEqual(error[1:], (503, "ServiceUnavailableError"))
+        self.assertFalse(cacheable)
 
     def test_timeout_is_a_504_without_the_grammar(self):
         b = Backend()

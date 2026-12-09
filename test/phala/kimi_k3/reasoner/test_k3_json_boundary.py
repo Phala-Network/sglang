@@ -332,3 +332,17 @@ def test_fixed_whitespace_keeps_the_deferred_reasoning_boundary():
     base = base_backend(tok, any_whitespace=False)
     backend = reasoner((tok, base), base=base)
     assert request_key(backend, SCHEMA, True) == ("json", json.dumps(SCHEMA))
+
+
+def test_strict_thinking_keeps_the_deferred_reasoning_boundary(engine):
+    # Thinking bounds need the strict filter, which the turn-owning grammar
+    # would bypass.
+    backend = ReasonerGrammarBackend(
+        engine[1],
+        SimpleNamespace(detector=KimiK3Detector()),
+        engine[0],
+        enable_strict_thinking=True,
+    )
+    key = request_key(backend, SCHEMA, True)
+    assert key == ("json", json.dumps(SCHEMA))
+    assert isinstance(backend._init_value_dispatch(key, True), ReasonerGrammarObject)

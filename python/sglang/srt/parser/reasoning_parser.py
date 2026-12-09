@@ -1,4 +1,5 @@
 import inspect
+import logging
 import re
 from typing import Dict, List, Optional, Tuple, Type
 
@@ -50,6 +51,12 @@ from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
     grammar_holds_calls,
 )
+
+logger = logging.getLogger(__name__)
+
+# Reasoning parsers that end reasoning only at the control token when output IDs
+# are known.
+_TOKEN_BOUNDARY_PARSERS = frozenset({"qwen3"})
 
 
 class StreamingParseResult:
@@ -178,19 +185,31 @@ class BaseReasoningFormatDetector:
             self._detect_and_parse_impl(text)
         )
 
+    def _has_reasoning_start(self, text: str) -> bool:
+        return self.think_start_token in text
+
+    def _has_stream_reasoning_start(self, text: str) -> bool:
+        return self.think_start_token + self.think_start_self_label in text
+
+    def _reasoning_end_index(self, text: str) -> int:
+        return text.find(self.think_end_token)
+
+    def _strip_reasoning_prefix(self, text: str) -> str:
+        prefix = self.think_start_token + self.think_start_self_label
+        while text.startswith(prefix):
+            text = text[len(prefix) :]
+        return text
+
     def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
-        in_reasoning = self._in_reasoning or self.think_start_token in text
+        in_reasoning = self._in_reasoning or self._has_reasoning_start(text)
 
         if not in_reasoning:
             return StreamingParseResult(normal_text=text)
 
         # The text is considered to be in a reasoning block.
-        think_start_text = self.think_start_token + self.think_start_self_label
-        processed_text = text
-        while processed_text.startswith(think_start_text):
-            processed_text = processed_text[len(think_start_text) :]
+        processed_text = self._strip_reasoning_prefix(text)
 
-        end_idx = processed_text.find(self.think_end_token)
+        end_idx = self._reasoning_end_index(processed_text)
         if self.think_end_token not in self.previous_content:
             # Check for tool_start_token interruption. A marker before the think end
             # still ends the block: streaming and the grammar cannot see that end yet.
@@ -210,9 +229,8 @@ class BaseReasoningFormatDetector:
 
         # Extract reasoning content
         if end_idx != -1:
-            splits = processed_text.split(self.think_end_token, maxsplit=1)
-            reasoning_text = splits[0]
-            normal_text = splits[1]
+            reasoning_text = processed_text[:end_idx]
+            normal_text = processed_text[end_idx + len(self.think_end_token) :]
 
             return StreamingParseResult(
                 normal_text=normal_text, reasoning_text=reasoning_text
@@ -256,14 +274,16 @@ class BaseReasoningFormatDetector:
             return StreamingParseResult()
 
         # Strip `<think>` token if present
-        if not self.stripped_think_start and think_start_text in current_text:
+        if not self.stripped_think_start and self._has_stream_reasoning_start(
+            current_text
+        ):
             current_text = current_text.replace(think_start_text, "", 1)
             # Write back, or stream_reasoning=False carries the token into finish().
             self._buffer = current_text
             self.stripped_think_start = True
             self._in_reasoning = True
 
-        end_idx = current_text.find(self.think_end_token) if self._in_reasoning else -1
+        end_idx = self._reasoning_end_index(current_text) if self._in_reasoning else -1
         tool_idx = (
             self._find_tool_start(current_text, self._streamed_reasoning_tail)
             if self._in_reasoning
@@ -580,7 +600,90 @@ class Step5Detector(BaseReasoningFormatDetector):
         return super()._parse_streaming_increment_impl(new_text)
 
 
-class Qwen3Detector(BaseReasoningFormatDetector):
+class _ControlTokenBoundaryMixin:
+    """Split reasoning at the real ``<think>``/``</think>`` control tokens.
+
+    Text matching also fires on ``</think>`` spelled with ordinary BPE pieces,
+    which a model occasionally samples. The reasoning grammar gate matches the
+    control token ID, so the parser would end reasoning where the grammar has not
+    started and return the rest of the thought as unconstrained content. With
+    output token IDs, only the control token ends reasoning. Text that does not
+    line up with the token IDs falls back to the text boundary for the rest of
+    the request.
+    """
+
+    _token_boundary = None
+    _token_boundary_failed = False
+
+    def set_output_token_context(
+        self, text, output_ids, incremental, tokenizer, decode_kwargs
+    ):
+        if self.continue_final_message or self._token_boundary_failed:
+            return
+        try:
+            if self._token_boundary is None:
+                from sglang.srt.parser.reasoning_token_boundary import (
+                    ReasoningTokenBoundary,
+                )
+
+                self._token_boundary = ReasoningTokenBoundary(
+                    tokenizer,
+                    decode_kwargs,
+                    self.think_start_token,
+                    self.think_end_token,
+                )
+            self._token_boundary.update(text, output_ids, incremental)
+        except ValueError as e:
+            self._fall_back_to_text_boundary(e)
+
+    def _fall_back_to_text_boundary(self, error: ValueError) -> None:
+        self._token_boundary_failed = True
+        logger.warning("%s; ending reasoning at the text boundary", error)
+
+    @property
+    def _active_token_boundary(self):
+        return None if self._token_boundary_failed else self._token_boundary
+
+    def _has_reasoning_start(self, text: str) -> bool:
+        boundary = self._active_token_boundary
+        if boundary is None:
+            return super()._has_reasoning_start(text)
+        return boundary.first_id == boundary.start_id and text.startswith(
+            self.think_start_token
+        )
+
+    def _has_stream_reasoning_start(self, text: str) -> bool:
+        if self._active_token_boundary is None:
+            return super()._has_stream_reasoning_start(text)
+        return self._has_reasoning_start(text)
+
+    def _reasoning_end_index(self, text: str) -> int:
+        boundary = self._active_token_boundary
+        if boundary is not None:
+            try:
+                return boundary.end_index(text)
+            except ValueError as e:
+                self._fall_back_to_text_boundary(e)
+        return super()._reasoning_end_index(text)
+
+    def _strip_reasoning_prefix(self, text: str) -> str:
+        boundary = self._active_token_boundary
+        if boundary is not None:
+            prefix = self.think_start_token * boundary.leading_start_count
+            if text.startswith(prefix):
+                return text[len(prefix) :]
+            self._fall_back_to_text_boundary(
+                ValueError("reasoning opening control tokens differ from text")
+            )
+        return super()._strip_reasoning_prefix(text)
+
+    def _strip_leading_think_start(self, text: str) -> str:
+        if self._active_token_boundary is not None:
+            return text
+        return super()._strip_leading_think_start(text)
+
+
+class Qwen3Detector(_ControlTokenBoundaryMixin, BaseReasoningFormatDetector):
     """
     Detector for Qwen3 models (e.g., Qwen/Qwen3-235B-A22B).
     Assumes reasoning format:
@@ -2891,9 +2994,32 @@ class ReasoningParser:
                 )
 
         self.detector = detector_class(**kwargs)
+        self._token_tokenizer = (
+            tokenizer if model_type.lower() in _TOKEN_BOUNDARY_PARSERS else None
+        )
+        self._token_decode_kwargs = {
+            "skip_special_tokens": getattr(request, "skip_special_tokens", True),
+            "spaces_between_special_tokens": getattr(
+                request, "spaces_between_special_tokens", True
+            ),
+        }
 
-    def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
-        """Non-streaming call: one-time parsing"""
+    def _set_output_token_context(self, text, output_ids, incremental=False):
+        if output_ids is not None and self._token_tokenizer is not None:
+            self.detector.set_output_token_context(
+                text,
+                output_ids,
+                incremental,
+                self._token_tokenizer,
+                self._token_decode_kwargs,
+            )
+
+    def parse_non_stream(
+        self, full_text: str, *, output_ids: Optional[List[int]] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Non-streaming call: one-time parsing. With ``output_ids``, parsers in
+        _TOKEN_BOUNDARY_PARSERS end reasoning only at the control token."""
+        self._set_output_token_context(full_text, output_ids)
         ret = self.detector.detect_and_parse(full_text)
         return ret.reasoning_text, ret.normal_text
 
@@ -2911,9 +3037,15 @@ class ReasoningParser:
         return blocks
 
     def parse_stream_chunk(
-        self, chunk_text: str
+        self,
+        chunk_text: str,
+        *,
+        output_ids: Optional[List[int]] = None,
+        incremental_output: bool = False,
     ) -> Tuple[Optional[str], Optional[str]]:
-        """Streaming call: incremental parsing"""
+        """Streaming call: incremental parsing. ``output_ids`` are the chunk's
+        own token IDs if ``incremental_output``, else all output so far."""
+        self._set_output_token_context(chunk_text, output_ids, incremental_output)
         ret = self.detector.parse_streaming_increment(chunk_text)
         return ret.reasoning_text, ret.normal_text
 

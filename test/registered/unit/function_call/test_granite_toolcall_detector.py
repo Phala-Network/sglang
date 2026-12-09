@@ -66,7 +66,11 @@ class TestGraniteToolCallDetector(CustomTestCase):
         for text in self.samples:
             g = GraniteToolCallDetector().detect_and_parse(text, self.tools)
             q = Qwen3CoderDetector().detect_and_parse(text, self.tools)
-            self.assertEqual(g.normal_text, q.normal_text)
+            # phala: Qwen3 Coder keeps text between calls, as when streaming.
+            self.assertEqual(
+                q.normal_text,
+                _assemble(GraniteToolCallDetector(), [text], self.tools)[0],
+            )
             self.assertEqual(
                 [(c.tool_index, c.name, c.parameters) for c in g.calls],
                 [(c.tool_index, c.name, c.parameters) for c in q.calls],

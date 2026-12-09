@@ -34,7 +34,7 @@ import time
 import traceback
 import uuid
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -828,34 +828,60 @@ async def health_generate(request: Request) -> Response:
         )
 
     async def gen():
-        async for _ in _global_state.tokenizer_manager.generate_request(gri, request):
-            break
+        try:
+            async with aclosing(
+                _global_state.tokenizer_manager.generate_request(gri, request)
+            ) as responses:
+                async for _ in responses:
+                    break
+        except ValueError as exc:
+            # Only this probe's own client disconnect is benign.
+            message = str(exc)
+            if not (
+                message.startswith("Request is disconnected from the client side")
+                and message.endswith(f"obj.rid={rid!r}")
+            ):
+                raise
+            logger.debug("Health probe client disconnected.")
 
     task = asyncio.create_task(gen())
 
     # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
-    tic = time.time()
-    while time.time() < tic + HEALTH_CHECK_TIMEOUT:
-        await asyncio.sleep(1)
-        if _global_state.tokenizer_manager.last_receive_tstamp > tic:
-            task.cancel()
-            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
-            return Response(status_code=200)
+    try:
+        tic = time.time()
+        while time.time() < tic + HEALTH_CHECK_TIMEOUT:
+            await asyncio.sleep(1)
+            if task.done() and not task.cancelled():
+                task.result()  # Raise the probe's failure, not leave it unretrieved.
+            if _global_state.tokenizer_manager.last_receive_tstamp > tic:
+                _global_state.tokenizer_manager.server_status = ServerStatus.Up
+                return Response(status_code=200)
 
-    task.cancel()
-    tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
-    last_receive_time = time.strftime(
-        "%H:%M:%S", time.localtime(_global_state.tokenizer_manager.last_receive_tstamp)
-    )
-    logger.error(
-        f"Health check failed. Server couldn't get a response from detokenizer for last "
-        f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
-        f"last_heartbeat time: {last_receive_time}"
-    )
-    _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
-    _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
-    return Response(status_code=503)
+        tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
+        last_receive_time = time.strftime(
+            "%H:%M:%S",
+            time.localtime(_global_state.tokenizer_manager.last_receive_tstamp),
+        )
+        logger.error(
+            f"Health check failed. Server couldn't get a response from detokenizer for last "
+            f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
+            f"last_heartbeat time: {last_receive_time}"
+        )
+        _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+        return Response(status_code=503)
+    finally:
+        # Also when this handler is cancelled: join the probe, and abort its
+        # request if it still runs before dropping its state.
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        finally:
+            tokenizer_manager = _global_state.tokenizer_manager
+            if rid in tokenizer_manager.rid_to_state:
+                tokenizer_manager.abort_request(rid)  # Sends at most once.
+            tokenizer_manager.rid_to_state.pop(rid, None)
 
 
 @app.get("/get_model_info")

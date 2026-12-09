@@ -17,8 +17,8 @@ for:
 
 ``lower_applicators`` rewrites each of these into an equivalent schema, or
 refuses it with a typed reason. This removes those widenings only; XGrammar's
-own narrowings (closed objects with ``properties``, full-match ``pattern``)
-remain. Assertions
+own narrowings (closed objects with ``properties``, full-match ``pattern``,
+nested length-bounded strings that cannot carry JSON escapes) remain. Assertions
 merge only when the result is provably the intersection: equal values, the
 tighter numeric or length bound, the union of ``required``, or the
 intersection of types and finite domains. Keywords that evaluate together
@@ -468,7 +468,12 @@ def _disjoint_uncached(left, right, ctx: _Context, depth: int) -> bool:
     if not left_types & right_types:
         return True
     if finite_domain(left) is not None and finite_domain(right) is not None:
-        if not ctx.domain_keys_of(left) & ctx.domain_keys_of(right):
+        left_keys, right_keys = ctx.domain_keys_of(left), ctx.domain_keys_of(right)
+        # Charge the comparison so _DISJOINT_STEP_LIMIT bounds the total work.
+        ctx.disjoint_steps += min(len(left_keys), len(right_keys))
+        if ctx.disjoint_steps > _DISJOINT_STEP_LIMIT:
+            _refuse("overlapping_one_of", "oneOf branch proofs exceed the work limit")
+        if left_keys.isdisjoint(right_keys):
             return True
     numeric = {"integer", "number"}
     if (
@@ -575,8 +580,7 @@ def _lower_node(schema: Dict[str, Any], ctx: _Context) -> Any:
 
     if "$ref" in schema and set(_assertions(schema)) - {"$ref"}:
         _refuse("unsupported_reference_sibling", "$ref with sibling assertions")
-    if _empty_by_bounds(schema):
-        raise _Unsatisfiable
+    schema = _narrow_by_bounds(schema)
     return _filter_finite_domain(schema, ctx)
 
 
@@ -588,9 +592,13 @@ _BOUND_PAIRS = (
 )
 
 
-def _empty_by_bounds(schema: Dict[str, Any]) -> bool:
-    """True if contradictory bounds leave no instance of any possible type."""
-    kinds = _possible_types(schema)
+def _emptied_kinds(schema: Dict[str, Any]) -> set:
+    """Types whose instances the schema's own bounds leave empty.
+
+    Objects with ``properties`` count as XGrammar compiles them: closed
+    unless additionalProperties (or patternProperties) admits more keys.
+    """
+    emptied = set()
     for group, pair in _BOUND_PAIRS:
         if pair is None:
             low, low_open, high, high_open = _numeric_interval(schema)
@@ -603,8 +611,55 @@ def _empty_by_bounds(schema: Dict[str, Any]) -> bool:
             low, high = schema.get(pair[0]), schema.get(pair[1])
             empty = _is_number(low) and _is_number(high) and low > high
         if empty:
-            kinds -= group
-    return not kinds
+            emptied |= group
+    low, high = schema.get("minProperties"), schema.get("maxProperties")
+    properties = schema.get("properties")
+    required = schema.get("required")
+    closed = schema.get("additionalProperties", False) is False and (
+        "patternProperties" not in schema
+    )
+    if (
+        _is_number(low)
+        and closed
+        and isinstance(properties, dict)
+        and low > len(properties)
+    ) or (
+        _is_number(high) and isinstance(required, list) and high < len(set(required))
+    ):
+        emptied.add("object")
+    return emptied
+
+
+_KIND_KEYWORDS = {
+    "integer": ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"),
+    "number": ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"),
+    "string": ("minLength", "maxLength"),
+    "array": ("minItems", "maxItems"),
+    "object": ("minProperties", "maxProperties"),
+}
+
+
+def _narrow_by_bounds(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop the types contradictory bounds empty (XGrammar fails on them).
+
+    Raises _Unsatisfiable if no type is left.
+    """
+    emptied = _emptied_kinds(schema)
+    if not emptied:
+        return schema
+    kinds = _possible_types(schema) - emptied
+    if not kinds:
+        raise _Unsatisfiable
+    if not emptied & _possible_types(schema):
+        return schema
+    if "type" not in schema:
+        # Untyped bounds are refused later (untyped_type_keywords).
+        return schema
+    schema["type"] = _type_value(kinds)
+    for kind in emptied:
+        for keyword in _KIND_KEYWORDS.get(kind, ()):
+            schema.pop(keyword, None)
+    return schema
 
 
 _RFC3339_TIME = r"(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))"
@@ -830,6 +885,64 @@ def lower_applicators(schema: Any) -> Any:
         raise EmptyJSONSchemaLanguage() from None
 
 
+_FALSE_ALLOWED = (
+    "additionalItems",
+    "additionalProperties",
+    "items",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+)
+
+
+def _refuse_empty_subschemas(schema: Any) -> None:
+    """Refuse what XGrammar fails to compile because it accepts nothing.
+
+    A reference to a false definition is inlined where ``false`` is
+    meaningful (no further items or properties) and refused elsewhere.
+    """
+    if not isinstance(schema, dict):
+        return
+    ctx = _Context(schema, closed_objects=True)
+    if ctx.resolve(schema) is False:
+        raise EmptyJSONSchemaLanguage()
+    for node, _ in _iter_subschemas(schema):
+        for keyword in _FALSE_ALLOWED:
+            child = node.get(keyword)
+            if isinstance(child, dict) and ctx.resolve(child) is False:
+                node[keyword] = False
+    for node, _ in _iter_subschemas(schema):
+        if "$ref" in node and ctx.resolve(node) is False:
+            _refuse("unsatisfiable_value_domain", "a subschema accepts no values")
+
+
+def _open_counted_containers(node: Dict[str, Any]) -> None:
+    """Spell out the open default where XGrammar would count it as closed.
+
+    XGrammar 0.2.9 fails to compile ``minProperties`` on an object that
+    declares no properties and ``minItems`` beyond the prefix items of an
+    array without ``items``; an explicit empty schema is exact.
+    """
+    kinds = _possible_types(node) if "type" in node else set()
+    low = node.get("minProperties")
+    if (
+        "object" in kinds
+        and _is_number(low)
+        and low > 0
+        and not {"properties", "patternProperties", "additionalProperties"} & set(node)
+    ):
+        node["additionalProperties"] = {}
+    low = node.get("minItems")
+    prefix = node.get("prefixItems", [])
+    if (
+        "array" in kinds
+        and _is_number(low)
+        and isinstance(prefix, list)
+        and low > len(prefix)
+        and not {"items", "additionalItems"} & set(node)
+    ):
+        node["items"] = {}
+
+
 def validate_k3_value_schema(schema: Any) -> Any:
     """Bind, lower and validate one strict K3 argument value for XGrammar."""
     # Imported here: json_schema_resources builds on json_schema_validation.
@@ -839,6 +952,7 @@ def validate_k3_value_schema(schema: Any) -> Any:
 
     lowered = lower_applicators(normalize_json_schema_resources(schema))
     lowered = validate_xgrammar_json_schema(lowered)
+    _refuse_empty_subschemas(lowered)
     for node, _ in _iter_subschemas(lowered):
         if (
             "type" not in node
@@ -850,6 +964,7 @@ def validate_k3_value_schema(schema: Any) -> Any:
                 "untyped_type_keywords",
                 "type-specific keywords on a schema without a type",
             )
+        _open_counted_containers(node)
         required = node.get("required")
         properties = node.get("properties", {})
         if isinstance(required, list) and isinstance(properties, dict):

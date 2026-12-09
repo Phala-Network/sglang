@@ -369,54 +369,6 @@ def _dynamic_argument_format(
     )
 
 
-def _strict_arguments_format(parameters: Dict[str, Any]) -> Format:
-    properties = parameters.get("properties", {})
-    if not isinstance(properties, dict):
-        raise ValueError("Kimi K3 tool parameters 'properties' must be an object")
-    required = parameters.get("required", [])
-    if not isinstance(required, list) or not all(
-        isinstance(item, str) for item in required
-    ):
-        raise ValueError("Kimi K3 tool parameters 'required' must be a string list")
-
-    required_set = set(required)
-    missing = required_set.difference(properties)
-    if missing:
-        raise ValueError(
-            f"Kimi K3 required parameters are missing schemas: {sorted(missing)!r}"
-        )
-
-    elements: List[Format] = []
-    for key, schema in properties.items():
-        if not isinstance(key, str) or not isinstance(schema, (bool, dict)):
-            raise ValueError("Kimi K3 tool property schemas must be JSON schemas")
-        argument = _known_argument_format(key, schema, parameters)
-        if argument is None:
-            if key in required_set:
-                raise ValueError(
-                    f"Kimi K3 required parameter {key!r} accepts no values"
-                )
-            continue
-        elements.append(
-            argument if key in required_set else OptionalFormat(content=argument)
-        )
-
-    additional = parameters.get("additionalProperties", True)
-    if additional is True:
-        elements.append(StarFormat(content=_dynamic_argument_format(True, parameters)))
-    elif isinstance(additional, dict):
-        elements.append(
-            StarFormat(content=_dynamic_argument_format(additional, parameters))
-        )
-    elif additional is not False:
-        raise ValueError(
-            "Kimi K3 tool parameters 'additionalProperties' must be a schema"
-        )
-    if not elements:
-        return ConstStringFormat(value="")
-    return SequenceFormat(elements=elements)
-
-
 def _tool_arguments_format(tool: Tool) -> Format:
     parameters = tool.function.parameters
     if not tool.function.strict:

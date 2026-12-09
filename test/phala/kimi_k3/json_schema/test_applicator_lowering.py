@@ -371,3 +371,102 @@ def test_chain_of_definitions_is_bounded(width):
 def test_untyped_type_keywords_are_refused(schema):
     """XGrammar 0.2.9 ignores scalar/count keywords on an untyped schema."""
     assert_refused(schema, "untyped_type_keywords")
+
+
+def test_large_enum_discriminators_are_bounded():
+    """Proof work counts enum sizes: branches^2 x enum size stays bounded."""
+    width = 3000
+    schema = {
+        "type": "object",
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": {"k": {"enum": list(range(i * width, (i + 1) * width))}},
+                "required": ["k"],
+            }
+            for i in range(256)
+        ],
+    }
+    start = time.monotonic()
+    with pytest.raises(UnsupportedJSONSchemaFeature):
+        validate_k3_value_schema(schema)
+    assert time.monotonic() - start < 5
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {
+            "type": "array",
+            "prefixItems": [{"$ref": "#/$defs/Never"}],
+            "$defs": {"Never": {"type": "string", "enum": [1]}},
+        },
+    ],
+)
+def test_values_xgrammar_cannot_compile_are_refused(schema):
+    assert_refused(schema, "unsatisfiable_value_domain")
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "object", "properties": {"a": {}}, "minProperties": 2},
+        {"type": "object", "minProperties": 2, "maxProperties": 1},
+        {
+            "type": "object",
+            "properties": {"a": {}},
+            "required": ["a"],
+            "maxProperties": 0,
+        },
+    ],
+)
+def test_contradictory_bounds_are_empty(schema):
+    with pytest.raises(EmptyJSONSchemaLanguage):
+        validate_k3_value_schema(schema)
+
+
+@pytest.mark.parametrize(
+    "schema, accepted, rejected",
+    [
+        ({"type": ["object", "null"], "minProperties": 1}, '{"a": 1}', "{}"),
+        ({"type": "array", "minItems": 1}, "[1]", "[]"),
+        ({"type": "array", "prefixItems": [{}], "minItems": 2}, "[1, 2, 3]", "[1]"),
+    ],
+)
+def test_counted_containers_stay_open(schema, accepted, rejected):
+    # XGrammar fails to compile these unless the open default is explicit.
+    bound = validate_k3_value_schema(schema)
+    grammar = xgr.Grammar.from_json_schema(json.dumps(bound), strict_mode=True)
+    assert _is_grammar_accept_string(grammar, accepted)
+    assert not _is_grammar_accept_string(grammar, rejected)
+
+
+@pytest.mark.parametrize(
+    "schema, accepted, rejected",
+    [
+        (
+            {"type": ["object", "null"], "properties": {"a": {}}, "minProperties": 2},
+            "null",
+            '{"a": 1}',
+        ),
+        ({"type": ["integer", "string"], "minimum": 5, "maximum": 1}, '"x"', "3"),
+        ({"type": ["string", "null"], "minLength": 2, "maxLength": 1}, "null", '"x"'),
+    ],
+)
+def test_contradictory_bounds_narrow_type_lists(schema, accepted, rejected):
+    bound = validate_k3_value_schema(schema)
+    grammar = xgr.Grammar.from_json_schema(json.dumps(bound), strict_mode=True)
+    assert _is_grammar_accept_string(grammar, accepted)
+    assert not _is_grammar_accept_string(grammar, rejected)
+
+
+def test_items_reference_to_an_empty_definition_is_inlined():
+    schema = {
+        "type": "array",
+        "items": {"$ref": "#/$defs/Never"},
+        "$defs": {"Never": {"type": "string", "enum": [1]}},
+    }
+    bound = validate_k3_value_schema(schema)
+    grammar = xgr.Grammar.from_json_schema(json.dumps(bound), strict_mode=True)
+    assert _is_grammar_accept_string(grammar, "[]")
+    assert not _is_grammar_accept_string(grammar, '["x"]')

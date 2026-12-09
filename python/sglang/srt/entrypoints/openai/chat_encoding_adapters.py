@@ -376,6 +376,7 @@ def token_output_sse_chunks(
 ) -> list[str]:
     """One streamed step of a token-level output parser: a reasoning chunk, a content
     chunk, then one chunk per tool call; the step's logprobs ride on the first."""
+    from sglang.srt.entrypoints.openai import allowed_tools
     from sglang.srt.entrypoints.openai.protocol import (
         ChatCompletionResponseStreamChoice,
         ChatCompletionStreamResponse,
@@ -383,6 +384,10 @@ def token_output_sse_chunks(
     )
     from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 
+    if allowed_tools.disallowed_call(
+        request, [call for call in tool_calls if call.function.name]
+    ):
+        raise allowed_tools.AllowedToolsOutputError(allowed_tools.OUTPUT_ERROR)
     if reasoning and request.reasoning_exclude:
         # Hidden reasoning is still parsed; its logprobs go nowhere.
         reasoning, logprobs = None, None

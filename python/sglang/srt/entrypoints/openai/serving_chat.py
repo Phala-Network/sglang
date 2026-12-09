@@ -47,6 +47,7 @@ from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
 from sglang.srt.entrypoints.openai import (
+    allowed_tools,
     chat_encoding,
     chat_encoding_adapters,
     encoding_dsv32,
@@ -3072,6 +3073,15 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 )
                 yield f"data: {usage_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
 
+        except allowed_tools.AllowedToolsOutputError as e:
+            if stream_started and wire.errors_end_choices:
+                logger.warning(
+                    "Stream failed mid-response, ending its open choices: %s", e
+                )
+                for chunk in end_frames(close_open_choices=True):
+                    yield chunk
+            else:
+                yield f"data: {allowed_tools.stream_error(self, e)}\n\n"
         except Exception as e:
             if not stream_started or not (
                 wire.errors_end_choices or isinstance(e, ValueError)
@@ -3282,7 +3292,7 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
                 tool_calls, text, finish_reason = self._process_tool_calls(
                     text,
-                    effective_tools,
+                    allowed_tools.output_tools(request, effective_tools),
                     finish_reason,
                     request.tool_choice,
                     history_tool_calls_cnt,
@@ -3292,6 +3302,8 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                         request._response_parser_grammar_start,
                     ),
                 )
+            if allowed_tools.disallowed_call(request, tool_calls):
+                return allowed_tools.response_error(self)
 
             # Extract prompt_token_ids if requested
             choice_prompt_token_ids = (
@@ -3988,7 +4000,9 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
         With flush=True (the terminal delta), the parser also drains text it
         held back waiting for a marker that can no longer arrive.
         """
-        effective_tools = self._effective_tools(request)
+        effective_tools = allowed_tools.output_tools(
+            request, self._effective_tools(request)
+        )
         if index not in parser_dict:
             is_required = request.tool_choice == "required" or isinstance(
                 request.tool_choice, ToolChoice
@@ -4038,6 +4052,9 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
             segments = [(result.normal_text, result.calls) for result in results]
         else:
             segments = parser.parse_stream_segments(delta, finished=flush)
+        segments = allowed_tools.admit_stream_segments(
+            request, parser, segments, has_tool_calls, index
+        )
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
         for normal_text, calls in segments:
@@ -4074,9 +4091,6 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
 
             # Yield tool calls
             for call_item in calls:
-                # Mark that this choice has tool calls
-                has_tool_calls[index] = True
-
                 call_internal = wire.internal_content(
                     index, call_item.source_text, kind="tool"
                 )
@@ -4194,6 +4208,10 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
         if tool_index < 0 or tool_index >= len(detector.streamed_args_for_tool):
             return None
         if tool_index in _incomplete_tool_call_indices(parser):
+            return None
+        if not allowed_tools.admits_unstreamed_args(
+            request, parser, detector, tool_index
+        ):
             return None
 
         # Get expected vs actual arguments

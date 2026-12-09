@@ -66,6 +66,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 )
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.hicache_async_ack_sync import HiCacheAsyncAckSync
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     PoolHitPolicy,
@@ -263,6 +264,8 @@ class UnifiedRadixCache(BasePrefixCache):
     _heals_storage_swa_gap: bool = False
     # Set by defer_device_frees: device frees collect here instead.
     _deferred_free_sink: Optional[list] = None
+    # phala: set by init_hicache under SGLANG_ENABLE_HICACHE_ASYNC_ACK_SYNC.
+    _async_ack_sync: Optional[HiCacheAsyncAckSync] = None
     # Joins the per-shard residency of a backend that publishes KV events;
     # set by _init_storage_kv_events for a backend configured at launch.
     _storage_event_reducer: Optional[StorageEventReducer] = None
@@ -533,6 +536,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
         """Attach an external KV store directly to the device pools."""
+        if self._async_ack_sync is not None:
+            self._async_ack_sync.drop()
         if cache_linker.load_mode == "prefetch":
             self.prefetch_stop_policy = cache_linker.prefetch_policy
             (
@@ -573,6 +578,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self._backup_copy_events = []
         self.tree_core.reset()
         self.session_refs.reset()
+        if self._async_ack_sync is not None:
+            self._async_ack_sync.drop()
 
         # Reset Controller.
         self.session.slots.clear()
@@ -761,6 +768,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 enable_storage_metrics=self._enable_metrics_flag,
                 extra_metric_labels=self.extra_metric_labels,
             )
+        self._async_ack_sync = HiCacheAsyncAckSync.create(self)
 
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
@@ -4860,6 +4868,8 @@ class UnifiedRadixCache(BasePrefixCache):
         hicache_write_policy: Optional[str] = None,
     ) -> tuple[bool, str]:
         """Attach (enable) the HiCache storage backend at runtime."""
+        if self._async_ack_sync is not None:
+            self._async_ack_sync.drop()
         if self._storage_attachment is None:
             return (
                 False,
@@ -4876,12 +4886,17 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def detach_storage_backend(self) -> tuple[bool, str]:
         """Detach (disable) the HiCache storage backend at runtime."""
+        if self._async_ack_sync is not None:
+            self._async_ack_sync.drop()
         if self._storage_attachment is None:
             return False, "HiCache storage backend is not initialized."
         return self._storage_attachment.detach()
 
     def shutdown(self) -> None:
         """Best-effort auto-detach of the storage backend on process shutdown."""
+        if self._async_ack_sync is not None:
+            # atexit: peers may be gone, so do not wait on the pending round.
+            self._async_ack_sync.drop(wait=False)
         if self._storage_attachment is not None:
             self._storage_attachment.shutdown()
 
@@ -5407,12 +5422,17 @@ class UnifiedRadixCache(BasePrefixCache):
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
 
+        async_ack = self._async_ack_sync is not None and self._async_ack_sync.active()
         (
             write_finish_count,
             load_finish_count,
             storage_queue_sizes,
             extra_pool_names,
-        ) = self._sync_hicache_ready_counts()
+        ) = (
+            self._async_ack_sync.consume()
+            if async_ack
+            else self._sync_hicache_ready_counts()
+        )
         self.writing_check(finish_count=write_finish_count)
         self.loading_check(finish_count=load_finish_count)
 
@@ -5430,7 +5450,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_release_counts=extra_release_counts,
                 log_metrics=True,
             )
-        if self.enable_storage:
+        if async_ack:
+            self._async_ack_sync.vote_prefetch_deadlines()
+            self._async_ack_sync.issue()
+        elif self.enable_storage:
             # After the drain: a prefetch it retired is not voted on.
             self._vote_prefetch_deadlines()
         if self.buffer_pipeline is not None:

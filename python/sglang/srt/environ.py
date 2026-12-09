@@ -3057,6 +3057,11 @@ class Envs:
     # in proportion to the device pools.
     SGLANG_HICACHE_MAMBA_SHARE = EnvFloat(None)
 
+    # phala: hicache async ack sync
+    # Pipeline the per-step HiCache ready-count sync (L2 and L3 queues) one step
+    # late (mem_cache/hicache_async_ack_sync.py); unsupported modes stay sync.
+    SGLANG_ENABLE_HICACHE_ASYNC_ACK_SYNC = EnvBool(False)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

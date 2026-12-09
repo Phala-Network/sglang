@@ -177,10 +177,11 @@ def test_actual_k3_tool_path_preserves_length_siblings():
     compiled = xgr.GrammarCompiler(
         xgr.TokenizerInfo(["x", "EOS"], stop_token_ids=1)
     ).compile_structural_tag(tag)
+    # At most 3 characters cannot hold the close marker: raw K3.1 strings.
     for value in ["", "a", "ab", "abc", "abcd", "你好", "éé"]:
         wire = (
-            '[<|open|>argument key="value" type="json-string"<|sep|>'
-            + json.dumps(value, ensure_ascii=False)
+            '[<|open|>argument key="value" type="string"<|sep|>'
+            + value
             + "<|close|>argument<|sep|>]"
         )
         matcher = xgr.GrammarMatcher(compiled)
@@ -189,7 +190,8 @@ def test_actual_k3_tool_path_preserves_length_siblings():
         )
     matcher = xgr.GrammarMatcher(compiled)
     assert not matcher.accept_string(
-        '[<|open|>argument key="value" type="string"<|sep|>ab<|close|>argument<|sep|>]'
+        '[<|open|>argument key="value" type="json-string"<|sep|>"ab"'
+        "<|close|>argument<|sep|>]"
     )
 
 

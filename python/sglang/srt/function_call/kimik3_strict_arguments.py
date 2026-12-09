@@ -1,27 +1,38 @@
-"""Strict Kimi-K3 tool arguments: an exact grammar or a typed refusal.
+"""Strict Kimi-K3 tool arguments: a grammar that never widens, or a refusal.
 
 ``kimik3_structural_tag._tool_arguments_format`` hands strict tools here. The
 parameters are bound first (references, resources and dialects; see
-``json_schema_resources``), then every assertion XGrammar 0.2.9 would drop is
-refused instead of silently widening the tool's language:
+``json_schema_resources``). Arguments follow declaration order, as in the
+upstream grammar:
 
-- ``$ref`` with assertion siblings, and root keywords other than ``type``,
-  ``properties``, ``required`` and ``additionalProperties``. Presence counts,
-  dependencies and root logic (``minProperties``, ``maxProperties``,
-  ``dependentRequired``, ``if``/``then``, ``oneOf``, ``not``) need native
-  unordered constraints that XGrammar 0.2.9 lacks; only their trivially true
-  forms are accepted.
-- string values combining ``pattern``/``format`` with ``minLength``/
-  ``maxLength`` (as ``response_format`` refuses them).
+- The root's presence logic (``required``, ``minProperties``/
+  ``maxProperties`` on closed objects, ``dependentRequired``, and
+  ``allOf``/``anyOf``/``oneOf``/``not``/``if``-``then``-``else`` over them)
+  is lowered to a union of ordered argument sequences: each key is required,
+  absent or optional. XGrammar 0.2.9 has no unordered sequence; the union is
+  capped (_PRESENCE_* limits) and refused beyond the caps. A root
+  ``anyOf``/``oneOf`` of object schemas becomes a union of their grammars
+  (``oneOf`` branches must be provably disjoint).
+- Each argument value compiles as its own pruned document, lowered and
+  validated by ``json_schema_applicators.validate_k3_value_schema``: logic
+  XGrammar compiles loosely is lowered or refused, and values combining
+  ``pattern``/``format`` with ``minLength``/``maxLength`` are refused.
 
-Values keep their own XTML wire type, except that a constrained string is a
-JSON string (``type="json-string"``): raw XTML text cannot carry a schema-bound
-value safely. A free-text string may use either form.
+Strings keep the K3.1 wire type ``type="string"`` (raw text, the only string
+form the checkpoint's encoder writes). A free-text string may also be a JSON
+string (``type="json-string"``), which can carry the argument close marker;
+raw text ends at it. A constrained string is raw only: XGrammar 0.2.9's
+constrained JSON strings take no escapes. Its raw language can still contain
+the close marker (e.g. ``minLength`` alone), which the detector would split
+on: a known gap.
+
+What this guarantees: no value or presence logic that XGrammar 0.2.9 would
+silently widen. XGrammar's own narrowings remain (declaration order, closed
+objects that declare properties, full-match ``pattern``).
 """
 
-from typing import Any, Dict, Iterable, List, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
-from jsonschema.validators import validator_for
 from xgrammar.structural_tag import (
     AnyTextFormat,
     ConstStringFormat,
@@ -35,7 +46,20 @@ from xgrammar.structural_tag import (
     TagFormat,
 )
 
-from sglang.srt.constrained.json_schema_intersections import _SCHEMA_METADATA_KEYWORDS
+from sglang.srt.constrained.json_schema_applicators import (
+    ASSERTION_KEYWORDS,
+    EmptyJSONSchemaLanguage,
+    _type_set,
+    _Unsatisfiable,
+    disjoint_schemas,
+    finite_domain,
+    merge_schemas,
+    validate_k3_value_schema,
+)
+from sglang.srt.constrained.json_schema_intersections import (
+    _SCHEMA_METADATA_KEYWORDS,
+    _matches_json_type,
+)
 from sglang.srt.constrained.json_schema_resources import (
     normalize_json_schema_resources,
 )
@@ -50,22 +74,31 @@ from sglang.srt.function_call.kimik3_format import ARGUMENT_CLOSE
 
 Schema = Union[bool, Dict[str, Any]]
 
-_ROOT_KEYWORDS = _SCHEMA_METADATA_KEYWORDS | {
-    "additionalProperties",
-    "properties",
-    "required",
-    "type",
-}
 _ROOT_REF = "__k3_root"
-_STRING_SHAPE_KEYWORDS = k3._STRING_KEYWORDS | {
-    "$ref",
-    "allOf",
-    "anyOf",
-    "const",
-    "enum",
-    "not",
-    "oneOf",
-}
+_SHAPE_KEYWORDS = frozenset({"additionalProperties", "properties", "type"})
+_PRESENCE_KEYWORDS = frozenset(
+    {
+        "allOf",
+        "anyOf",
+        "dependentRequired",
+        "else",
+        "if",
+        "maxProperties",
+        "minProperties",
+        "not",
+        "oneOf",
+        "required",
+        "then",
+        "type",
+    }
+)
+_PRESENCE_BRANCH_LIMIT = 64
+_PRESENCE_PREFIX_LIMIT = 256
+_PRESENCE_TERM_LIMIT = 1024
+_PRESENCE_KEY_LIMIT = 128
+_PRESENCE_BUILD_LIMIT = 8192
+_UNION_BRANCH_LIMIT = 8
+_UNION_PROPERTY_LIMIT = 512
 _KEY_FORBIDDEN_CHARS = r'"& \t\r\n\f\v=<>'
 
 
@@ -100,236 +133,691 @@ def _bind_root(parameters: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _dereference(schema: Schema, root: Dict[str, Any]) -> Schema:
+    seen = set()
     while isinstance(schema, dict) and "$ref" in schema:
+        if schema["$ref"] in seen:
+            _refuse("invalid_tool_parameters", "a reference cycle")
+        seen.add(schema["$ref"])
         schema = k3._resolve_local_ref(schema["$ref"], root)
+        if schema is None:
+            _refuse("invalid_tool_parameters", "an unresolved reference")
     return schema
 
 
-def _object_root(root: Dict[str, Any]) -> Dict[str, Any]:
-    """Follow references and exact single-branch ``allOf`` wrappers."""
-    schema = _dereference(root, root)
-    while isinstance(schema, dict) and "allOf" in schema:
-        branches = schema["allOf"]
-        assertions = set(schema).difference(_SCHEMA_METADATA_KEYWORDS, {"allOf"})
-        object_only = assertions == {"type"} and schema["type"] == "object"
-        if not isinstance(branches, list) or len(branches) != 1:
-            break
-        if assertions and not object_only:
-            break
-        branch = _dereference(branches[0], root)
-        if object_only:
-            if "object" not in k3._schema_types(branch, root):
-                _refuse("empty_tool_arguments", "the schema accepts no values")
-            if isinstance(branch, dict):
-                branch = dict(branch, type="object")
-        schema = branch
+# --- Presence logic --------------------------------------------------------
+#
+# Formulas over "key is present" are hashable tuples:
+#   (True,) / (False,)       constants
+#   ("var", key)
+#   ("not", f)
+#   ("and", fs) / ("or", fs) / ("one", fs)   fs: tuple; "one" is exactly one
+#   ("count", keys, low, high)               low <= present among keys <= high
+_TRUE = (True,)
+_FALSE = (False,)
+
+
+def _negate(formula):
+    if formula in (_TRUE, _FALSE):
+        return _FALSE if formula == _TRUE else _TRUE
+    if formula[0] == "not":
+        return formula[1]
+    return ("not", formula)
+
+
+def _conjoin(formulas):
+    parts: Dict[Any, None] = {}
+    for formula in formulas:
+        if formula == _FALSE:
+            return _FALSE
+        if formula == _TRUE:
+            continue
+        for part in formula[1] if formula[0] == "and" else (formula,):
+            parts[part] = None
+    if not parts:
+        return _TRUE
+    return next(iter(parts)) if len(parts) == 1 else ("and", tuple(parts))
+
+
+def _disjoin(formulas):
+    parts: Dict[Any, None] = {}
+    for formula in formulas:
+        if formula == _TRUE:
+            return _TRUE
+        if formula == _FALSE:
+            continue
+        for part in formula[1] if formula[0] == "or" else (formula,):
+            parts[part] = None
+    if not parts:
+        return _FALSE
+    return next(iter(parts)) if len(parts) == 1 else ("or", tuple(parts))
+
+
+def _exactly_one(formulas):
+    holding = sum(1 for formula in formulas if formula == _TRUE)
+    if holding > 1:
+        return _FALSE
+    rest = [formula for formula in formulas if formula not in (_TRUE, _FALSE)]
+    if holding == 1:
+        return _conjoin([_negate(formula) for formula in rest])
+    if not rest:
+        return _FALSE
+    return rest[0] if len(rest) == 1 else ("one", tuple(rest))
+
+
+def _count(keys, low, high):
+    low = max(low, 0)
+    if (high is not None and high < 0) or low > len(keys):
+        return _FALSE
+    if low == 0 and (high is None or high >= len(keys)):
+        return _TRUE
+    return ("count", tuple(keys), low, high)
+
+
+def _assign(formula, key, present, memo):
+    cached = memo.get((formula, key, present))
+    if cached is not None:
+        return cached
+    tag = formula[0]
+    if tag in (True, False):
+        result = formula
+    elif tag == "var":
+        result = formula if formula[1] != key else (_TRUE if present else _FALSE)
+    elif tag == "not":
+        result = _negate(_assign(formula[1], key, present, memo))
+    elif tag in ("and", "or", "one"):
+        parts = [_assign(part, key, present, memo) for part in formula[1]]
+        result = {"and": _conjoin, "or": _disjoin, "one": _exactly_one}[tag](parts)
+    else:
+        _, keys, low, high = formula
+        if key in keys:
+            keys = tuple(name for name in keys if name != key)
+            if present:
+                low, high = low - 1, None if high is None else high - 1
+        result = _count(keys, low, high)
+    memo[(formula, key, present)] = result
+    return result
+
+
+def _assign_present(formula, present: frozenset, memo):
+    """``formula`` with every key in ``present`` present, in one pass."""
+    cached = memo.get(id(formula))
+    if cached is not None:
+        return cached[1]
+    tag = formula[0]
+    if tag in (True, False):
+        result = formula
+    elif tag == "var":
+        result = _TRUE if formula[1] in present else formula
+    elif tag == "not":
+        result = _negate(_assign_present(formula[1], present, memo))
+    elif tag in ("and", "or", "one"):
+        parts = [_assign_present(part, present, memo) for part in formula[1]]
+        result = {"and": _conjoin, "or": _disjoin, "one": _exactly_one}[tag](parts)
+    else:
+        _, keys, low, high = formula
+        hits = sum(1 for key in keys if key in present)
+        result = _count(
+            tuple(key for key in keys if key not in present),
+            low - hits,
+            None if high is None else high - hits,
+        )
+    memo[id(formula)] = (formula, result)
+    return result
+
+
+def _formula_keys(formula, limit: int) -> frozenset:
+    """Keys ``formula`` mentions; refuses past ``limit`` nodes (iterative)."""
+    keys = set()
+    nodes = 0
+    stack = [formula]
+    while stack:
+        node = stack.pop()
+        nodes += 1 + (len(node[1]) if node[0] == "count" else 0)
+        if nodes > limit:
+            _refuse(
+                "unordered_constraints_unsupported",
+                f"presence logic larger than {limit} terms",
+            )
+        tag = node[0]
+        if tag == "var":
+            keys.add(node[1])
+        elif tag == "count":
+            keys.update(node[1])
+        elif tag == "not":
+            stack.append(node[1])
+        elif tag in ("and", "or", "one"):
+            stack.extend(node[1])
+    return frozenset(keys)
+
+
+class _Context:
+    """The object a presence formula ranges over."""
+
+    def __init__(self, declared: List[str], closed: bool, forced: Iterable[str]):
+        self.declared = declared
+        self.closed = closed
+        self.forced = set(forced)
+        # Terms built so far: shared subschemas are rebuilt per use, so this
+        # bounds both the formula and the work (no exponential blow-up).
+        self.terms = 0
+
+    def spend(self, terms: int):
+        self.terms += terms
+        if self.terms > _PRESENCE_BUILD_LIMIT:
+            _refuse(
+                "unordered_constraints_unsupported",
+                f"presence logic larger than {_PRESENCE_BUILD_LIMIT} terms",
+            )
+
+    def var(self, key):
+        if key in self.declared:
+            return ("var", key)
+        if self.closed:
+            return _FALSE
+        _refuse(
+            "unordered_constraints_unsupported",
+            "presence of an undeclared parameter",
+        )
+
+    def count(self, low, high):
+        if self.closed:
+            return _count(self.declared, low, high)
+        # Undeclared keys are additional properties, which have no count.
+        if high is None and low <= len(self.forced):
+            return _TRUE
+        _refuse(
+            "unordered_constraints_unsupported",
+            "property counts on an object open to additional parameters",
+        )
+
+
+class _NotPresence(Exception):
+    pass
+
+
+def _presence(schema: Schema, root, context: _Context, depth: int = 0):
+    """The presence formula ``schema`` asserts about the arguments object."""
+    if depth > 32:
+        _refuse("schema_resource_limit", "presence logic nests too deeply")
+    schema = _dereference(schema, root)
     if schema is True:
-        return {}
+        return _TRUE
+    if schema is False:
+        return _FALSE
+    if not isinstance(schema, dict):
+        _refuse("invalid_tool_parameters", "a schema must be an object")
+    keys = set(schema).intersection(ASSERTION_KEYWORDS)
+    if keys - _PRESENCE_KEYWORDS:
+        raise _NotPresence
+    parts = []
+    if "type" in schema:
+        kinds = _type_set(schema["type"])
+        if kinds is None:
+            _refuse("invalid_tool_parameters", "an invalid type")
+        if "object" not in kinds:
+            return _FALSE
+    required = schema.get("required", [])
+    if not isinstance(required, list) or not all(
+        isinstance(name, str) for name in required
+    ):
+        _refuse("invalid_tool_parameters", "required must be a string list")
+    context.spend(1 + len(required))
+    parts.extend(context.var(name) for name in required)
+    dependencies = schema.get("dependentRequired", {})
+    if not isinstance(dependencies, dict):
+        _refuse("invalid_tool_parameters", "dependentRequired must be an object")
+    for name, targets in dependencies.items():
+        if not isinstance(targets, list) or not all(
+            isinstance(target, str) for target in targets
+        ):
+            _refuse("invalid_tool_parameters", "dependentRequired must list names")
+        context.spend(3 + len(targets))
+        parts.append(
+            _disjoin(
+                [
+                    _negate(context.var(name)),
+                    _conjoin([context.var(target) for target in targets]),
+                ]
+            )
+        )
+    low, high = schema.get("minProperties", 0), schema.get("maxProperties")
+    for bound in (low, high):
+        if bound is not None and (type(bound) is not int or bound < 0):
+            _refuse("invalid_tool_parameters", "property counts must be integers")
+    if low or high is not None:
+        parts.append(context.count(low, high))
+    if "not" in schema:
+        parts.append(_negate(_presence(schema["not"], root, context, depth + 1)))
+    for keyword, combine in (
+        ("allOf", _conjoin),
+        ("anyOf", _disjoin),
+        ("oneOf", _exactly_one),
+    ):
+        if keyword in schema:
+            branches = schema[keyword]
+            if not isinstance(branches, list) or not branches:
+                _refuse("invalid_tool_parameters", f"{keyword} must list schemas")
+            parts.append(
+                combine(
+                    [_presence(branch, root, context, depth + 1) for branch in branches]
+                )
+            )
+    if "if" in schema:
+        condition = _presence(schema["if"], root, context, depth + 1)
+        then = _presence(schema.get("then", True), root, context, depth + 1)
+        otherwise = _presence(schema.get("else", True), root, context, depth + 1)
+        parts.append(
+            _disjoin(
+                [_conjoin([condition, then]), _conjoin([_negate(condition), otherwise])]
+            )
+        )
+    return _conjoin(parts)
+
+
+def _presence_cubes(formula, keys: List[str], possible: Dict[str, bool]):
+    """Ordered cubes covering exactly the assignments satisfying ``formula``.
+
+    ``keys`` are the keys ``formula`` mentions, in declaration order. A cube
+    gives each "R" (present), "A" (absent) or "O" (either): a forward sweep
+    over the keys keeps, for each residual formula, the prefixes leading to
+    it, and merges prefixes that differ only in the last key. Bounded by
+    _PRESENCE_PREFIX_LIMIT live prefixes and _PRESENCE_BRANCH_LIMIT cubes.
+    """
+    memo: Dict[Any, Any] = {}
+    key_memo: Dict[Any, frozenset] = {}
+
+    def mentions(residual, key):
+        known = key_memo.get(residual)
+        if known is None:
+            known = key_memo[residual] = _formula_keys(residual, _PRESENCE_TERM_LIMIT)
+        return key in known
+
+    states: Dict[Any, set] = {formula: {()}}
+    for key in keys:
+        following: Dict[Any, set] = {}
+        for residual, prefixes in states.items():
+            if not mentions(residual, key):
+                state = "O" if possible[key] else "A"
+                following.setdefault(residual, set()).update(
+                    prefix + (state,) for prefix in prefixes
+                )
+                continue
+            if possible[key]:
+                present = _assign(residual, key, True, memo)
+                if present != _FALSE:
+                    following.setdefault(present, set()).update(
+                        prefix + ("R",) for prefix in prefixes
+                    )
+            absent = _assign(residual, key, False, memo)
+            if absent != _FALSE:
+                following.setdefault(absent, set()).update(
+                    prefix + ("A",) for prefix in prefixes
+                )
+        for residual, prefixes in following.items():
+            both = {
+                prefix[:-1]
+                for prefix in prefixes
+                if prefix[-1] == "R" and prefix[:-1] + ("A",) in prefixes
+            }
+            if both:
+                prefixes.difference_update(
+                    prefix + (state,) for prefix in both for state in "RA"
+                )
+                prefixes.update(prefix + ("O",) for prefix in both)
+        states = following
+        if sum(len(prefixes) for prefixes in states.values()) > _PRESENCE_PREFIX_LIMIT:
+            _refuse(
+                "unordered_constraints_unsupported",
+                "presence logic exceeds the grammar size limit",
+            )
+    for residual in states:
+        if residual not in (_TRUE, _FALSE):  # pragma: no cover - all assigned
+            raise AssertionError("unresolved presence formula")
+    cubes = sorted(states.get(_TRUE, ()), reverse=True)
+    if len(cubes) > _PRESENCE_BRANCH_LIMIT:
+        _refuse(
+            "unordered_constraints_unsupported",
+            f"presence logic needs more than {_PRESENCE_BRANCH_LIMIT} ordered branches",
+        )
+    return cubes
+
+
+# --- Root object ------------------------------------------------------------
+
+
+def _split_root(schema: Schema, root, depth: int = 0):
+    """(shape, presence schemas) of an arguments object schema.
+
+    The shape holds ``type``, ``properties`` and ``additionalProperties``;
+    everything else must be presence logic. ``allOf`` branches contribute
+    both.
+    """
+    if depth > 32:
+        _refuse("schema_resource_limit", "allOf nests too deeply")
+    schema = _dereference(schema, root)
+    if schema is True:
+        return {}, []
     if schema is False:
         _refuse("empty_tool_arguments", "the schema accepts no values")
-    return schema
-
-
-def _drop_trivial_root_logic(schema: Dict[str, Any], root) -> Dict[str, Any]:
-    """The root without assertions every object satisfies; refuse the rest."""
-    schema = dict(schema)
-    negated = schema.pop("not", False)
-    if negated is not False:
-        types = (
-            negated.get("type", list(k3._JSON_TYPES))
-            if isinstance(negated, dict)
-            else None
-        )
-        types = [types] if isinstance(types, str) else types
-        if (
-            isinstance(negated, dict)
-            and isinstance(types, list)
-            and not set(negated).difference(_SCHEMA_METADATA_KEYWORDS, {"type"})
-        ):
-            if "object" in types:
-                _refuse("empty_tool_arguments", "not excludes every object")
-        elif negated is True:
-            _refuse("empty_tool_arguments", "not:true accepts no object")
-        else:
-            _refuse("unordered_constraints_unsupported", "root not")
-
-    properties = schema.get("properties", {})
-    properties = properties if isinstance(properties, dict) else {}
-    required = schema.get("required", [])
-    closed = schema.get("additionalProperties", True) is False
-    minimum = schema.pop("minProperties", 0)
-    maximum = schema.pop("maxProperties", None)
-    dependencies = schema.pop("dependentRequired", {})
-    for bound in (minimum, maximum):
-        if bound is not None and (type(bound) is not int or bound < 0):
-            _refuse("invalid_schema", "property counts must be nonnegative integers")
-    if (
-        minimum > len(set(required) if isinstance(required, list) else ())
-        or (maximum is not None and not (closed and maximum >= len(properties)))
-        or dependencies != {}
-    ):
-        _refuse(
-            "unordered_constraints_unsupported",
-            "property counts and dependencies need native unordered constraints",
-        )
-    unsupported = set(schema).difference(_ROOT_KEYWORDS)
-    if unsupported:
-        _refuse(
-            (
-                "unordered_constraints_unsupported"
-                if unsupported & {"if", "then", "else", "oneOf", "anyOf"}
-                else "unsupported_tool_root_keyword"
-            ),
-            "unsupported root schema keywords",
-        )
-    if "object" not in k3._schema_types(schema, root):
-        _refuse("invalid_tool_parameters", "parameters must be an object schema")
-    return schema
-
-
-def _string_domain(schema: Schema, root) -> set | None:
-    """The finite set of strings ``schema`` is limited to, if it says so."""
-    schema = _dereference(schema, root)
     if not isinstance(schema, dict):
-        return None
-    if "const" in schema:
-        values = [schema["const"]]
-    elif isinstance(schema.get("enum"), list) and schema["enum"]:
-        values = schema["enum"]
-    else:
-        return None
-    return set(values) if all(isinstance(value, str) for value in values) else None
+        _refuse("invalid_tool_parameters", "parameters must be an object schema")
+    shape = {key: schema[key] for key in _SHAPE_KEYWORDS if key in schema}
+    presence = {
+        key: value
+        for key, value in schema.items()
+        if key in ASSERTION_KEYWORDS and key not in _SHAPE_KEYWORDS
+    }
+    unsupported = set(presence) - _PRESENCE_KEYWORDS
+    if unsupported:
+        _refuse("unsupported_tool_root_keyword", "unsupported root schema keywords")
+    schemas = []
+    branches = presence.pop("allOf", None)
+    if branches is not None:
+        if not isinstance(branches, list) or not branches:
+            _refuse("invalid_tool_parameters", "allOf must list schemas")
+        for branch in branches:
+            branch_shape, branch_presence = _split_root(branch, root, depth + 1)
+            try:
+                merged = merge_schemas(shape, branch_shape)
+            except _Unsatisfiable:
+                _refuse("empty_tool_arguments", "the schema accepts no values")
+            if merged is None:
+                _refuse(
+                    "unsupported_all_of",
+                    "allOf branches declare parameters differently",
+                )
+            shape = merged
+            schemas.extend(branch_presence)
+    if presence:
+        schemas.append(presence)
+    return shape, schemas
 
 
-def _discriminated_union(schema: Dict[str, Any], root) -> Format:
-    """Closed object branches told apart by one required string discriminator.
-
-    Branch languages are disjoint, so their union is exactly ``oneOf``.
-    """
-    branches = schema["oneOf"]
+def _union_branches(schema: Dict[str, Any], root):
+    """A root anyOf/oneOf whose branches are themselves object schemas."""
+    keyword = "oneOf" if "oneOf" in schema else "anyOf"
+    branches = schema[keyword]
     if not isinstance(branches, list) or not branches:
-        _refuse("invalid_schema", "oneOf must have branches")
-    if len(branches) > 8:
-        _refuse("root_branch_resource_limit", "at most 8 oneOf branches")
+        _refuse("invalid_tool_parameters", f"{keyword} must list schemas")
+    if len(branches) > _UNION_BRANCH_LIMIT:
+        _refuse(
+            "root_branch_resource_limit",
+            f"at most {_UNION_BRANCH_LIMIT} root branches",
+        )
+    parent = {
+        key: value
+        for key, value in schema.items()
+        if key in ASSERTION_KEYWORDS and key != keyword
+    }
+    if set(parent) - {"type"} or "object" not in (
+        _type_set(parent.get("type", "object")) or ()
+    ):
+        _refuse("unsupported_tool_root_keyword", f"{keyword} with parent assertions")
     branches = [_dereference(branch, root) for branch in branches]
-    if not all(
-        isinstance(branch, dict)
-        and branch.get("type") == "object"
-        and branch.get("additionalProperties") is False
-        for branch in branches
+    if (
+        sum(
+            len(branch.get("properties", {}))
+            for branch in branches
+            if isinstance(branch, dict)
+        )
+        > _UNION_PROPERTY_LIMIT
     ):
         _refuse(
-            "unordered_constraints_unsupported",
-            "oneOf branches must be closed objects",
+            "root_branch_resource_limit",
+            f"at most {_UNION_PROPERTY_LIMIT} branch properties",
         )
-    assertions = set(schema).difference(_SCHEMA_METADATA_KEYWORDS, {"oneOf"})
-    if assertions and not (assertions == {"type"} and schema["type"] == "object"):
-        _refuse("unsupported_tool_root_keyword", "oneOf with parent assertions")
-    if sum(len(branch.get("properties", {})) for branch in branches) > 512:
-        _refuse("root_branch_resource_limit", "at most 512 branch properties")
-    viable = []
+    if keyword == "oneOf":
+        for index, left in enumerate(branches):
+            for right in branches[index + 1 :]:
+                if not disjoint_schemas(left, right, root, closed_objects=False):
+                    _refuse(
+                        "unordered_constraints_unsupported",
+                        "oneOf branches that are not provably disjoint",
+                    )
+    formats = []
     for branch in branches:
         try:
-            viable.append((branch, _object_format(branch, root)))
+            formats.append(_object_format(branch, root, allow_union=False))
         except UnsupportedJSONSchemaFeature as e:
             if e.reason_code != "empty_tool_arguments":
                 raise
-    if not viable:
-        _refuse("empty_tool_arguments", "no oneOf branch accepts a value")
-    if len(viable) == 1:
-        return viable[0][1]
-    common = set.intersection(
-        *(
-            set(branch.get("required", [])) & set(branch.get("properties", {}))
-            for branch, _ in viable
-        )
-    )
-    for key in sorted(common):
-        seen: set = set()
-        for branch, _ in viable:
-            domain = _string_domain(branch["properties"][key], root)
-            if domain is None or seen & domain:
-                break
-            seen |= domain
-        else:
-            return OrFormat(elements=[format for _, format in viable])
-    _refuse(
-        "unordered_constraints_unsupported",
-        "oneOf needs a common required disjoint string discriminator",
-    )
+    if not formats:
+        _refuse("empty_tool_arguments", "no root branch accepts a value")
+    return formats[0] if len(formats) == 1 else OrFormat(elements=formats)
 
 
-def _is_free_text(schema: Schema) -> bool:
-    return schema is True or not _STRING_SHAPE_KEYWORDS.intersection(schema)
+def _object_format(schema: Schema, root, allow_union: bool = True) -> Format:
+    schema = _dereference(schema, root)
+    if (
+        allow_union
+        and isinstance(schema, dict)
+        and ("anyOf" in schema or "oneOf" in schema)
+    ):
+        try:
+            context = _Context([], True, ())
+            for keyword in ("anyOf", "oneOf"):
+                for branch in schema.get(keyword, ()):
+                    _presence(branch, root, context)
+        except _NotPresence:
+            return _union_branches(schema, root)
+        except UnsupportedJSONSchemaFeature:
+            pass
+    shape, presence_schemas = _split_root(schema, root)
+    if "object" not in (_type_set(shape.get("type", "object")) or ()):
+        _refuse("invalid_tool_parameters", "parameters must be an object schema")
+    properties = shape.get("properties", {})
+    if not isinstance(properties, dict) or not all(
+        isinstance(value, (bool, dict)) for value in properties.values()
+    ):
+        _refuse("invalid_tool_parameters", "properties must map names to schemas")
+    additional = shape.get("additionalProperties", True)
+    if not isinstance(additional, (bool, dict)):
+        _refuse("invalid_tool_parameters", "additionalProperties must be a schema")
 
-
-def _filter_finite_domains(document: Dict[str, Any]) -> bool:
-    """Drop ``enum``/``const`` values their sibling assertions reject.
-
-    XGrammar 0.2.9 compiles a finite domain alone and ignores everything next
-    to it (even ``type``). Returns False if the whole document accepts nothing.
-    """
-    definitions = {
-        key: document[key] for key in ("$defs", "$schema") if key in document
+    keys = list(properties)
+    arguments = {
+        key: _known_argument_format(key, properties[key], root) for key in keys
     }
-    for node, pointer in _iter_subschemas(document):
-        if "const" in node:
-            key, values = "const", [node["const"]]
-        elif isinstance(node.get("enum"), list):
-            key, values = "enum", node["enum"]
-        else:
-            continue
-        rest = {
-            name: value
-            for name, value in node.items()
-            if name != key and name not in _SCHEMA_METADATA_KEYWORDS
+    additional_format = (
+        None
+        if additional is False
+        else _additional_argument_format(additional, root, properties)
+    )
+    closed = additional_format is None
+    forced = [
+        name
+        for presence in presence_schemas
+        if isinstance(presence.get("required"), list)
+        for name in presence["required"]
+    ]
+    context = _Context(keys, closed, forced)
+    try:
+        formula = _conjoin(
+            [_presence(presence, root, context) for presence in presence_schemas]
+        )
+    except _NotPresence:
+        _refuse(
+            "unordered_constraints_unsupported",
+            "root logic over parameter values",
+        )
+    possible = {key: arguments[key] is not None for key in keys}
+    # Top-level required keys are fixed; only the rest of the logic expands.
+    parts = formula[1] if formula[0] == "and" else (formula,)
+    fixed = {part[1] for part in parts if part[0] == "var"}
+    rest = _conjoin([part for part in parts if part[0] != "var"])
+    if any(not possible[key] for key in fixed):
+        _refuse("empty_tool_arguments", "a required parameter accepts no values")
+    rest = _assign_present(rest, frozenset(fixed), {})
+    involved = _formula_keys(rest, _PRESENCE_TERM_LIMIT)
+    if len(involved) > _PRESENCE_KEY_LIMIT:
+        _refuse(
+            "unordered_constraints_unsupported",
+            f"presence logic over more than {_PRESENCE_KEY_LIMIT} parameters",
+        )
+    involved_keys = [key for key in keys if key in involved]
+    cubes = _presence_cubes(rest, involved_keys, possible)
+    if not cubes:
+        _refuse("empty_tool_arguments", "no set of parameters satisfies the schema")
+    tail = [] if additional_format is None else [StarFormat(content=additional_format)]
+    sequences = []
+    for cube in cubes:
+        states = dict(zip(involved_keys, cube))
+        elements: List[Format] = []
+        for key in keys:
+            state = (
+                "R" if key in fixed else states.get(key, "O" if possible[key] else "A")
+            )
+            if state == "R":
+                elements.append(arguments[key])
+            elif state == "O":
+                elements.append(OptionalFormat(content=arguments[key]))
+        elements.extend(tail)
+        sequences.append(
+            SequenceFormat(elements=elements)
+            if elements
+            else ConstStringFormat(value="")
+        )
+    return sequences[0] if len(sequences) == 1 else OrFormat(elements=sequences)
+
+
+# --- Argument values ----------------------------------------------------------
+
+
+def _value_types(schema: Schema, root, depth: int = 0) -> set:
+    """Every JSON type an instance of ``schema`` can have (number covers integer)."""
+    if depth > 64:
+        return set(k3._JSON_TYPES)
+    if isinstance(schema, dict) and "$ref" in schema:
+        schema = _dereference(schema, root)
+    if schema is False:
+        return set()
+    if schema is True:
+        return set(k3._JSON_TYPES)
+    kinds = _type_set(schema.get("type", list(k3._JSON_TYPES))) or set(k3._JSON_TYPES)
+    domain = finite_domain(schema)
+    if domain is not None:
+        kinds = {
+            kind for kind in kinds if any(_matches_json_type(v, kind) for v in domain)
         }
-        if not rest:
-            continue
-        rest.update(definitions)
-        validator = validator_for(rest)(rest)
-        kept = [value for value in values if validator.is_valid(value)]
-        if kept:
-            if key == "enum":
-                node["enum"] = kept
-            continue
-        if pointer == "#":
+    for keyword in ("anyOf", "oneOf"):
+        if isinstance(schema.get(keyword), list):
+            kinds &= set().union(
+                *(_value_types(branch, root, depth + 1) for branch in schema[keyword])
+            )
+    if isinstance(schema.get("allOf"), list):
+        for branch in schema["allOf"]:
+            kinds &= _value_types(branch, root, depth + 1)
+    return kinds
+
+
+def _restrict(schema: Schema, json_type: str, root) -> Schema:
+    """``schema`` limited to instances of ``json_type`` (number covers integer)."""
+    if isinstance(schema, dict) and "$ref" in schema:
+        schema = _dereference(schema, root)
+    if schema is False:
+        return False
+    if schema is True:
+        return {"type": json_type}
+    result = dict(schema)
+    kinds = _type_set(result.get("type", list(k3._JSON_TYPES)))
+    if kinds is None or json_type not in kinds:
+        if not (json_type == "number" and kinds and "integer" in kinds):
             return False
-        _refuse("unsatisfiable_value_domain", "a value schema accepts no values")
-    return True
+        result["type"] = "integer"
+    else:
+        result["type"] = json_type
+    domain = finite_domain(result)
+    if domain is not None:
+        kept = [value for value in domain if _matches_json_type(value, json_type)]
+        if not kept:
+            return False
+        if "enum" in result:
+            result["enum"] = kept
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        branches = result.get(keyword)
+        if not isinstance(branches, list):
+            continue
+        restricted = [_restrict(branch, json_type, root) for branch in branches]
+        if keyword == "allOf":
+            if any(branch is False for branch in restricted):
+                return False
+        else:
+            restricted = [branch for branch in restricted if branch is not False]
+            if not restricted:
+                return False
+        result[keyword] = restricted
+    return result
+
+
+def _is_free_text(schema: Dict[str, Any]) -> bool:
+    return not set(schema).intersection(ASSERTION_KEYWORDS) - {"type"}
+
+
+def _value_document(schema: Schema, root: Dict[str, Any]) -> Schema:
+    if not isinstance(schema, dict):
+        return schema
+    document = dict(schema)
+    for key in ("$defs", "$schema"):
+        if key in root:
+            document[key] = root[key]
+    return document
+
+
+def _validated(document: Schema) -> Optional[Schema]:
+    """The document validated for XGrammar, or None if it accepts nothing."""
+    if document is False:
+        return None
+    if document is True:
+        return {}
+    document = normalize_json_schema_resources(document)
+    for node, _ in _iter_subschemas(document):
+        if _can_describe_string(node) and len(_string_constraint_groups(node)) > 1:
+            _refuse(
+                "combined_string_constraints",
+                "XGrammar cannot enforce pattern/format together with "
+                "minLength/maxLength",
+            )
+    try:
+        return validate_k3_value_schema(document)
+    except EmptyJSONSchemaLanguage:
+        return None
 
 
 def _value_variants(schema: Schema, root: Dict[str, Any]) -> List[Tuple[str, Format]]:
     """(wire type, value format) for each JSON type ``schema`` admits."""
+    document = _validated(_value_document(schema, root))
+    if document is None:
+        return []
     variants = []
-    for json_type in k3._schema_types(schema, root):
-        restricted = k3._restrict_schema_type(schema, json_type, root)
-        if restricted is False:
+    for json_type in k3._JSON_TYPES:
+        if json_type not in _value_types(document, document):
             continue
-        # One document per value: only the definitions it reaches, renamed.
-        if isinstance(restricted, dict) and "$schema" in root:
-            restricted = {"$schema": root["$schema"], **restricted}
-        restricted = normalize_json_schema_resources(restricted)
-        if isinstance(restricted, dict) and not _filter_finite_domains(restricted):
+        if json_type == "integer" and "number" in _value_types(document, document):
+            continue  # The number variant covers integers.
+        restricted = _restrict(document, json_type, document)
+        if isinstance(restricted, dict) and "$defs" in document:
+            restricted["$defs"] = document["$defs"]
+        restricted = _validated(restricted)
+        if restricted is None:
             continue
-        for node, _ in _iter_subschemas(restricted):
-            if _can_describe_string(node) and len(_string_constraint_groups(node)) > 1:
-                _refuse(
-                    "combined_string_constraints",
-                    "XGrammar cannot enforce pattern/format together with "
-                    "minLength/maxLength",
-                )
         if json_type == "string":
             if _is_free_text(restricted):
                 # Raw XTML text ends at the argument close marker; the JSON
                 # string form can still carry any value, including the marker.
                 variants.append(("string", AnyTextFormat()))
-            variants.append(
-                ("json-string", JSONSchemaFormat(json_schema=restricted, style="json"))
-            )
+                variants.append(
+                    (
+                        "json-string",
+                        JSONSchemaFormat(json_schema=restricted, style="json"),
+                    )
+                )
+            else:
+                # XGrammar's constrained JSON strings take no escapes, so a
+                # constrained string is raw K3.1 text (upstream's qwen_xml).
+                variants.append(("string", k3._value_format(restricted, "string")))
             continue
         value_format = k3._value_format(restricted, json_type)
-        definitions = isinstance(restricted, dict) and restricted.get("$defs")
+        definitions = restricted.get("$defs")
         if definitions and "$defs" not in value_format.json_schema:
             # The negative-integer split wraps the schema in anyOf.
             value_format.json_schema["$defs"] = definitions
@@ -429,54 +917,6 @@ def _additional_argument_format(schema: Schema, root, declared) -> Format | None
     )
 
 
-def _object_format(schema: Dict[str, Any], root) -> Format:
-    schema = _drop_trivial_root_logic(schema, root)
-    properties = schema.get("properties", {})
-    required = schema.get("required", [])
-    if not isinstance(properties, dict) or not all(
-        isinstance(value, (bool, dict)) for value in properties.values()
-    ):
-        _refuse("invalid_tool_parameters", "properties must map names to schemas")
-    if not isinstance(required, list) or not all(
-        isinstance(key, str) for key in required
-    ):
-        _refuse("invalid_tool_parameters", "required must be a string list")
-    if set(required).difference(properties):
-        if schema.get("additionalProperties", True) is False:
-            _refuse("empty_tool_arguments", "a required parameter has no schema")
-        _refuse(
-            "unordered_constraints_unsupported",
-            "a required parameter must be declared in properties",
-        )
-
-    elements: List[Format] = []
-    for key, value in properties.items():
-        argument = _known_argument_format(key, value, root)
-        if argument is None:
-            if key in required:
-                _refuse(
-                    "empty_tool_arguments", "a required parameter accepts no values"
-                )
-            continue
-        elements.append(
-            argument if key in required else OptionalFormat(content=argument)
-        )
-
-    additional = schema.get("additionalProperties", True)
-    if not isinstance(additional, (bool, dict)):
-        _refuse("invalid_tool_parameters", "additionalProperties must be a schema")
-    if additional is not False:
-        argument = _additional_argument_format(additional, root, properties)
-        if argument is not None:
-            elements.append(StarFormat(content=argument))
-    if not elements:
-        return ConstStringFormat(value="")
-    return SequenceFormat(elements=elements)
-
-
 def strict_arguments_format(parameters: Dict[str, Any]) -> Format:
     root = _bind_root(parameters)
-    schema = _object_root(root)
-    if "oneOf" in schema:
-        return _discriminated_union(schema, root)
-    return _object_format(schema, root)
+    return _object_format(root, root)

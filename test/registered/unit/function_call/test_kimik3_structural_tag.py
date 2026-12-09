@@ -85,10 +85,6 @@ def _argument(key, argument_type, value):
     )
 
 
-def _json_string_argument(key, value):
-    return _argument(key, "json-string", json.dumps(value))
-
-
 def _call(name, index, *arguments):
     return (
         f'<|open|>call tool="{name}" index="{index}"<|sep|>'
@@ -139,9 +135,9 @@ def _valid_weather_call(index=1):
     return _call(
         "weather",
         index,
-        _json_string_argument("city", "San Francisco"),
+        _argument("city", "string", "San Francisco"),
         _argument("days", "number", "3"),
-        _json_string_argument("unit", "celsius"),
+        _argument("unit", "string", "celsius"),
         _argument("metadata", "object", '{"source":"forecast"}'),
         _argument("tags", "array", '["coastal","windy"]'),
     )
@@ -157,7 +153,7 @@ def test_strict_schema_accepts_native_xtml_values():
             _call(
                 "weather",
                 1,
-                _json_string_argument("city", "Paris"),
+                _argument("city", "string", "Paris"),
                 _argument("days", "number", "1"),
             )
         ),
@@ -167,9 +163,9 @@ def test_strict_schema_accepts_native_xtml_values():
 @pytest.mark.parametrize(
     "arguments",
     [
-        (_json_string_argument("city", "paris"), _argument("days", "number", "3")),
+        (_argument("city", "string", "paris"), _argument("days", "number", "3")),
         (
-            _json_string_argument("city", "Paris"),
+            _argument("city", "string", "Paris"),
             _argument("days", "number", "11"),
         ),
         (
@@ -177,17 +173,17 @@ def test_strict_schema_accepts_native_xtml_values():
             _argument("days", "number", "3"),
         ),
         (
-            _json_string_argument("city", "Paris"),
+            _argument("city", "string", "Paris"),
             _argument("days", "number", "3"),
-            _json_string_argument("unit", "kelvin"),
+            _argument("unit", "string", "kelvin"),
         ),
         (
-            _json_string_argument("city", "Paris"),
+            _argument("city", "string", "Paris"),
             _argument("days", "number", "3"),
             _argument("tags", "array", "[coastal]"),
         ),
         (
-            _json_string_argument("city", "Paris"),
+            _argument("city", "string", "Paris"),
             _argument("days", "number", "3"),
             _argument("unknown", "string", "value"),
         ),
@@ -260,7 +256,7 @@ def test_auto_allows_plain_response_or_multiple_tool_calls():
         _call(
             "forecast",
             2,
-            _json_string_argument("city", "London"),
+            _argument("city", "string", "London"),
             _argument("days", "number", "2"),
         ),
     )
@@ -277,7 +273,7 @@ def test_named_tool_choice_forces_only_the_selected_tool():
     forecast_call = _call(
         "forecast",
         1,
-        _json_string_argument("city", "London"),
+        _argument("city", "string", "London"),
         _argument("days", "number", "2"),
     )
 
@@ -338,7 +334,7 @@ def test_strict_schema_supports_refs_and_mixed_unions():
             _call(
                 "convert",
                 1,
-                _json_string_argument("mode", "fast"),
+                _argument("mode", "string", "fast"),
                 _argument("value", "number", "2"),
             )
         ),
@@ -349,7 +345,7 @@ def test_strict_schema_supports_refs_and_mixed_unions():
             _call(
                 "convert",
                 1,
-                _json_string_argument("mode", "unsafe"),
+                _argument("mode", "string", "unsafe"),
                 _argument("value", "number", "1"),
             )
         ),
@@ -667,21 +663,16 @@ def test_parallel_tool_calls_false_rejects_second_call(tool_strict_level):
             [_tool(strict=False)], "kimi_k3"
         ).get_structure_constraint("auto", parallel_tool_calls=False)
     assert constraint is not None
-    city = (
-        _json_string_argument
-        if tool_strict_level == ToolStrictLevel.PARAMETER
-        else lambda key, value: _argument(key, "string", value)
-    )
     first = _call(
         "weather",
         165,
-        city("city", "Paris"),
+        _argument("city", "string", "Paris"),
         _argument("days", "number", "3"),
     )
     second = _call(
         "weather",
         166,
-        city("city", "London"),
+        _argument("city", "string", "London"),
         _argument("days", "number", "2"),
     )
 
@@ -722,13 +713,13 @@ def test_parameter_level_constrains_every_parallel_call():
     valid_second = _call(
         "weather",
         49,
-        _json_string_argument("city", "London"),
+        _argument("city", "string", "London"),
         _argument("days", "number", "2"),
     )
     invalid_second = _call(
         "weather",
         49,
-        _json_string_argument("city", "london"),
+        _argument("city", "string", "london"),
         _argument("days", "number", "99"),
     )
 

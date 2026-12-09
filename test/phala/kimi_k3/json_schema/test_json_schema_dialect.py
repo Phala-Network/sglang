@@ -388,8 +388,8 @@ class NativeDialectIntegration(unittest.TestCase):
 
             def wire(value):
                 return (
-                    '<|open|>argument key="v" type="json-string"<|sep|>'
-                    + json.dumps(value)
+                    '<|open|>argument key="v" type="string"<|sep|>'
+                    + value
                     + "<|close|>argument<|sep|>"
                 )
 

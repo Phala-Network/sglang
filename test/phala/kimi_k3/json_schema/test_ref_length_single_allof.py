@@ -324,26 +324,28 @@ def test_actual_tool_path_uses_the_shared_wrapper_reducer(target):
     ).compile_structural_tag(tag)
     oracle = validators.validator_for(schema)(schema)
     for value in ["", "a", "ab", "abc", "abcd", "ABC", "甲乙", 0, 1, 2, None, True]:
-        kind = (
-            "json-string"
-            if isinstance(value, str)
-            else (
+        if isinstance(value, str):
+            # Raw K3.1 text, or a JSON string where raw text cannot carry it.
+            forms = [("string", value), ("json-string", json.dumps(value))]
+        else:
+            kind = (
                 "null"
                 if value is None
                 else "boolean"
                 if isinstance(value, bool)
                 else "number"
             )
-        )
-        wire = (
-            f'[<|open|>argument key="v" type="{kind}"<|sep|>'
-            + json.dumps(value, ensure_ascii=False)
-            + "<|close|>argument<|sep|>]"
-        )
-        matcher = xgr.GrammarMatcher(compiled)
-        assert (
-            matcher.accept_string(wire) and matcher.is_completed()
-        ) == oracle.is_valid({"v": value}), value
+            forms = [(kind, json.dumps(value))]
+        accepted = False
+        for kind, text in forms:
+            matcher = xgr.GrammarMatcher(compiled)
+            wire = (
+                f'[<|open|>argument key="v" type="{kind}"<|sep|>'
+                + text
+                + "<|close|>argument<|sep|>]"
+            )
+            accepted |= matcher.accept_string(wire) and matcher.is_completed()
+        assert accepted == oracle.is_valid({"v": value}), value
 
 
 def test_tool_path_refuses_pattern_with_wrapper_length():

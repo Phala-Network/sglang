@@ -105,25 +105,62 @@ def test_free_text_string_cannot_close_itself_early():
         assert not _token_accepts(tag, _call(*smuggled)), smuggled
 
 
-def test_constrained_strings_are_json_strings():
+def test_constrained_strings_keep_the_raw_k31_wire_type():
+    """K3.1's encoder writes only raw type="string" values (D1)."""
     grammar = _grammar(
         {
             "type": "object",
             "properties": {
                 "mode": {"type": "string", "enum": ["fast", "slow"]},
-                "code": {"type": "string", "pattern": "[A-Z]{3}"},
+                "code": {"type": "string", "pattern": "^[A-Z]{3}$"},
+                "day": {"type": "string", "format": "date"},
+                "tag": {"type": "string", "maxLength": 4},
             },
-            "required": ["mode", "code"],
+            "required": ["mode", "code", "day", "tag"],
             "additionalProperties": False,
         }
     )
-    assert _accepts(grammar, _json_string("mode", "fast"), _json_string("code", "ABC"))
-    assert not _accepts(
-        grammar, _json_string("mode", "medium"), _json_string("code", "ABC")
+
+    def call(mode="fast", code="ABC", day="2024-01-31", tag="t1"):
+        return (
+            _argument("mode", "string", mode),
+            _argument("code", "string", code),
+            _argument("day", "string", day),
+            _argument("tag", "string", tag),
+        )
+
+    assert _accepts(grammar, *call())
+    for bad in (
+        call(mode="medium"),
+        call(code="AB"),
+        call(day="31/01/2024"),
+        call(tag="12345"),
+    ):
+        assert not _accepts(grammar, *bad), bad
+    assert not _accepts(grammar, _json_string("mode", "fast"), *call()[1:]), (
+        "json-string is only for values raw text cannot carry"
     )
-    assert not _accepts(
-        grammar, _argument("mode", "string", "fast"), _json_string("code", "ABC")
-    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"type": "string", "minLength": 1},
+        {"type": "string", "maxLength": 40},
+        {"type": "string", "pattern": "^.+$"},
+        {"type": "string", "format": "email"},
+    ],
+)
+def test_constrained_strings_are_raw_only(value):
+    """XGrammar's constrained JSON strings take no escapes: raw text only.
+
+    Known gap: a raw value whose language contains the close marker (e.g.
+    minLength alone) can still emit it, and the detector splits there.
+    """
+    grammar = _grammar(_single_value(value))
+    sample = "a@b.co" if value.get("format") == "email" else 'a\n"b'
+    assert _accepts(grammar, _argument("v", "string", sample))
+    assert not _accepts(grammar, _json_string("v", sample))
 
 
 @pytest.mark.parametrize("definitions_key", ["$defs", "definitions"])
@@ -223,7 +260,7 @@ def test_root_ref_additional_properties_use_original_definitions():
             },
         }
     )
-    label = _json_string("label", "sample")
+    label = _argument("label", "string", "sample")
     assert _accepts(grammar, label, _argument("extra", "number", "2"))
     for extra in (
         _argument("extra", "string", "2"),
@@ -262,11 +299,8 @@ def test_argument_schema_keeps_root_over_local_definitions(definitions_key):
 @pytest.mark.parametrize(
     "keyword, constraint, reason",
     [
-        ("anyOf", [{"required": ["x"]}], "unordered_constraints_unsupported"),
-        ("if", {"required": ["x"]}, "unordered_constraints_unsupported"),
-        ("minProperties", 2, "unordered_constraints_unsupported"),
-        ("maxProperties", 0, "unordered_constraints_unsupported"),
-        ("dependentRequired", {"x": ["y"]}, "unordered_constraints_unsupported"),
+        ("maxProperties", 0, "empty_tool_arguments"),
+        ("not", {"required": ["x"]}, "empty_tool_arguments"),
         (
             "dependentSchemas",
             {"x": {"required": ["y"]}},
@@ -453,7 +487,7 @@ def test_finite_domains_keep_their_sibling_assertions(value, accepted, rejected)
 
     def wire(item):
         if isinstance(item, str):
-            return _json_string("v", item)
+            return _argument("v", "string", item)
         kind = "object" if isinstance(item, dict) else "number"
         return _argument("v", kind, json.dumps(item))
 
@@ -473,7 +507,18 @@ def test_unsatisfiable_finite_domains():
         {"type": "object", "properties": {"v": empty}, "additionalProperties": False}
     )
     assert _accepts(grammar)
-    nested = {"type": "array", "items": empty}
+    # An empty item schema leaves only the empty array.
+    grammar = _grammar(
+        {
+            "type": "object",
+            "properties": {"v": {"type": "array", "items": empty}},
+            "required": ["v"],
+            "additionalProperties": False,
+        }
+    )
+    assert _accepts(grammar, _argument("v", "array", "[]"))
+    assert not _accepts(grammar, _argument("v", "array", '["x"]'))
+    nested = {"type": "object", "properties": {"k": empty}}
     assert (
         _refusal({"type": "object", "properties": {"v": nested}})
         == "unsatisfiable_value_domain"
@@ -520,11 +565,11 @@ def test_additional_properties_do_not_relax_declared_keys(additional):
     grammar = _grammar(
         _annotate(additional, label={"type": "string", "pattern": "[a-z]+"})
     )
-    label = _json_string("label", "sample")
+    label = _argument("label", "string", "sample")
     assert _accepts(grammar, label, _argument("note", "string", "x"))
     assert _accepts(grammar, label, _argument("score", "number", "3"))
     assert not _accepts(grammar, label, _argument("score", "string", "high"))
-    assert not _accepts(grammar, label, _json_string("label", "again"))
+    assert not _accepts(grammar, label, _argument("label", "string", "again"))
 
 
 def test_dynamic_keys_exclude_only_the_exact_declared_names():
@@ -554,3 +599,106 @@ def test_empty_closed_object_accepts_no_arguments_only():
     )
     assert _accepts(grammar)
     assert not _accepts(grammar, _argument("unexpected", "string", "value"))
+
+
+def _single_value(value, required=True):
+    return {
+        "type": "object",
+        "properties": {"v": value},
+        "required": ["v"] if required else [],
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "value, reason",
+    [
+        ({"type": "array", "uniqueItems": True}, "unsupported_schema_constraint"),
+        ({"type": "integer", "not": {"const": 3}}, "unsupported_schema_constraint"),
+        (
+            {
+                "type": "object",
+                "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+                "dependentRequired": {"a": ["b"]},
+            },
+            "unsupported_schema_constraint",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"a": {}, "b": {}},
+                "if": {"required": ["a"]},
+                "then": {"required": ["b"]},
+            },
+            "unsupported_schema_constraint",
+        ),
+        (
+            {"type": "array", "contains": {"type": "integer"}},
+            "unsupported_schema_constraint",
+        ),
+        ({"type": "string", "format": "regex"}, "unsupported_schema_constraint"),
+        (
+            {"allOf": [{"pattern": "^a"}, {"pattern": "b$"}], "type": "string"},
+            "unsupported_all_of",
+        ),
+        (
+            {"type": "string", "pattern": "^a", "anyOf": [{"pattern": "b$"}]},
+            "unsupported_applicator_siblings",
+        ),
+        (
+            {"oneOf": [{"type": "integer"}, {"type": "number", "minimum": 2}]},
+            "overlapping_one_of",
+        ),
+    ],
+)
+def test_value_logic_xgrammar_compiles_loosely_is_refused(value, reason):
+    """Each value document is validated as response_format is (review B1)."""
+    assert _refusal(_single_value(value)) == reason
+
+
+def test_untyped_any_of_branches_inherit_the_parent_type():
+    """Parent assertions move into untyped branches (review S4)."""
+    value = {
+        "type": "integer",
+        "minimum": 0,
+        "anyOf": [{"maximum": 5}, {"minimum": 10}],
+    }
+    for required in (True, False):
+        grammar = _grammar(_single_value(value, required))
+        for number, valid in [
+            (-1, False),
+            (0, True),
+            (5, True),
+            (7, False),
+            (12, True),
+        ]:
+            assert _accepts(grammar, _argument("v", "number", str(number))) == valid
+        assert not _accepts(grammar, _argument("v", "string", "a"))
+        assert _accepts(grammar) == (not required)
+
+
+def test_value_branches_keep_their_own_wire_types():
+    grammar = _grammar(
+        _single_value(
+            {
+                "anyOf": [
+                    {"type": "integer", "maximum": 3},
+                    {"type": "number", "minimum": 10.5},
+                    {"type": "string", "enum": ["auto"]},
+                ]
+            }
+        )
+    )
+    for wire, valid in [
+        (_argument("v", "number", "2"), True),
+        (_argument("v", "number", "5"), False),
+        (_argument("v", "number", "11.5"), True),
+        (_argument("v", "string", "auto"), True),
+        (_argument("v", "string", "manual"), False),
+    ]:
+        assert _accepts(grammar, wire) == valid, wire
+
+
+def test_value_required_must_be_declared():
+    value = {"type": "object", "properties": {"a": {}}, "required": ["x"]}
+    assert _refusal(_single_value(value)) == "undeclared_required_property"

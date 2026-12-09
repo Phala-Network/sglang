@@ -2,14 +2,19 @@
 
 Adapted from the fork's protocol4/protocol5/presence-conditional tests. Their
 presence counts, dependencies, conditionals and presence logic compiled to the
-budget830 build's native unordered constraints, which XGrammar 0.2.9 lacks:
-those now refuse with ``unordered_constraints_unsupported``. Trivially true
-forms, ``not`` constants and discriminated ``oneOf`` unions still compile.
+budget830 build's native unordered constraints, which XGrammar 0.2.9 lacks.
+Arguments follow declaration order, so the same logic is now a union of ordered
+argument sequences; past the branch cap it refuses with
+``unordered_constraints_unsupported``.
+
+A string value is accepted if any of its wire forms is: raw ``type="string"``
+text or a ``type="json-string"`` JSON string.
 """
 
 import copy
 import itertools
 import json
+import time
 
 import pytest
 import xgrammar as xgr
@@ -47,35 +52,44 @@ def compile_schema(schema):
     )
 
 
-def accepts(compiled, values):
-    wire = "["
-    for key, value in values.items():
-        kind = (
-            "json-string"
-            if isinstance(value, str)
+def _wires(key, value):
+    def argument(kind, text):
+        opening = f'<|open|>argument key="{key}" type="{kind}"<|sep|>'
+        return opening + text + "<|close|>argument<|sep|>"
+
+    if isinstance(value, str):
+        forms = [argument("json-string", json.dumps(value, ensure_ascii=False))]
+        if "<|close|>argument<|sep|>" not in value:
+            forms.append(argument("string", value))
+        return forms
+    kind = (
+        "null"
+        if value is None
+        else (
+            "boolean"
+            if isinstance(value, bool)
             else (
-                "null"
-                if value is None
-                else (
-                    "boolean"
-                    if isinstance(value, bool)
-                    else (
-                        "array"
-                        if isinstance(value, list)
-                        else "object"
-                        if isinstance(value, dict)
-                        else "number"
-                    )
-                )
+                "array"
+                if isinstance(value, list)
+                else "object"
+                if isinstance(value, dict)
+                else "number"
             )
         )
-        wire += (
-            f'<|open|>argument key="{key}" type="{kind}"<|sep|>'
-            + json.dumps(value, ensure_ascii=False)
-            + "<|close|>argument<|sep|>"
-        )
-    matcher = xgr.GrammarMatcher(compiled)
-    return matcher.accept_string(wire + "]") and matcher.is_completed()
+    )
+    return [argument(kind, json.dumps(value, ensure_ascii=False))]
+
+
+def accepts(compiled, values):
+    for arguments in itertools.product(
+        *(_wires(key, value) for key, value in values.items())
+    ):
+        matcher = xgr.GrammarMatcher(compiled)
+        if matcher.accept_string("[" + "".join(arguments) + "]") and (
+            matcher.is_completed()
+        ):
+            return True
+    return False
 
 
 def obj(**kwargs):
@@ -96,37 +110,78 @@ def declared_order_samples(names="cab"):
     ]
 
 
-@pytest.mark.parametrize(
-    "logic",
-    [
-        {"minProperties": 2},
-        {"maxProperties": 2},
-        {"dependentRequired": {"c": ["a"]}},
-        {"if": {"required": ["a"]}, "then": {"required": ["b"]}},
-        {"not": {"required": ["a", "b"]}},
-        {"not": {"type": "object", "required": ["a"]}},
-        {"oneOf": [{"required": ["a"]}, {"required": ["b"]}]},
-        {"oneOf": [{"required": ["c"]}]},
-    ],
-)
-def test_presence_logic_needs_native_unordered_constraints(logic):
-    assert refusal(obj(**logic)) == "unordered_constraints_unsupported"
+PRESENCE_LOGIC = [
+    {"minProperties": 1, "required": ["a"]},
+    {"maxProperties": 3},
+    {"minProperties": 0, "dependentRequired": {}},
+    {"minProperties": 1},
+    {"minProperties": 2},
+    {"maxProperties": 1},
+    {"maxProperties": 2},
+    {"minProperties": 1, "maxProperties": 2},
+    {"dependentRequired": {"c": ["a"]}},
+    {"dependentRequired": {"c": ["a", "b"], "b": ["c"]}},
+    {"if": {"required": ["a"]}, "then": {"required": ["b"]}},
+    {
+        "if": {"required": ["a"]},
+        "then": {"required": ["b"]},
+        "else": {"required": ["c"]},
+    },
+    {"if": {"required": ["a"]}},
+    {"then": {"required": ["b"]}},
+    {"else": {"required": ["b"]}},
+    {"not": {"required": ["a", "b"]}},
+    {"not": {"type": "object", "required": ["a"]}},
+    {"not": {"anyOf": [{"required": ["a"]}, {"required": ["c"]}]}},
+    {"oneOf": [{"required": ["a"]}, {"required": ["b"]}]},
+    {"oneOf": [{"required": ["c"]}]},
+    {"oneOf": [{"required": ["a"]}, {"required": ["b"]}, {"required": ["c"]}]},
+    {"anyOf": [{"required": ["a"]}, {"required": ["b"]}]},
+    {"anyOf": [{"required": ["a", "b"]}, {"maxProperties": 0}]},
+    {"allOf": [{"minProperties": 1}, {"not": {"required": ["c"]}}]},
+    {"not": {"required": ["a"]}, "oneOf": [{"required": ["b"]}]},
+    {"required": ["c"], "oneOf": [{"required": ["a"]}, {"required": ["b"]}]},
+]
 
 
-@pytest.mark.parametrize(
-    "logic",
-    [
-        {"minProperties": 1, "required": ["a"]},
-        {"maxProperties": 3},
-        {"minProperties": 0, "dependentRequired": {}},
-    ],
-)
-def test_trivially_true_presence_bounds_match_the_oracle(logic):
+@pytest.mark.parametrize("logic", PRESENCE_LOGIC)
+def test_presence_logic_matches_the_oracle_in_declaration_order(logic):
     schema = obj(**logic)
     compiled = compile_schema(schema)
     validator = Draft202012Validator(schema)
     for value in declared_order_samples():
         assert accepts(compiled, value) == validator.is_valid(value), value
+    # Out of declaration order is never accepted.
+    assert not accepts(compiled, {"b": 1, "c": 1})
+
+
+def test_first_present_chain_scales_to_forty_optionals():
+    names = [f"p{i}" for i in range(40)]
+    schema = {
+        "type": "object",
+        "properties": {name: {"type": "integer"} for name in names},
+        "additionalProperties": False,
+        "minProperties": 1,
+    }
+    compiled = compile_schema(schema)
+    assert not accepts(compiled, {})
+    assert accepts(compiled, {"p39": 1})
+    assert accepts(compiled, {"p3": 1, "p17": 2})
+
+
+def test_presence_branch_cap_refuses():
+    names = [f"p{i}" for i in range(80)]
+    schema = {
+        "type": "object",
+        "properties": {name: {"type": "integer"} for name in names},
+        "additionalProperties": False,
+        "minProperties": 1,
+    }
+    assert refusal(schema) == "unordered_constraints_unsupported"
+    for logic in [{"minProperties": 1}, {"dependentRequired": {"a": ["undeclared"]}}]:
+        schema = obj(**logic)
+        schema["additionalProperties"] = True
+        assert refusal(schema) == "unordered_constraints_unsupported"
 
 
 @pytest.mark.parametrize(
@@ -141,10 +196,7 @@ def test_trivially_true_presence_bounds_match_the_oracle(logic):
         {"dependentRequired": []},
         {"minProperties": 1, "additionalProperties": True},
         {"not": {"properties": {"a": {"const": 1}}}},
-        {"not": {"required": ["a"]}, "oneOf": [{"required": ["b"]}]},
-        {"if": {"required": ["a"]}},
-        {"then": {"required": ["b"]}},
-        {"else": {"required": ["b"]}},
+        {"dependentSchemas": {"a": {"required": ["b"]}}},
     ],
 )
 def test_invalid_or_unsupported_roots_are_explicit(changes):
@@ -243,19 +295,35 @@ def test_empty_branch_does_not_widen_oneof():
     assert refusal({"oneOf": [left]}) == "empty_tool_arguments"
 
 
-def test_open_or_presence_branches_refuse():
+def test_open_and_presence_branches_match_the_oracle():
     open_branch = dict(branch("left"), additionalProperties=True)
-    assert (
-        refusal({"oneOf": [open_branch, branch("right")]})
-        == "unordered_constraints_unsupported"
-    )
     conditional = dict(
-        branch("left"), **{"if": {"required": ["a"]}, "then": {"required": ["b"]}}
+        branch("right"),
+        properties=dict(branch("right")["properties"], a=True, b=True),
+        **{"if": {"required": ["a"]}, "then": {"required": ["b"]}},
     )
-    assert (
-        refusal({"oneOf": [conditional, branch("right")]})
-        == "unordered_constraints_unsupported"
-    )
+    schema = {"oneOf": [open_branch, conditional]}
+    compiled = compile_schema(schema)
+    oracle = Draft202012Validator(schema)
+    for data in [
+        {"kind": "left", "value": 1},
+        {"kind": "left", "value": 1, "extra": "x"},
+        {"kind": "right", "value": 1},
+        {"kind": "right", "value": 1, "a": 1},
+        {"kind": "right", "value": 1, "a": 1, "b": 2},
+        {"kind": "right", "value": 1, "b": 2},
+        {"kind": "right", "value": 1, "extra": "x"},
+    ]:
+        assert accepts(compiled, data) == oracle.is_valid(data), data
+
+
+def test_root_any_of_object_branches_may_overlap():
+    schema = {"anyOf": [branch("same"), branch("same", {"type": "string"})]}
+    compiled = compile_schema(schema)
+    oracle = Draft202012Validator(schema)
+    for value in [1, 0, "a", None]:
+        data = {"kind": "same", "value": value}
+        assert accepts(compiled, data) == oracle.is_valid(data), data
 
 
 @pytest.mark.parametrize(
@@ -323,3 +391,32 @@ def test_ref_chain_length_maximum_and_unproven_shapes():
     ]:
         parameters["$defs"]["V"] = target
         assert refusal(parameters) == "unsupported_reference_intersection"
+
+
+def _bounded(schema, limit=10):
+    start = time.monotonic()
+    try:
+        build(schema)
+        status = "ok"
+    except UnsupportedJSONSchemaFeature as e:
+        status = e.reason_code
+    assert time.monotonic() - start < limit
+    return status
+
+
+def test_wide_presence_logic_is_bounded():
+    names = [f"p{i}" for i in range(2000)]
+    properties = {name: {"type": "integer"} for name in names}
+    base = {"type": "object", "properties": properties, "additionalProperties": False}
+    one_of = dict(base, oneOf=[{"required": [name]} for name in names])
+    assert _bounded(one_of) == "unordered_constraints_unsupported"
+    # Required parameters are fixed, not expanded: no recursion per key.
+    assert _bounded(dict(base, required=names)) == "ok"
+    assert _bounded(dict(base, required=names, minProperties=1)) == "ok"
+
+
+def test_shared_presence_subschemas_are_bounded():
+    node = {"required": ["a"]}
+    for _ in range(10):
+        node = {"if": node, "then": {"required": ["b"]}, "else": {"not": node}}
+    assert _bounded(obj(allOf=[node])) == "unordered_constraints_unsupported"

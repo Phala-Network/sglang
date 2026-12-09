@@ -490,47 +490,26 @@ class NativeResourceNormalization(unittest.TestCase):
                 self.assertTrue(_is_grammar_accept_string(grammar, wire(good)))
                 self.assertFalse(_is_grammar_accept_string(grammar, wire(bad)))
 
-    def test_actual_native_and_json_format(self):
+    def test_actual_native(self):
         import xgrammar as xgr
         from xgrammar.testing import _is_grammar_accept_string
 
-        from sglang.srt.constrained.kimik3_json_schema import json_response_format
+        def accepts(grammar, value):
+            return _is_grammar_accept_string(
+                grammar, json.dumps(value, separators=(",", ":"))
+            )
 
         for name, schema, good, bad in fixtures():
             with self.subTest(name=name):
-                result = normalize(schema)
                 grammar = xgr.Grammar.from_json_schema(
-                    json.dumps(result), strict_mode=False, separators=(",", ":")
+                    json.dumps(normalize(schema)),
+                    strict_mode=False,
+                    separators=(",", ":"),
                 )
-                self.assertTrue(
-                    _is_grammar_accept_string(
-                        grammar, json.dumps(good, separators=(",", ":"))
-                    )
-                )
-                self.assertFalse(
-                    _is_grammar_accept_string(
-                        grammar, json.dumps(bad, separators=(",", ":"))
-                    )
-                )
-                self.assertFalse(_is_grammar_accept_string(grammar, "{}"))
-                self.assertFalse(
-                    _is_grammar_accept_string(
-                        grammar, json.dumps(dict(good, extra=1), separators=(",", ":"))
-                    )
-                )
-                native = xgr.Grammar.from_structural_tag(
-                    json.dumps(json_response_format(schema, False))
-                )
-                self.assertTrue(
-                    _is_grammar_accept_string(
-                        native, json.dumps(good, separators=(",", ":"))
-                    )
-                )
-                self.assertFalse(
-                    _is_grammar_accept_string(
-                        native, json.dumps(bad, separators=(",", ":"))
-                    )
-                )
+                self.assertTrue(accepts(grammar, good))
+                self.assertFalse(accepts(grammar, bad))
+                self.assertFalse(accepts(grammar, {}))
+                self.assertFalse(accepts(grammar, dict(good, extra=1)))
 
     def test_allof_unproven_siblings_and_intersections_refused(self):
         from sglang.srt.entrypoints.openai.protocol import Tool

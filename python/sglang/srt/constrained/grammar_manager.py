@@ -224,12 +224,16 @@ class GrammarManager:
                 self._release(req.grammar)
                 req.set_finish_with_abort("Aborted by AbortReq.")
 
-    def _get_request_thinking_budget(self, req: Req) -> int | None:
+    def _get_request_thinking_bounds(self, req: Req) -> tuple[int | None, int | None]:
         custom_params = req.sampling_params.custom_params
         if not isinstance(custom_params, dict):
-            return None
-        thinking_budget = custom_params.get("thinking_budget")
-        return thinking_budget if isinstance(thinking_budget, int) else None
+            return None, None
+        low = custom_params.get("min_thinking_budget")
+        high = custom_params.get("thinking_budget")
+        return (
+            low if isinstance(low, int) else None,
+            high if isinstance(high, int) else None,
+        )
 
     def _apply_request_reasoning_config(self, req: Req) -> None:
         if not isinstance(req.grammar, ReasonerGrammarObject):
@@ -248,7 +252,9 @@ class GrammarManager:
             req.grammar.set_reasoning_in_grammar()
         if get_request_reasoning_open(req.sampling_params.custom_params):
             req.grammar.continue_open_reasoning()
-        thinking_budget = self._get_request_thinking_budget(req)
+        min_thinking_budget, thinking_budget = self._get_request_thinking_bounds(req)
+        if min_thinking_budget is not None:
+            req.grammar.min_think_tokens = min_thinking_budget
         if thinking_budget is not None:
             req.grammar.max_think_tokens = thinking_budget
 
@@ -281,7 +287,7 @@ class GrammarManager:
                 key = self.grammar_backend.get_request_grammar_key(
                     key,
                     input_ids=req.origin_input_ids,
-                    thinking_budget=self._get_request_thinking_budget(req),
+                    thinking_budget=self._get_request_thinking_bounds(req)[1],
                 )
 
                 value, cache_hit = self.grammar_backend.get_cached_or_future_value(

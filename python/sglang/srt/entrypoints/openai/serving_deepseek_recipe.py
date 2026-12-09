@@ -325,6 +325,7 @@ class DeepSeekRecipeChatEncodingAdapter:
         return token_output_sse_chunks(
             chunk_id=content["meta_info"]["id"],
             created=created,
+            request=request,
             model=request.model,
             index=index,
             usage=usage,

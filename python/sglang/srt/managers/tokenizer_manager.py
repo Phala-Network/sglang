@@ -287,6 +287,19 @@ def elastic_stage_plan(current: int, launch_ep: int, target: int) -> List[int]:
     return [launch_ep, target] if current < launch_ep < target else [target]
 
 
+def _validate_thinking_bounds(obj: GenerateReqInput) -> None:
+    if not get_serving().enable_strict_thinking:
+        raise ValueError(
+            "thinking token bounds require the server to be launched with "
+            "--enable-strict-thinking"
+        )
+    low, high = obj.min_thinking_tokens, obj.max_thinking_tokens
+    if (low is not None and low < 0) or (high is not None and high < 0):
+        raise ValueError("thinking token bounds must be non-negative")
+    if low is not None and high is not None and low > high:
+        raise ValueError("min_thinking_tokens must not exceed max_thinking_tokens")
+
+
 def _validate_watermark_request(sampling_params: SamplingParams) -> None:
     enabled = watermark_request_enabled(sampling_params)
     if enabled and (sampling_params.beam_width or 1) > 1:
@@ -1204,15 +1217,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Normalize the request
         obj.normalize_batch_and_arguments()
         self._set_default_priority(obj)
-        if (
-            isinstance(obj, GenerateReqInput)
-            and obj.max_thinking_tokens is not None
-            and not get_serving().enable_strict_thinking
+        if isinstance(obj, GenerateReqInput) and (
+            obj.min_thinking_tokens is not None or obj.max_thinking_tokens is not None
         ):
-            raise ValueError(
-                "max_thinking_tokens requires the server to be launched with "
-                "--enable-strict-thinking"
-            )
+            _validate_thinking_bounds(obj)
 
         if isinstance(obj, GenerateReqInput) and self._shares_kv_handshake_room(obj):
             raise ValueError(
@@ -2305,13 +2313,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "inside sampling_params, not both"
                 )
             sampling_kwargs["watermark"] = obj.watermark
-        if isinstance(obj, GenerateReqInput) and obj.max_thinking_tokens is not None:
+        if isinstance(obj, GenerateReqInput) and (
+            obj.min_thinking_tokens is not None or obj.max_thinking_tokens is not None
+        ):
             sampling_kwargs = dict(sampling_kwargs)
             # Checked before the merge: dict() would turn [] into {} and a list of
             # pairs into an object, so verify() would never see the original value.
             validate_custom_params(sampling_kwargs.get("custom_params"))
             custom_params = dict(sampling_kwargs.get("custom_params") or {})
-            custom_params["thinking_budget"] = obj.max_thinking_tokens
+            if obj.min_thinking_tokens is not None:
+                custom_params["min_thinking_budget"] = obj.min_thinking_tokens
+            if obj.max_thinking_tokens is not None:
+                custom_params["thinking_budget"] = obj.max_thinking_tokens
             sampling_kwargs["custom_params"] = custom_params
         sampling_params = self.sampling_params_class(**sampling_kwargs)
         sampling_params.normalize(self.tokenizer)

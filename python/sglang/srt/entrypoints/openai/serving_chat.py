@@ -47,6 +47,7 @@ from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
 from sglang.srt.entrypoints.openai import (
+    allowed_tools,
     chat_encoding,
     chat_encoding_adapters,
     encoding_dsv32,
@@ -896,7 +897,10 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 request,
                 finish_reason_type,
             )
-            if reasoning_text:
+            if reasoning_text and request.reasoning_exclude:
+                # Hidden reasoning is still parsed; its logprobs go nowhere.
+                remaining_logprobs = None
+            elif reasoning_text:
                 usage = None
                 if continuous_usage_stats:
                     usage = UsageProcessor.calculate_token_usage(
@@ -922,11 +926,15 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 remaining_logprobs = None
 
             reasoning_parser = reasoning_parser_dict.get(index)
-            if reasoning_parser is not None and wire.ends_reasoning(
-                index,
-                reasoning_parser.detector,
-                reasoning_text,
-                finishing=finishing,
+            if (
+                not request.reasoning_exclude
+                and reasoning_parser is not None
+                and wire.ends_reasoning(
+                    index,
+                    reasoning_parser.detector,
+                    reasoning_text,
+                    finishing=finishing,
+                )
             ):
                 yield build_sse_content(
                     omit_null_reasoning=wire.omit_null_delta,
@@ -1395,7 +1403,7 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
             processed_messages.require_reasoning
             and self._continues_open_reasoning(request),
         )
-        max_thinking_tokens = None
+        min_thinking_tokens = max_thinking_tokens = None
         if processed_messages.require_reasoning:
             if self._uses_glm53_chat_template():
                 max_thinking_tokens = self._glm53_max_thinking_tokens(
@@ -1413,7 +1421,8 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                     sampling_params.get("max_new_tokens"),
                     request.reasoning_max_tokens,
                 )
-                max_thinking_tokens = bounds[1] if bounds is not None else None
+                if bounds is not None:
+                    min_thinking_tokens, max_thinking_tokens = bounds
             else:
                 max_thinking_tokens = self._deepseek_v4_max_thinking_tokens(
                     sampling_params.get("max_new_tokens"),
@@ -1483,6 +1492,7 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
             require_reasoning=processed_messages.require_reasoning,
+            min_thinking_tokens=min_thinking_tokens,
             max_thinking_tokens=max_thinking_tokens,
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
@@ -3063,6 +3073,15 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 )
                 yield f"data: {usage_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
 
+        except allowed_tools.AllowedToolsOutputError as e:
+            if stream_started and wire.errors_end_choices:
+                logger.warning(
+                    "Stream failed mid-response, ending its open choices: %s", e
+                )
+                for chunk in end_frames(close_open_choices=True):
+                    yield chunk
+            else:
+                yield f"data: {allowed_tools.stream_error(self, e)}\n\n"
         except Exception as e:
             if not stream_started or not (
                 wire.errors_end_choices or isinstance(e, ValueError)
@@ -3211,6 +3230,10 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
             choice_logprobs = None
             if request.logprobs:
                 choice_logprobs = self._process_response_logprobs(ret_item)
+                if request.reasoning_exclude:
+                    # Hidden reasoning leads the output; its logprobs go nowhere.
+                    reasoning_len = ret_item["meta_info"].get("reasoning_tokens") or 0
+                    del choice_logprobs.content[:reasoning_len]
 
             # Handle hidden states
             hidden_states = process_hidden_states_from_ret(ret_item, request)
@@ -3269,7 +3292,7 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
                 tool_calls, text, finish_reason = self._process_tool_calls(
                     text,
-                    effective_tools,
+                    allowed_tools.output_tools(request, effective_tools),
                     finish_reason,
                     request.tool_choice,
                     history_tool_calls_cnt,
@@ -3279,6 +3302,8 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                         request._response_parser_grammar_start,
                     ),
                 )
+            if allowed_tools.disallowed_call(request, tool_calls):
+                return allowed_tools.response_error(self)
 
             # Extract prompt_token_ids if requested
             choice_prompt_token_ids = (
@@ -3307,7 +3332,8 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                     # Only K2 templates replay empty reasoning; other parsers report None.
                     reasoning_content=(
                         reasoning_text
-                        if reasoning_text or self.reasoning_parser == "k2_horizon"
+                        if (reasoning_text or self.reasoning_parser == "k2_horizon")
+                        and not request.reasoning_exclude
                         else None
                     ),
                 ),
@@ -3974,7 +4000,9 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
         With flush=True (the terminal delta), the parser also drains text it
         held back waiting for a marker that can no longer arrive.
         """
-        effective_tools = self._effective_tools(request)
+        effective_tools = allowed_tools.output_tools(
+            request, self._effective_tools(request)
+        )
         if index not in parser_dict:
             is_required = request.tool_choice == "required" or isinstance(
                 request.tool_choice, ToolChoice
@@ -4024,6 +4052,9 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
             segments = [(result.normal_text, result.calls) for result in results]
         else:
             segments = parser.parse_stream_segments(delta, finished=flush)
+        segments = allowed_tools.admit_stream_segments(
+            request, parser, segments, has_tool_calls, index
+        )
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
         for normal_text, calls in segments:
@@ -4060,9 +4091,6 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
 
             # Yield tool calls
             for call_item in calls:
-                # Mark that this choice has tool calls
-                has_tool_calls[index] = True
-
                 call_internal = wire.internal_content(
                     index, call_item.source_text, kind="tool"
                 )
@@ -4180,6 +4208,10 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
         if tool_index < 0 or tool_index >= len(detector.streamed_args_for_tool):
             return None
         if tool_index in _incomplete_tool_call_indices(parser):
+            return None
+        if not allowed_tools.admits_unstreamed_args(
+            request, parser, detector, tool_index
+        ):
             return None
 
         # Get expected vs actual arguments

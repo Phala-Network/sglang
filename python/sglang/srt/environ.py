@@ -2950,6 +2950,23 @@ class Envs:
     SGLANG_ENGRAM_PRIVATE_GATHER_THREADS = EnvInt(4)
     SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS = EnvInt(512)
 
+    # phala: grammar core
+    # Accept uniqueItems in XGrammar JSON schemas without enforcing it (an
+    # array may repeat an item) instead of refusing the request.
+    SGLANG_XGRAMMAR_ALLOW_UNIQUE_ITEMS = EnvBool(False)
+    # Per scheduler process; <= 0 disables a limit (workers/threads: library default).
+    # Cache sizes are retention limits, not RSS caps.
+    SGLANG_GRAMMAR_CACHE_MAX_BYTES = EnvInt(1 << 30)
+    SGLANG_GRAMMAR_CACHE_MAX_ENTRIES = EnvInt(4096)
+    SGLANG_GRAMMAR_INVALID_CACHE_MAX_BYTES = EnvInt(4 << 20)
+    SGLANG_GRAMMAR_INVALID_CACHE_MAX_ENTRIES = EnvInt(256)
+    SGLANG_GRAMMAR_COMPILER_WORKERS = EnvInt(2)
+    # Requests whose grammar is compiling or not yet consumed; past either
+    # limit a request gets a 503. PP1 only.
+    SGLANG_GRAMMAR_MAX_PENDING_COMPILES = EnvInt(32)
+    SGLANG_GRAMMAR_MAX_PENDING_BYTES = EnvInt(16 << 20)
+    SGLANG_XGRAMMAR_MAX_THREADS = EnvInt(2)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

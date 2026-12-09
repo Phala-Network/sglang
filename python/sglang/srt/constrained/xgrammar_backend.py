@@ -42,6 +42,7 @@ from sglang.srt.constrained.json_schema_validation import (
     validate_xgrammar_json_schema,
 )
 from sglang.srt.constrained.utils import is_legacy_structural_tag
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_pin_memory_available
 
@@ -229,6 +230,14 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 raise TokenizerNotSupportedError(
                     f"Tokenizer type {type(tokenizer).__name__} is not supported by XGrammar"
                 )
+            if model_eos_token_ids:
+                if override_stop_tokens is None:
+                    override_stop_tokens = tokenizer_info.stop_token_ids
+                elif isinstance(override_stop_tokens, int):
+                    override_stop_tokens = [override_stop_tokens]
+                override_stop_tokens = sorted(
+                    set(override_stop_tokens) | set(model_eos_token_ids)
+                )
         else:
             # Create TokenizerInfo with model's EOS tokens as the authoritative stop tokens
             # This ensures consistency between what the model considers EOS and what XGrammar uses
@@ -247,9 +256,17 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         # and is unbounded by default, so evicting from ``self.cache`` alone
         # would free nothing. Both caches reference one C++ object, so giving
         # the compiler the same budget keeps the total near one budget.
-        compiler_limit = self.cache_limit_bytes if self.cache_limit_bytes > 0 else -1
+        # phala: the native cache also keeps failed compiles, which the Python
+        # cache does not charge, so it gets at most 256 MiB.
+        compiler_limit = min(
+            self.cache_limit_bytes if self.cache_limit_bytes > 0 else 1 << 62,
+            256 << 20,
+        )
+        threads = envs.SGLANG_XGRAMMAR_MAX_THREADS.get()
         self.grammar_compiler = GrammarCompiler(
-            tokenizer_info=tokenizer_info, cache_limit_bytes=compiler_limit
+            tokenizer_info=tokenizer_info,
+            cache_limit_bytes=compiler_limit,
+            max_threads=threads if threads > 0 else 8,
         )
         self._framing_compiler = self._new_framing_compiler(tokenizer_info)
         self.vocab_size = vocab_size

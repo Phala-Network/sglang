@@ -1141,8 +1141,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 # a 400 instead of crashing into a 500.
                 normalize_json_schema_types(tool.function.parameters)
                 hoist_json_schema_defs(tool.function.parameters)
+                # Structure only: `format: regex` compiles patterns with Python's re,
+                # which refuses valid ECMA-262 patterns such as \p{Z}.
                 Draft202012Validator.check_schema(
-                    without_schema_identifiers(tool.function.parameters)
+                    without_schema_identifiers(tool.function.parameters),
+                    format_checker=None,
                 )
             except SchemaError as e:
                 return f"Tool {i} function has invalid 'parameters' schema: {str(e)}"

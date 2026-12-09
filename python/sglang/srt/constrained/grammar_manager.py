@@ -82,9 +82,11 @@ class GrammarManager:
             envs.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS.get()
         )
         # Cache local Future outcomes across poll rounds so each completed
-        # Future is resolved at most once while waiting for slower peers.
+        # Future is resolved at most once while waiting for slower peers. An
+        # error is (message, status_code, error_type), the InvalidGrammarObject
+        # fields, so peers abort with the same status.
         self._resolved_futures: dict[
-            futures.Future, tuple[object, str | None, bool]
+            futures.Future, tuple[object, tuple | None, bool]
         ] = {}
 
     def __len__(self):
@@ -111,7 +113,25 @@ class GrammarManager:
             )
         return groups
 
-    def _resolve_future(self, req: Req) -> tuple[object, str | None, bool]:
+    @staticmethod
+    def _grammar_error(grammar: InvalidGrammarObject) -> tuple:
+        return (grammar.error_message, grammar.status_code, grammar.error_type)
+
+    def _release(self, future) -> None:
+        if isinstance(future, futures.Future):
+            self._resolved_futures.pop(future, None)
+            future.cancel()
+            self.grammar_backend.release_future(future)
+
+    @staticmethod
+    def _abort_invalid_grammar(req: Req, key_type: str, grammar) -> None:
+        req.set_finish_with_abort(
+            f"Failed to compile {key_type} grammar: {grammar.error_message}",
+            status_code=grammar.status_code,
+            err_type=grammar.error_type,
+        )
+
+    def _resolve_future(self, req: Req) -> tuple[object, tuple | None, bool]:
         assert isinstance(req.grammar, futures.Future) and req.grammar_key
         cached = self._resolved_futures.get(req.grammar)
         if cached is not None:
@@ -124,10 +144,15 @@ class GrammarManager:
                 f"grammar_key={req.grammar_key}"
             )
             grammar_obj = InvalidGrammarObject(f"Grammar compilation failed: {e}")
-            outcome = (grammar_obj, grammar_obj.error_message, False)
+            outcome = (grammar_obj, self._grammar_error(grammar_obj), False)
         else:
             if isinstance(grammar_obj, InvalidGrammarObject):
-                outcome = (grammar_obj, grammar_obj.error_message, True)
+                # Only a 400 is the grammar's own; a 503 is this rank's capacity.
+                outcome = (
+                    grammar_obj,
+                    self._grammar_error(grammar_obj),
+                    grammar_obj.status_code == 400,
+                )
             else:
                 outcome = (grammar_obj, None, False)
         self._resolved_futures[req.grammar] = outcome
@@ -136,8 +161,8 @@ class GrammarManager:
     def _sync_compile_errors(
         self,
         sync_groups: list[tuple[object, int]],
-        compile_errors: dict[int, str],
-    ) -> dict[int, str]:
+        compile_errors: dict[int, tuple],
+    ) -> dict[int, tuple]:
         synced_errors = compile_errors
         for sync_group, sync_size in sync_groups:
             all_gather_output = [None] * sync_size
@@ -146,7 +171,7 @@ class GrammarManager:
                 synced_errors,
                 group=sync_group,
             )
-            merged_errors: dict[int, str] = {}
+            merged_errors: dict[int, tuple] = {}
             for x in all_gather_output:
                 for idx, msg in x.items():
                     merged_errors.setdefault(idx, msg)
@@ -196,9 +221,7 @@ class GrammarManager:
         for req in self.grammar_queue:
             if recv_req.matches(req.rid):
                 logger.debug(f"Abort grammar queue request. {req.rid=}")
-                if isinstance(req.grammar, futures.Future) and req.grammar:
-                    self._resolved_futures.pop(req.grammar, None)
-                    req.grammar.cancel()
+                self._release(req.grammar)
                 req.set_finish_with_abort("Aborted by AbortReq.")
 
     def _get_request_thinking_budget(self, req: Req) -> int | None:
@@ -273,10 +296,7 @@ class GrammarManager:
                     if isinstance(
                         value, InvalidGrammarObject
                     ):  # We hit a cached invalid grammar.
-                        error_msg = (
-                            f"Failed to compile {key[0]} grammar: {value.error_message}"
-                        )
-                        req.set_finish_with_abort(error_msg)
+                        self._abort_invalid_grammar(req, key[0], value)
                     else:
                         self._apply_request_reasoning_config(req)
         elif self._enable_strict_thinking:
@@ -316,7 +336,7 @@ class GrammarManager:
         sync_groups = self._active_sync_groups()
         pp_sync_enabled = self.pp_size > 1 and self.pp_group is not None
         need_pre_resolve = bool(sync_groups) or pp_sync_enabled
-        compile_error_msgs: dict[int, str] = {}
+        compile_error_msgs: dict[int, tuple] = {}
         cacheable_invalid_idxs: set[int] = set()
 
         if self.pp_rank == 0:
@@ -386,7 +406,7 @@ class GrammarManager:
                     *[x[0] for x in all_gather_output]
                 )
                 synced_failed_req_idxs = set.union(*[x[1] for x in all_gather_output])
-                merged_compile_errors: dict[int, str] = {}
+                merged_compile_errors: dict[int, tuple] = {}
                 for x in all_gather_output:
                     if len(x) > 2:
                         for idx, msg in x[2].items():
@@ -435,7 +455,7 @@ class GrammarManager:
         # take the same cache-hit path on every stage and never hang in
         # recv_object.
         if self.pp_rank > 0 and sync_groups and synced_ready_req_idxs:
-            pp_compile_errors: dict[int, str] = {}
+            pp_compile_errors: dict[int, tuple] = {}
             for i in synced_ready_req_idxs:
                 req = grammar_queue[i]
                 if req.finished() or req.grammar is None:
@@ -452,7 +472,7 @@ class GrammarManager:
                 local_obj = resolved[0] if resolved is not None else None
                 if not isinstance(local_obj, InvalidGrammarObject):
                     self._resolved_futures[req.grammar] = (
-                        InvalidGrammarObject(err_msg),
+                        InvalidGrammarObject(*err_msg),
                         err_msg,
                         False,
                     )
@@ -463,12 +483,12 @@ class GrammarManager:
             req = grammar_queue[i]
             return_reqs.append(req)
             if req.finished() or req.grammar is None:  # It is aborted by AbortReq
-                if isinstance(req.grammar, futures.Future):
-                    self._resolved_futures.pop(req.grammar, None)
+                self._release(req.grammar)
                 continue
 
             assert isinstance(req.grammar, futures.Future) and req.grammar_key
-            resolved = self._resolved_futures.pop(req.grammar, None)
+            future = req.grammar
+            resolved = self._resolved_futures.pop(future, None)
             should_cache = True
             if resolved is not None:
                 req.grammar = resolved[0]
@@ -487,25 +507,24 @@ class GrammarManager:
                     # cache-hit path aligned across stages so retries cannot
                     # leave PP1+ blocked in recv_object.
                     should_cache = self.pp_rank > 0
+            self.grammar_backend.release_future(future)
             if should_cache:
                 self.grammar_backend.set_cache(req.grammar_key, req.grammar.copy())
             self._apply_request_reasoning_config(req)
             if isinstance(req.grammar, InvalidGrammarObject):
-                error_msg = f"Failed to compile {req.grammar_key[0]} grammar: {req.grammar.error_message}"
-                req.set_finish_with_abort(error_msg)
+                self._abort_invalid_grammar(req, req.grammar_key[0], req.grammar)
 
         # Return failed requests
         for i in sorted(synced_failed_req_idxs):
             req = grammar_queue[i]
             return_reqs.append(req)
             if req.finished() or req.grammar is None:  # It is aborted by AbortReq
-                if isinstance(req.grammar, futures.Future):
-                    self._resolved_futures.pop(req.grammar, None)
+                self._release(req.grammar)
                 continue
 
             assert isinstance(req.grammar, futures.Future) and req.grammar_key
-            resolved = self._resolved_futures.pop(req.grammar, None)
-            req.grammar.cancel()
+            resolved = self._resolved_futures.get(req.grammar)
+            self._release(req.grammar)
             # Not cached: timeouts and rank-local exceptions do not prove the
             # grammar is deterministically invalid across peers.
             if i in synced_compile_errors:
@@ -513,11 +532,12 @@ class GrammarManager:
                 req.grammar = (
                     local_obj
                     if isinstance(local_obj, InvalidGrammarObject)
-                    else InvalidGrammarObject(synced_compile_errors[i])
+                    else InvalidGrammarObject(*synced_compile_errors[i])
                 )
-                error_msg = f"Failed to compile {req.grammar_key[0]} grammar: {req.grammar.error_message}"
+                self._abort_invalid_grammar(req, req.grammar_key[0], req.grammar)
             else:
-                error_msg = f"Grammar preprocessing timed out: {req.grammar_key=}"
-            req.set_finish_with_abort(error_msg)
+                req.set_finish_with_abort(
+                    f"Grammar preprocessing timed out: {req.grammar_key=}"
+                )
 
         return return_reqs

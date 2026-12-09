@@ -68,6 +68,9 @@ class _Backend:
     def set_cache(self, key, value):
         self.cache[key] = value
 
+    def release_future(self, future):
+        pass
+
 
 class _Request:
     def __init__(self, rid):
@@ -80,7 +83,7 @@ class _Request:
     def finished(self):
         return self.abort_reason is not None
 
-    def set_finish_with_abort(self, reason):
+    def set_finish_with_abort(self, reason, **kwargs):
         self.abort_reason = reason
 
 

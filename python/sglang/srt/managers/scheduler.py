@@ -8080,6 +8080,11 @@ def run_scheduler_process(
         if scheduler.server_args.ep_join_mode in ("recover", "scale"):
             get_context().override("elastic_ep.joined", ep_join_mode=None)
 
+        if envs.SGLANG_STAGED_SHUTDOWN.get():
+            from sglang.srt.managers.staged_shutdown import log_startup_inventory
+
+            log_startup_inventory(tp_rank)
+
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
@@ -8107,7 +8112,11 @@ def run_scheduler_process(
                 scheduler.async_d2h_worker = None
             # Graceful path only: on the exception path the GPU may be wedged
             # and the synchronize() in destroy() could itself hang.
-            if scheduler.gracefully_exit:
+            if scheduler.gracefully_exit and envs.SGLANG_STAGED_SHUTDOWN.get():
+                from sglang.srt.managers.staged_shutdown import staged_release
+
+                staged_release(scheduler, tp_rank)
+            elif scheduler.gracefully_exit:
                 scheduler.release_host_resources()
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.

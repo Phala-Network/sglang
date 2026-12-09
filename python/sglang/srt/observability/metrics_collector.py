@@ -2446,6 +2446,13 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
         )
 
+        self.host_refused_dropped_tokens_total = Counter(
+            name="sglang:hicache_host_refused_dropped_tokens_total",
+            documentation="Host-only tokens dropped from the radix tree after "
+            "the host tier refused to load them back, so L3 can serve them.",
+            labelnames=labels.keys(),
+        )
+
         bucket_io = [
             1,
             5,
@@ -2581,6 +2588,9 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
             self.storage_backup_failed_tokens_total.labels(**self.labels).inc(
                 num_tokens
             )
+
+    def log_host_refused_dropped_tokens(self, num_tokens: int) -> None:
+        self.host_refused_dropped_tokens_total.labels(**self.labels).inc(num_tokens)
 
     def _log_histogram(self, histogram, data: Union[int, float]):
         histogram.labels(**self.labels).observe(data)

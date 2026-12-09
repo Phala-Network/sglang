@@ -5768,6 +5768,73 @@ fn drop_subtree_no_host_panics_on_a_backuped_leaf() {
     let _ = tc.drop_subtree_no_host(leaf);
 }
 
+// unbacked_leaf_with_host_child plus a host-only grandchild [5] under the child.
+fn host_chain_under_device_leaf(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+) -> (NodeIdx_, NodeIdx_, NodeIdx_) {
+    let (leaf, child) = unbacked_leaf_with_host_child(tc);
+    let grandchild = tc
+        .arena
+        .alloc_child(
+            child,
+            /* key = */ vec![5],
+            /* priority = */ 0,
+            /* extra_key = */ None,
+        )
+        .unwrap();
+    tc.arena
+        .set_host_value(grandchild, FULL, Tensor::from_slice(&[22i64]));
+    tc.update_evictable_leaf_sets_(grandchild);
+    tc.update_evictable_leaf_sets_(child);
+    (leaf, child, grandchild)
+}
+
+#[test]
+fn drop_host_subtree_frees_the_host_chain_and_keeps_the_device_prefix() {
+    let mut tc = write_back_core();
+    let (leaf, child, _grandchild) = host_chain_under_device_leaf(&mut tc);
+    let mut tracker = HashMap::from([(FULL, 0)]);
+    let (mut df, mut hf) = (HashMap::new(), HashMap::new());
+    let (dropped, step) = tc
+        .drop_host_subtree(tc.arena.node(child).id)
+        .expect("live test node");
+    accumulate_step(step, &mut tracker, &mut df, &mut hf);
+    assert!(dropped);
+    assert!(df.is_empty());
+    assert_eq!(hf[&FULL].len(), 2);
+    assert_eq!(tc.arena.len(), 2);
+    let result = tc.match_prefix(&match_params(&vec![1, 2, 3, 4, 5]));
+    assert_eq!(result.device_prefix_len, 2);
+    assert_eq!(result.best_match_node_id, tc.arena.node(leaf).id);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn drop_host_subtree_bails_on_a_locked_descendant() {
+    let mut tc = write_back_core();
+    let (_leaf, child, grandchild) = host_chain_under_device_leaf(&mut tc);
+    tc.arena
+        .node_mut(grandchild)
+        .set_lock_ref_(ValueSlotIdx::host(FULL), 1);
+    let (dropped, step) = tc
+        .drop_host_subtree(tc.arena.node(child).id)
+        .expect("live test node");
+    assert!(!dropped);
+    assert!(step.host_frees.is_empty());
+    assert_eq!(tc.arena.len(), 4);
+}
+
+#[test]
+fn drop_host_subtree_declines_a_device_node() {
+    let mut tc = write_back_core();
+    let (leaf, _child, _grandchild) = host_chain_under_device_leaf(&mut tc);
+    let (dropped, _step) = tc
+        .drop_host_subtree(tc.arena.node(leaf).id)
+        .expect("live test node");
+    assert!(!dropped);
+    assert_eq!(tc.arena.len(), 4);
+}
+
 #[test]
 fn write_back_eviction_frees_the_device_value_exactly_once() {
     // The backup pass must not free the device value the DMA still reads;

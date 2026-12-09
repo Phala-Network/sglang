@@ -2186,6 +2186,49 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         result.is_dropped = True
         return result
 
+    def drop_host_subtree(self, node_id: NodeId) -> DropSubtreeNoHostResult:
+        result = DropSubtreeNoHostResult(is_dropped=False)
+        top = self.node_by_id(node_id)
+        nodes: list[UnifiedTreeNode] = []
+        stack = [top]
+        while stack:
+            cur = stack.pop()
+            if (
+                cur is self.root_node
+                or not cur.evicted
+                or not cur.backuped
+                or cur.write_through_pending_id is not None
+                or cur.load_back_pending_id is not None
+                or any(
+                    cd.lock_ref > 0 or cd.host_lock_ref > 0 for cd in cur.component_data
+                )
+            ):
+                return result
+            nodes.append(cur)
+            stack.extend(cur.children.values())
+        parent = top.parent
+        # Pre-order reversed: every child goes before its parent.
+        for cur in reversed(nodes):
+            self._release_all_component_layers(
+                cur,
+                StorageMedium.CPU,
+                result.tracker,
+                result.device_frees,
+                result.host_frees,
+                cache_actions=result.cache_actions,
+            )
+            self._remove_leaf_from_parent(cur)
+        self._update_evictable_leaf_sets(parent)
+        self._iteratively_delete_tombstone_leaf(
+            top,
+            result.tracker,
+            device_frees=result.device_frees,
+            host_frees=result.host_frees,
+            cache_actions=result.cache_actions,
+        )
+        result.is_dropped = True
+        return result
+
     def _release_all_component_layers(
         self,
         node: UnifiedTreeNode,

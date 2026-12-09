@@ -538,6 +538,8 @@ class Req(ReqDllmMixin):
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
         self.mamba_host_hit_length = 0
+        # The last match was cut back before host nodes the host tier refused.
+        self.host_hit_refused = False
         # PP external linker: the prefix PP0 found restorable on every stage,
         # which later stages reuse instead of probing the store. None outside PP.
         self.external_cache_hit_length: Optional[int] = None

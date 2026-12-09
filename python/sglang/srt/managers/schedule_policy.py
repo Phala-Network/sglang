@@ -2359,6 +2359,7 @@ class PrefillAdder:
                                 best_match_node=req.best_match_node,
                                 host_hit_length=req.host_hit_length,
                                 req=req,
+                                retry_refused=True,
                             )
                         )
                 if loaded is None:

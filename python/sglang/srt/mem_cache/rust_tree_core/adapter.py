@@ -1468,6 +1468,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         result = DropSubtreeNoHostResult(is_dropped=binding_result.dropped)
         return self._fill_evict_result(binding_result, result)
 
+    def drop_host_subtree(self, node_id: NodeId) -> DropSubtreeNoHostResult:
+        binding_result = self._binding.drop_host_subtree(node_id)
+        result = DropSubtreeNoHostResult(is_dropped=binding_result.dropped)
+        return self._fill_evict_result(binding_result, result)
+
     def mark_write_through_pending(
         self, node_ids: list[NodeId], ack_id: NodeId
     ) -> list[NodeId]:

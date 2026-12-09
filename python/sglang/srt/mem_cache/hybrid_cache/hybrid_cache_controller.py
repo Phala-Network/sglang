@@ -364,6 +364,13 @@ def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
 
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
+    # Whether the last ``load`` that returned None was refused for good: the host
+    # tier can no longer read those copies back, so a retry would be refused
+    # again. SGLang's own load never refuses; a host tier that wraps it may.
+    # The verdict must agree across the ranks that replicate this tree (TP):
+    # the cache marks and drops nodes on it without a collective, so a
+    # rank-local refusal would make the trees diverge.
+    load_refused: bool = False
 
     def _register_thread_trace_info(self, thread_label: str) -> None:
         """Register the storage thread's caller and rank attribution."""
@@ -1297,6 +1304,7 @@ class HybridCacheController(BaseHiCacheController):
         or into caller-owned ``device_indices`` (kept on failure); side pools
         bind their device slots against ``anchor_indices`` (default: the KV
         destination rows)."""
+        self.load_refused = False
         need_load_kv = host_indices.numel() > 0
         caller_owned = device_indices is not None
 

@@ -40,7 +40,6 @@ from sglang.srt.constrained.base_grammar_backend import (
 from sglang.srt.constrained.json_schema_resources import bound_xgrammar_json_schema
 from sglang.srt.constrained.json_schema_validation import UnsupportedJSONSchemaFeature
 from sglang.srt.constrained.utils import is_legacy_structural_tag
-from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_pin_memory_available
 
@@ -260,11 +259,12 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             self.cache_limit_bytes if self.cache_limit_bytes > 0 else 1 << 62,
             256 << 20,
         )
-        threads = envs.SGLANG_XGRAMMAR_MAX_THREADS.get()
+        # phala: two native compile threads (the default is 8), as many as
+        # BaseGrammarBackend.COMPILER_WORKERS.
         self.grammar_compiler = GrammarCompiler(
             tokenizer_info=tokenizer_info,
             cache_limit_bytes=compiler_limit,
-            max_threads=threads if threads > 0 else 8,
+            max_threads=2,
         )
         self._framing_compiler = self._new_framing_compiler(tokenizer_info)
         self.vocab_size = vocab_size

@@ -13,6 +13,7 @@
 # ==============================================================================
 """The baseclass of a backend for reasoner grammar-guided constrained decoding."""
 
+import json
 import logging
 from collections import OrderedDict
 from concurrent.futures import Future
@@ -24,6 +25,7 @@ from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 from sglang.srt.environ import envs
 from sglang.srt.parser.reasoning_parser import (
     BaseReasoningFormatDetector,
+    KimiK3Detector,
     ReasoningParser,
 )
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
@@ -41,6 +43,8 @@ _OPEN_ANSWER_VARIANT = "open_answer"
 _THINK_BUDGET_VARIANT = "think_budget="
 # Arbitrary bound; budgets are a per-request knob, so only recent variants stay cached.
 _BUDGET_VARIANT_CACHE_SIZE = 32
+# phala: K3 JSON answers compile per thinking mode (index = require_reasoning).
+_KIMIK3_JSON_VARIANTS = ("k3_answer", "k3_reasoning")
 
 
 class ReasonerGrammarObject(BaseGrammarObject):
@@ -582,6 +586,17 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                     "by the tokenizer."
                 )
         self._enable_strict_thinking = enable_strict_thinking
+        # phala: a K3 JSON answer is constrained from the first token (see
+        # kimik3_json_schema). That takes XGrammar structural tags, whose JSON
+        # admits any whitespace.
+        self._kimik3_json = False
+        if isinstance(detector, KimiK3Detector):
+            from .xgrammar_backend import XGrammarGrammarBackend
+
+            self._kimik3_json = (
+                isinstance(grammar_backend, XGrammarGrammarBackend)
+                and grammar_backend.any_whitespace
+            )
         self._answer_frame = reasoning_parser.detector.get_answer_frame()
         if self._answer_frame is not None:
             self.grammar_backend.reserve_framing_tokens(
@@ -668,8 +683,14 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         *,
         input_ids: Sequence[int],
         thinking_budget: Optional[int],
+        require_reasoning: bool = False,
     ) -> Tuple[str, str]:
         key_type, key_string = key
+        if self._kimik3_json and key_type == "json":
+            return (
+                f"json:{_KIMIK3_JSON_VARIANTS[bool(require_reasoning)]}",
+                key_string,
+            )
         if not self._is_framed(key_type):
             return key
         if self._answer_frame.ends_in_open_answer_block(input_ids):
@@ -717,6 +738,10 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
     ) -> Optional[BaseGrammarObject]:
         key_type, _, variant = key[0].partition(":")
         key = (key_type, key[1])
+        if variant in _KIMIK3_JSON_VARIANTS:
+            return self._init_kimik3_json(
+                key[1], variant == _KIMIK3_JSON_VARIANTS[True]
+            )
         ret = self.grammar_backend._init_value_dispatch(key, reasoning)
         if ret is None or isinstance(ret, InvalidGrammarObject):
             return ret
@@ -754,4 +779,22 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                 in_answer_block=in_answer_block,
                 max_think_tokens=max_think_tokens,
             ),
+        )
+
+    def _init_kimik3_json(
+        self, key_string: str, reasoning: bool
+    ) -> Optional[BaseGrammarObject]:
+        """The answer grammar covers the whole K3 output, reasoning included,
+        so it is not deferred to a reasoning end."""
+        from .kimik3_json_schema import json_response_format
+
+        try:
+            schema = {} if key_string == "$$ANY$$" else json.loads(key_string)
+            tag = json_response_format(
+                schema, reasoning, self.grammar_backend.max_whitespace_cnt
+            )
+        except ValueError as e:  # e.g. JSONDecodeError, UnsupportedJSONSchemaFeature
+            return InvalidGrammarObject(str(e))
+        return self.grammar_backend._init_value_dispatch(
+            ("structural_tag", json.dumps(tag)), reasoning
         )

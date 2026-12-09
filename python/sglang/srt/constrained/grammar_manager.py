@@ -143,7 +143,11 @@ class GrammarManager:
                 f"Grammar compilation raised an exception: {e}, "
                 f"grammar_key={req.grammar_key}"
             )
-            grammar_obj = InvalidGrammarObject(f"Grammar compilation failed: {e}")
+            grammar_obj = InvalidGrammarObject(
+                f"Grammar compilation failed: {e}",
+                status_code=500,
+                error_type="InternalServerError",
+            )
             outcome = (grammar_obj, self._grammar_error(grammar_obj), False)
         else:
             if isinstance(grammar_obj, InvalidGrammarObject):
@@ -288,6 +292,7 @@ class GrammarManager:
                     key,
                     input_ids=req.origin_input_ids,
                     thinking_budget=self._get_request_thinking_bounds(req)[1],
+                    require_reasoning=req.require_reasoning,
                 )
 
                 value, cache_hit = self.grammar_backend.get_cached_or_future_value(
@@ -543,7 +548,9 @@ class GrammarManager:
                 self._abort_invalid_grammar(req, req.grammar_key[0], req.grammar)
             else:
                 req.set_finish_with_abort(
-                    f"Grammar preprocessing timed out: {req.grammar_key=}"
+                    "Grammar preprocessing timed out",
+                    status_code=504,
+                    err_type="TimeoutError",
                 )
 
         return return_reqs

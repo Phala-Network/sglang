@@ -13,7 +13,6 @@ from sglang.srt.constrained.base_grammar_backend import (
     InvalidGrammarObject,
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
-from sglang.srt.environ import envs
 
 
 class Grammar(BaseGrammarObject):
@@ -132,8 +131,8 @@ class TestSingleflight(unittest.TestCase):
 class TestPendingAdmission(unittest.TestCase):
     def backend(self, compiles=2, nbytes=1 << 20):
         with (
-            envs.SGLANG_GRAMMAR_MAX_PENDING_COMPILES.override(compiles),
-            envs.SGLANG_GRAMMAR_MAX_PENDING_BYTES.override(nbytes),
+            patch.object(BaseGrammarBackend, "MAX_PENDING_COMPILES", compiles),
+            patch.object(BaseGrammarBackend, "MAX_PENDING_BYTES", nbytes),
         ):
             return Backend()
 
@@ -182,7 +181,7 @@ class TestPendingAdmission(unittest.TestCase):
     def test_pipeline_parallel_has_no_pending_limit(self):
         parallel = SimpleNamespace(pp_size=2)
         with (
-            envs.SGLANG_GRAMMAR_MAX_PENDING_COMPILES.override(1),
+            patch.object(BaseGrammarBackend, "MAX_PENDING_COMPILES", 1),
             patch(
                 "sglang.srt.constrained.base_grammar_backend.get_parallel",
                 return_value=parallel,
@@ -196,14 +195,14 @@ class TestPendingAdmission(unittest.TestCase):
 
 class TestCacheBounds(unittest.TestCase):
     def test_entry_bound(self):
-        with envs.SGLANG_GRAMMAR_CACHE_MAX_ENTRIES.override(2):
+        with patch.object(BaseGrammarBackend, "CACHE_MAX_ENTRIES", 2):
             b = Backend()
         for name in "abc":
             b.set_cache(key(name), Grammar(name))
         self.assertEqual(list(b.cache), [key("b"), key("c")])
 
     def test_invalid_entries_have_their_own_bound(self):
-        with envs.SGLANG_GRAMMAR_INVALID_CACHE_MAX_ENTRIES.override(2):
+        with patch.object(BaseGrammarBackend, "INVALID_CACHE_MAX_ENTRIES", 2):
             b = Backend()
         b.set_cache(key("good"), Grammar("good"))
         for i in range(5):
@@ -214,7 +213,7 @@ class TestCacheBounds(unittest.TestCase):
         self.assertEqual(b._invalid_cache_bytes, b._cache_entry_bytes[key("bad4")])
 
     def test_invalid_byte_bound(self):
-        with envs.SGLANG_GRAMMAR_INVALID_CACHE_MAX_BYTES.override(1):
+        with patch.object(BaseGrammarBackend, "INVALID_CACHE_MAX_BYTES", 1):
             b = Backend()
         b.set_cache(key("bad"), InvalidGrammarObject("bad"))
         self.assertEqual((len(b.cache), b._invalid_cache_bytes), (0, 0))
@@ -281,7 +280,7 @@ class TestManager(unittest.TestCase):
         self.assertIn(key("a"), b.cache)
 
     def test_capacity_rejection_aborts_with_503(self):
-        with envs.SGLANG_GRAMMAR_MAX_PENDING_COMPILES.override(1):
+        with patch.object(BaseGrammarBackend, "MAX_PENDING_COMPILES", 1):
             b = Backend()
         mgr = manager(b)
         first, second = request("a", "r1"), request("b", "r2")

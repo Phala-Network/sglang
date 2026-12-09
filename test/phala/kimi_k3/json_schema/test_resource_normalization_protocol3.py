@@ -490,9 +490,11 @@ class NativeResourceNormalization(unittest.TestCase):
                 self.assertTrue(_is_grammar_accept_string(grammar, wire(good)))
                 self.assertFalse(_is_grammar_accept_string(grammar, wire(bad)))
 
-    def test_actual_native(self):
+    def test_actual_native_and_json_format(self):
         import xgrammar as xgr
         from xgrammar.testing import _is_grammar_accept_string
+
+        from sglang.srt.constrained.kimik3_json_schema import json_response_format
 
         def accepts(grammar, value):
             return _is_grammar_accept_string(
@@ -510,6 +512,11 @@ class NativeResourceNormalization(unittest.TestCase):
                 self.assertFalse(accepts(grammar, bad))
                 self.assertFalse(accepts(grammar, {}))
                 self.assertFalse(accepts(grammar, dict(good, extra=1)))
+                native = xgr.Grammar.from_structural_tag(
+                    json.dumps(json_response_format(schema, False))
+                )
+                self.assertTrue(accepts(native, good))
+                self.assertFalse(accepts(native, bad))
 
     def test_allof_unproven_siblings_and_intersections_refused(self):
         from sglang.srt.entrypoints.openai.protocol import Tool

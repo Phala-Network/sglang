@@ -74,7 +74,7 @@ def _alloc_symm(
 
 
 class NVLinkVocabGather(VocabGather):
-    """The NVLink collectives on the group's multicast symmetric workspace.
+    """The NVLink collectives on the group's symmetric workspace.
 
     A slice that fits one slot of the push plane takes the push kernel into a
     fresh tensor; a larger one that fits ``pull_out`` takes the pull kernel into
@@ -100,7 +100,7 @@ class NVLinkVocabGather(VocabGather):
         self.fallback = fallback
         self.pull_out: Optional[torch.Tensor] = None
         self.pull_mc_ptr = 0
-        if symm_rows > 0:
+        if symm_rows > 0 and lease.has_multicast:
             out, mc_ptr = _alloc_symm(
                 group, (self.world_size * symm_rows, local_width), dtype
             )
@@ -201,7 +201,11 @@ def _nvlink_lease(group, *, local_width: int, dtype: torch.dtype, symm_rows: int
             semaphores=int(symm_rows > 0),
         ),
     )
-    if lease is None or not lease.has_multicast:
+    if lease is None:
+        return None
+    # Without multicast (e.g. GPU CC with NVLink encryption) only the push kernel
+    # runs, and only below 8 ranks: from 8 up it stores through the multicast plane.
+    if not lease.has_multicast and lease.world_size >= 8:
         return None
     return lease
 
@@ -228,10 +232,11 @@ def make_vocab_gather(
     symm_rows: Optional[int] = None,
 ) -> VocabGather:
     """The gather for ``group``: local for a group of one, NVLink when the
-    group's symmetric workspace has multicast (and ``prefer_nvlink``),
-    the NCCL ring otherwise. ``symm_rows`` is the row capacity of the NVLink
-    gather's symmetric-memory output for slices past the push slot; None sizes
-    it for the server's largest batch, 0 leaves those slices to NCCL."""
+    group has a symmetric workspace (and ``prefer_nvlink``; without multicast
+    only below 8 ranks, push path only), the NCCL ring otherwise. ``symm_rows``
+    is the row capacity of the NVLink gather's symmetric-memory output for
+    slices past the push slot (needs multicast); None sizes it for the server's
+    largest batch, 0 leaves those slices to NCCL."""
     if group is None or group.world_size == 1:
         return LocalVocabGather()
     nccl = NcclVocabGather(group)

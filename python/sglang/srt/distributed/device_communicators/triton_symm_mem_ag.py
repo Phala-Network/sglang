@@ -468,6 +468,8 @@ class MultimemAllGatherer:
     ):
         self._max_tokens = int(max_tokens)
         self._skip_entry_sync = skip_entry_sync
+        self._vocab_gather = None
+        self._vocab_gather_key = None
         # None => always NCCL; _UNINIT => build on first eager call.
         if not get_platform().is_cuda:
             # Multimem symmetric-memory all-gather is an NVLink/CUDA feature;
@@ -534,10 +536,31 @@ class MultimemAllGatherer:
                 skip_entry_sync=self._skip_entry_sync,
                 safe=False,
             )
+        if x.dim() == 2 and x.is_contiguous():
+            return self._get_vocab_gather(x)(x)
         # Lazy import avoids a module-load dependency on the distributed facade.
         from sglang.srt.distributed import tensor_model_parallel_all_gather
 
         return tensor_model_parallel_all_gather(x, dim=-1)
+
+    def _get_vocab_gather(self, x: torch.Tensor):
+        # Where multimem does not apply (no multicast, e.g. under GPU CC, or an
+        # input outside its contract): the NVLink push gather when the group's
+        # workspace allows it, NCCL otherwise; the layout of an all-gather on the
+        # last dim.
+        key = (x.shape[-1], x.dtype)
+        if self._vocab_gather_key != key:
+            # Lazy imports avoid a module-load dependency on the distributed facade.
+            from sglang.srt.distributed import get_tp_group
+            from sglang.srt.distributed.device_communicators.vocab_gather import (
+                make_vocab_gather,
+            )
+
+            self._vocab_gather = make_vocab_gather(
+                get_tp_group(), local_width=x.shape[-1], dtype=x.dtype, symm_rows=0
+            )
+            self._vocab_gather_key = key
+        return self._vocab_gather
 
     @property
     def prebuild_pending(self) -> bool:

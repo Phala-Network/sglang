@@ -38,6 +38,15 @@ logger = logging.getLogger(__name__)
 TREE_TRAVERSE_TIME_THRESHOLD = 1  # TODO: set this properly
 
 
+def _constrains(grammar: Optional[BaseGrammarObject]) -> bool:
+    """Whether the grammar's mask can differ from the identity (a reasoning
+    wrapper without a grammar, past its reasoning, masks nothing)."""
+    return (
+        grammar is not None
+        and getattr(grammar, "vocab_mask_is_unconstrained", False) is not True
+    )
+
+
 def build_grammar_mask(
     grammars: Optional[List[Optional[BaseGrammarObject]]],
     *,
@@ -45,10 +54,11 @@ def build_grammar_mask(
     device: str,
 ) -> Optional[GrammarMask]:
     """The vocab mask for the grammars' current state, one row per request."""
-    if not grammars:
+    first_grammar = next(
+        (grammar for grammar in grammars or () if _constrains(grammar)), None
+    )
+    if first_grammar is None:
         return None
-
-    first_grammar = next(grammar for grammar in grammars if grammar)
 
     vocab_mask = first_grammar.allocate_vocab_mask(
         vocab_size=vocab_size,
@@ -61,7 +71,7 @@ def build_grammar_mask(
     entries = [
         GrammarRow(row=row, grammar=grammar)
         for row, grammar in enumerate(grammars)
-        if grammar and not grammar.finished and not grammar.is_terminated()
+        if _constrains(grammar) and not grammar.finished and not grammar.is_terminated()
     ]
     first_grammar.fill_vocab_mask_batched(entries, vocab_mask)
 
@@ -239,12 +249,14 @@ def build_verify_grammar_mask(
     """Call after the target verify launch: the host work overlaps that forward.
     Under overlap, call it after the sampling barrier, which advances the FSM.
     """
+    # An identity mask is not copied or applied; the walk still runs, as before.
+    unconstrained = not any(_constrains(grammar) for grammar in grammars)
     vocab_mask, grammar = _generate_token_bitmask(
         grammars,
         *tree.resolve(),
         vocab_size,
     )
-    if vocab_mask is None:
+    if vocab_mask is None or unconstrained:
         return None
 
     # non_blocking is safe: the bitmask is pinned and stream order precedes apply_vocab_mask.

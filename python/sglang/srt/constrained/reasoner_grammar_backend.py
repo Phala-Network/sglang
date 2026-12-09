@@ -196,6 +196,12 @@ class ReasonerGrammarObject(BaseGrammarObject):
     def _is_generation(self):
         return self.tokens_after_end >= 0
 
+    @property
+    def vocab_mask_is_unconstrained(self) -> bool:
+        # Generation cannot re-enter thinking, so every later mask is the
+        # identity too until a rollback, which re-evaluates this.
+        return self.grammar is None and self._is_generation()
+
     def transfer_state(self, token: int) -> None:
         if self._is_thinking():
             previous_match = self._matched_think_end_tokens

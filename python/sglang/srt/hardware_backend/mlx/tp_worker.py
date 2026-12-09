@@ -253,10 +253,10 @@ class MlxTpModelWorker(TpModelWorker):
         if not has_grammar and sinfo.logit_bias is None:
             return None
         combined = torch.zeros(len(batch.reqs), sinfo.vocab_size, dtype=torch.float32)
-        if has_grammar:
-            grammar_mask = build_grammar_mask(
-                sinfo.grammars, vocab_size=sinfo.vocab_size, device=sinfo.device
-            )
+        grammar_mask = build_grammar_mask(
+            sinfo.grammars, vocab_size=sinfo.vocab_size, device=sinfo.device
+        )
+        if grammar_mask is not None:
             grammar_mask.grammar.apply_vocab_mask(
                 logits=combined,
                 vocab_mask=grammar_mask.vocab_mask.to("cpu"),

@@ -319,22 +319,26 @@ class TestQwen35ThinkingBounds(Qwen35TestCase):
             adapted, _ = self.chat._convert_to_internal_request(request)
         return adapted
 
-    def test_max_bound_reaches_internal_request(self):
+    def test_bounds_reach_internal_request(self):
         self.strict_thinking()
         for kwargs, expected in (
-            ({"reasoning_effort": "medium"}, 4096),
-            ({}, 8192),
-            ({"reasoning": {"max_tokens": 1536}}, 1536),
+            ({"reasoning_effort": "medium"}, (128, 4096)),
+            ({}, (384, 8192)),
+            ({"reasoning": {"max_tokens": 1536}}, (72, 1536)),
         ):
             with self.subTest(kwargs=kwargs):
                 adapted = self.convert(_request(max_tokens=16384, **kwargs))
                 self.assertTrue(adapted.require_reasoning)
-                self.assertEqual(adapted.max_thinking_tokens, expected)
+                self.assertEqual(
+                    (adapted.min_thinking_tokens, adapted.max_thinking_tokens),
+                    expected,
+                )
 
         adapted = self.convert(
             _request(max_tokens=16384, chat_template_kwargs={"enable_thinking": False})
         )
         self.assertFalse(adapted.require_reasoning)
+        self.assertIsNone(adapted.min_thinking_tokens)
         self.assertIsNone(adapted.max_thinking_tokens)
 
 

@@ -1093,6 +1093,13 @@ class ChatCompletionRequest(PDRoutingFields):
         exclude=True,
         description="Maximum reasoning tokens normalized from reasoning.max_tokens.",
     )
+    include_reasoning: Optional[StrictBool] = Field(
+        default=None,
+        description="Legacy OpenRouter control: false equals reasoning.exclude=true; "
+        "true, without another reasoning control, turns reasoning on.",
+    )
+    # Hide reasoning from the response; normalized from reasoning.exclude.
+    reasoning_exclude: bool = Field(default=False, exclude=True, repr=False)
     task: Optional[
         Literal["action", "query", "authority", "domain", "title", "read_url"]
     ] = Field(
@@ -1214,6 +1221,17 @@ class ChatCompletionRequest(PDRoutingFields):
         r = values.get("reasoning")
         thinking = None
 
+        include_reasoning = values.get("include_reasoning")
+        if include_reasoning is not None and not isinstance(include_reasoning, bool):
+            raise ValueError("include_reasoning must be a boolean")
+        # reasoning.exclude outranks the legacy include_reasoning.
+        if isinstance(r, dict) and "exclude" in r:
+            if not isinstance(r["exclude"], bool):
+                raise ValueError("reasoning.exclude must be a boolean")
+            values["reasoning_exclude"] = r["exclude"]
+        elif include_reasoning is not None:
+            values["reasoning_exclude"] = not include_reasoning
+
         if r is not None and isinstance(r, dict):
             if "max_tokens" in r:
                 max_tokens = r["max_tokens"]
@@ -1227,15 +1245,18 @@ class ChatCompletionRequest(PDRoutingFields):
             if effort is not None:
                 values["reasoning_effort"] = _parse_effort(effort, "reasoning effort")
 
-            enabled = (
-                r.get("enabled")
-                if r.get("enabled") is not None
-                else r.get("enable", False)
-            )
+            enabled = r.get("enabled")
+            if enabled is None:
+                enabled = r.get("enable")
             if isinstance(enabled, str):
                 enabled = enabled.strip().lower() in {"1", "true", "yes", "y", "on"}
-            if enabled:
-                thinking = True
+            if enabled is not None:
+                thinking = bool(enabled)
+
+        # Hiding reasoning alone leaves it on; nested controls and effort
+        # outrank include_reasoning=true.
+        if thinking is None and include_reasoning is True:
+            thinking = True
 
         # thinking.effort outranks reasoning.effort and reasoning_effort;
         # chat_template_kwargs still wins, since renderers only fill unset keys.

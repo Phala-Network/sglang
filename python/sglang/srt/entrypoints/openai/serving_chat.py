@@ -896,7 +896,10 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 request,
                 finish_reason_type,
             )
-            if reasoning_text:
+            if reasoning_text and request.reasoning_exclude:
+                # Hidden reasoning is still parsed; its logprobs go nowhere.
+                remaining_logprobs = None
+            elif reasoning_text:
                 usage = None
                 if continuous_usage_stats:
                     usage = UsageProcessor.calculate_token_usage(
@@ -922,11 +925,15 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                 remaining_logprobs = None
 
             reasoning_parser = reasoning_parser_dict.get(index)
-            if reasoning_parser is not None and wire.ends_reasoning(
-                index,
-                reasoning_parser.detector,
-                reasoning_text,
-                finishing=finishing,
+            if (
+                not request.reasoning_exclude
+                and reasoning_parser is not None
+                and wire.ends_reasoning(
+                    index,
+                    reasoning_parser.detector,
+                    reasoning_text,
+                    finishing=finishing,
+                )
             ):
                 yield build_sse_content(
                     omit_null_reasoning=wire.omit_null_delta,
@@ -1395,7 +1402,7 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
             processed_messages.require_reasoning
             and self._continues_open_reasoning(request),
         )
-        max_thinking_tokens = None
+        min_thinking_tokens = max_thinking_tokens = None
         if processed_messages.require_reasoning:
             if self._uses_glm53_chat_template():
                 max_thinking_tokens = self._glm53_max_thinking_tokens(
@@ -1413,7 +1420,8 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                     sampling_params.get("max_new_tokens"),
                     request.reasoning_max_tokens,
                 )
-                max_thinking_tokens = bounds[1] if bounds is not None else None
+                if bounds is not None:
+                    min_thinking_tokens, max_thinking_tokens = bounds
             else:
                 max_thinking_tokens = self._deepseek_v4_max_thinking_tokens(
                     sampling_params.get("max_new_tokens"),
@@ -1483,6 +1491,7 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
             require_reasoning=processed_messages.require_reasoning,
+            min_thinking_tokens=min_thinking_tokens,
             max_thinking_tokens=max_thinking_tokens,
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
@@ -3211,6 +3220,10 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
             choice_logprobs = None
             if request.logprobs:
                 choice_logprobs = self._process_response_logprobs(ret_item)
+                if request.reasoning_exclude:
+                    # Hidden reasoning leads the output; its logprobs go nowhere.
+                    reasoning_len = ret_item["meta_info"].get("reasoning_tokens") or 0
+                    del choice_logprobs.content[:reasoning_len]
 
             # Handle hidden states
             hidden_states = process_hidden_states_from_ret(ret_item, request)
@@ -3307,7 +3320,8 @@ class OpenAIServingChat(Glm53ReasoningMixin, Qwen35ChatMixin, OpenAIServingBase)
                     # Only K2 templates replay empty reasoning; other parsers report None.
                     reasoning_content=(
                         reasoning_text
-                        if reasoning_text or self.reasoning_parser == "k2_horizon"
+                        if (reasoning_text or self.reasoning_parser == "k2_horizon")
+                        and not request.reasoning_exclude
                         else None
                     ),
                 ),

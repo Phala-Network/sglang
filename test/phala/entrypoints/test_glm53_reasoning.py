@@ -125,7 +125,10 @@ class TestGlm53ReasoningOff(Glm53TestCase):
             ({"chat_template_kwargs": {"enable_thinking": False}}, False),
             ({"chat_template_kwargs": {"thinking": False}}, False),
             ({}, True),
+            ({"reasoning": {"enabled": False}}, False),
+            ({"reasoning": {"enable": False}}, False),
             ({"reasoning": {"exclude": True}}, True),
+            ({"include_reasoning": False}, True),
         ):
             with self.subTest(control=control):
                 request = ChatCompletionRequest(
@@ -512,6 +515,7 @@ class TestGlm53ThinkingBudget(Glm53TestCase):
                     eos_token_ids={ids["<eop>"]},
                 )
                 if scheduled.sampling_params.ebnf is not None:
+                    _, max_budget = manager._get_request_thinking_bounds(scheduled)
                     key = reasoner.get_request_grammar_key(
                         (
                             (
@@ -522,7 +526,7 @@ class TestGlm53ThinkingBudget(Glm53TestCase):
                             scheduled.sampling_params.ebnf,
                         ),
                         input_ids=scheduled.origin_input_ids,
-                        thinking_budget=manager._get_request_thinking_budget(scheduled),
+                        thinking_budget=max_budget,
                     )
                     reasoner.set_cache(
                         key,

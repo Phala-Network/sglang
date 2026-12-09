@@ -372,6 +372,7 @@ def token_output_sse_chunks(
     reasoning: str,
     content: str,
     tool_calls: list[ToolCall],
+    request: ChatCompletionRequest,
 ) -> list[str]:
     """One streamed step of a token-level output parser: a reasoning chunk, a content
     chunk, then one chunk per tool call; the step's logprobs ride on the first."""
@@ -381,6 +382,10 @@ def token_output_sse_chunks(
         DeltaMessage,
     )
     from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+
+    if reasoning and request.reasoning_exclude:
+        # Hidden reasoning is still parsed; its logprobs go nowhere.
+        reasoning, logprobs = None, None
 
     fields = dict(
         chunk_id=chunk_id, created=created, model=model, index=index, usage=usage

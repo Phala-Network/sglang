@@ -335,6 +335,7 @@ from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
 )
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.managers.scheduler_components.phala_admission import PhalaAdmission
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
@@ -565,6 +566,8 @@ class Scheduler(
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
+    # Optional admission knobs; all off until init_chunked_prefill reads them.
+    phala_admission: PhalaAdmission = PhalaAdmission()
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
@@ -1566,6 +1569,7 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.phala_admission = PhalaAdmission(self)
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -4972,7 +4976,9 @@ class Scheduler(
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
-        elif self._should_defer_prefill(running_batch):
+        elif self._should_defer_prefill(running_batch) or (
+            self.phala_admission.defer_prefill(running_batch)
+        ):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
         else:
@@ -5017,6 +5023,7 @@ class Scheduler(
         # back as last_batch and is filtered in place, not merged with itself.
         ret = self.dp_attn_adapter.maybe_convert_decode_to_extend(ret)
         self._arm_prefill_decode_interval(ret)
+        self.phala_admission.note_batch(ret)
 
         # Handle ngram embedding
         ret = self.ngram_embedding_manager.prepare_for_forward(
@@ -5286,7 +5293,8 @@ class Scheduler(
             prefill_delayer_single_pass = None
 
         # Determine chunked_prefill_size for this batch
-        chunked_prefill_size = self.chunked_prefill_size
+        boost_chunk = self.phala_admission.mid_boost()
+        chunked_prefill_size = boost_chunk or self.chunked_prefill_size
         if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
             history_len = self.chunked_req.prefix_len
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
@@ -5342,6 +5350,7 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
+            adder.chunked_req_cap = self.phala_admission.chunk_cap(adder, boost_chunk)
             if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
@@ -5531,6 +5540,13 @@ class Scheduler(
                 running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
+                if res == AddReqResult.NO_TOKEN and (
+                    self.phala_admission.skip_kv_refusal(req, adder)
+                ):
+                    self._drop_unadmitted_match(req)
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    continue
                 if res == AddReqResult.NO_TOKEN:
                     running_batch.batch_is_full = adder.batch_is_full_after_rejection(
                         req
@@ -5632,7 +5648,9 @@ class Scheduler(
                 self.tree_cache.ready_to_load_host_cache()
             )
 
+        new_batch.prefill_oom_reclaim = self.phala_admission.oom_reclaim(running_batch)
         new_batch.prepare_for_extend()
+        new_batch.prefill_oom_reclaim = None
         self.sampling_params_pool.admit(new_batch.reqs)
 
         if self.tp_worker.model_runner.prefill_aware_swa:

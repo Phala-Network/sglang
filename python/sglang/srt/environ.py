@@ -3022,6 +3022,36 @@ class Envs:
     # End with cuDevicePrimaryCtxReset and os._exit(0).
     SGLANG_STAGED_SHUTDOWN_CTX_RESET = EnvBool(True)
 
+    # phala: admission policy (managers/scheduler_components/phala_admission.py)
+    # Tokens of the chunk budget a continuing chunked prefill leaves to waiting
+    # requests that fit whole, so a short request need not wait out a long
+    # prompt (0 disables).
+    SGLANG_CHUNKED_PREFILL_SHORT_RESERVE = EnvInt(0)
+    # Also keep the short reserve for a waiting request whose prefix the host
+    # tier holds and whose KV fits beside the chunk with this margin to spare
+    # for the running requests (0 disables).
+    SGLANG_CHUNKED_PREFILL_SHORT_RESERVE_HOST_HIT_MARGIN = EnvInt(0)
+    # A waiting request with more than the short reserve and up to this chunk
+    # (minus a page) to prefill, waiting MID_BOOST_WAIT_S or more beside a
+    # chunked prefill with MID_BOOST_MIN_REMAIN or more left, prefills whole in
+    # a step of this chunk size; the chunked request keeps one page (0 disables).
+    SGLANG_CHUNKED_PREFILL_MID_BOOST_CHUNK = EnvInt(0)
+    SGLANG_CHUNKED_PREFILL_MID_BOOST_WAIT_S = EnvFloat(2.0)
+    SGLANG_CHUNKED_PREFILL_MID_BOOST_MIN_REMAIN = EnvInt(65536)
+    # A request admission refuses for KV (NO_TOKEN) is skipped, not blocking the
+    # requests behind it, for up to this many seconds after its first refusal
+    # (0 disables).
+    SGLANG_ADMISSION_SKIP_NO_TOKEN_S = EnvFloat(0.0)
+    # When a prefill KV allocation misses, retract running decode requests
+    # (requeued, their KV backed up) and retry instead of raising.
+    SGLANG_PREFILL_OOM_RETRACT = EnvBool(False)
+    # After a prefill step of PREFILL_DECODE_TIME_MIN_S or more, defer prefill
+    # for PREFILL_DECODE_TIME_RATIO of that step's time so running requests
+    # decode. Time, not steps: a chunk takes 0.1 s at short context and seconds
+    # at long context (0 disables).
+    SGLANG_PREFILL_DECODE_TIME_RATIO = EnvFloat(0.0)
+    SGLANG_PREFILL_DECODE_TIME_MIN_S = EnvFloat(0.2)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

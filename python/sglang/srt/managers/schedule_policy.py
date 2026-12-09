@@ -378,7 +378,7 @@ class SchedulePolicy:
             for r in waiting_queue:
                 match_kv_cache(r, self.tree_cache)
 
-        if self.policy == CacheAgnosticPolicy.FCFS:
+        if policy == CacheAgnosticPolicy.FCFS:
             if self.enable_priority_scheduling:
                 SchedulePolicy._sort_by_priority_and_fcfs(
                     waiting_queue, self.priority_sign
@@ -397,7 +397,10 @@ class SchedulePolicy:
                 SchedulePolicy._sort_by_dfs_weight(waiting_queue, self.tree_cache)
             elif policy == CacheAwarePolicy.HRRN:
                 SchedulePolicy._sort_by_hrrn(
-                    waiting_queue, temporary_deprioritized, processed_tokens
+                    waiting_queue,
+                    temporary_deprioritized,
+                    processed_tokens,
+                    self.priority_sign if self.enable_priority_scheduling else 0,
                 )
             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
                 if self.shortest_prefill_load_scaling is not None:
@@ -884,15 +887,20 @@ class SchedulePolicy:
     def _uncached_len(r: Req) -> int:
         """Number of tokens that must actually be prefilled for this req
         (all cache levels — device + host via hicache — counted as cached)."""
-        return max(0, len(r.origin_input_ids) - r.num_matched_prefix_tokens)
+        return max(0, r.seqlen - r.num_matched_prefix_tokens)
 
     @staticmethod
     def _sort_by_hrrn(
         waiting_queue: List[Req],
         temporary_deprioritized: Set[int],
         processed_tokens: int,
+        priority_sign: int = 0,
     ) -> None:
         """Highest Response Ratio Next, with token-based aging.
+
+        With priority scheduling (`priority_sign` is +1 or -1), requests are
+        ordered by priority first and by response ratio within a priority;
+        `priority_sign` 0 (priority scheduling off) keeps the pure HRRN order.
 
         Equivalence with classic HRRN when throughput is constant:
             ratio = 1 + wait_sec / est_prefill_time
@@ -910,15 +918,16 @@ class SchedulePolicy:
 
         def _key(r: Req):
             rid = r.rid
+            tier = (r.priority or 0) * priority_sign if priority_sign else 0
             if rid in temporary_deprioritized:
-                return (float("inf"), rid)
+                return (tier, float("inf"), rid)
             uncached = SchedulePolicy._uncached_len(r)
             if uncached <= 0:
                 # No prefill work; drain immediately.
-                return (-float("inf"), rid)
+                return (tier, -float("inf"), rid)
             waited_tokens = max(0, processed_tokens - r.arrival_processed_tokens)
             ratio_delta = waited_tokens / uncached
-            return (-ratio_delta, rid)
+            return (tier, -ratio_delta, rid)
 
         waiting_queue.sort(key=_key)
 
@@ -1201,6 +1210,8 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
+        # Cap on a non-final continuing chunk (phala_admission.chunk_cap).
+        self.chunked_req_cap: Optional[int] = None
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
@@ -1907,6 +1918,8 @@ class PrefillAdder:
         )
         if _rem_tokens is None:
             return req
+        if self.chunked_req_cap is not None and cand_extend_input_len > _rem_tokens:
+            _rem_tokens = min(_rem_tokens, self.chunked_req_cap)
         truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
@@ -1996,7 +2009,10 @@ class PrefillAdder:
 
     @capacity_decision
     def add_one_req_ignore_eos(
-        self, req: Req, truncation_align_size: Optional[int] = None
+        self,
+        req: Req,
+        truncation_align_size: Optional[int] = None,
+        has_chunked_req: bool = False,
     ):
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         if is_cp_sharded_padded():
@@ -2156,7 +2172,8 @@ class PrefillAdder:
                 cached_tokens=req.prefix_len,
             )
         else:
-            if chunk_limit <= 0:
+            # Only one chunked request at a time: a continuing one keeps it.
+            if chunk_limit <= 0 or has_chunked_req:
                 return AddReqResult.OTHER
 
             # Chunked prefill
@@ -2235,7 +2252,9 @@ class PrefillAdder:
             return AddReqResult.NO_TOKEN
 
         if req.sampling_params.ignore_eos and self.tree_cache.disable:
-            return self.add_one_req_ignore_eos(req, truncation_align_size)
+            return self.add_one_req_ignore_eos(
+                req, truncation_align_size, has_chunked_req
+            )
 
         max_new = self._swa_new_tokens(req)
         total_tokens, state_slots = self._prefill_charge(req)

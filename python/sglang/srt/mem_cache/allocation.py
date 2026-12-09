@@ -252,18 +252,23 @@ def alloc_paged_token_slots_extend(
     req_pool_indices: Optional[torch.Tensor] = None,
     batch=None,
 ):
-    out_cache_loc = _storage(tree_cache).take_extend(
-        rows=req_pool_indices,
-        prefix_lens=prefix_lens,
-        prefix_lens_cpu=prefix_lens_cpu,
-        seq_lens=seq_lens,
-        seq_lens_cpu=seq_lens_cpu,
-        last_loc=last_loc,
-        num_tokens=extend_num_tokens,
-        make_room=_room_in(tree_cache),
-        tree_cache=tree_cache,
-        batch=batch,
-    )
+    # Retracting running decodes can free KV for a retry (SGLANG_PREFILL_OOM_RETRACT).
+    reclaim = getattr(batch, "prefill_oom_reclaim", None)
+    while True:
+        out_cache_loc = _storage(tree_cache).take_extend(
+            rows=req_pool_indices,
+            prefix_lens=prefix_lens,
+            prefix_lens_cpu=prefix_lens_cpu,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens_cpu,
+            last_loc=last_loc,
+            num_tokens=extend_num_tokens,
+            make_room=_room_in(tree_cache),
+            tree_cache=tree_cache,
+            batch=batch,
+        )
+        if out_cache_loc is not None or reclaim is None or not reclaim():
+            break
 
     if out_cache_loc is None:
         error_msg = (

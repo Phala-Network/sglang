@@ -47,7 +47,16 @@ import sys
 from array import array
 from functools import lru_cache
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import msgspec
 import torch
@@ -448,6 +457,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # hicache pointer for synchronizing data loading from CPU to GPU
     hicache_consumer_index: int = -1
+
+    # Frees KV when a prefill allocation misses; returns whether it freed any.
+    prefill_oom_reclaim: Optional[Callable[[], bool]] = None
 
     # Metrics
     dp_cooperation_info: Optional[DPCooperationInfo] = None

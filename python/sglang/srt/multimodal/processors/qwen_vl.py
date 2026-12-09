@@ -1,3 +1,5 @@
+import asyncio
+import functools
 import logging
 import re
 import time
@@ -38,6 +40,7 @@ from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
 )
+from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -201,14 +204,25 @@ def _chunk_by_byte_budget(
 
 # process video, qwen-specific
 
+# phala: multimodal. Decoding and resizing up to FPS_MAX_FRAMES frames takes
+# seconds: off the event loop, one video at a time, since each already decodes
+# on up to 16 threads and two at once gained 1.2-1.4x for twice the memory.
+_VIDEO_EXECUTOR = MediaThreadPool(max_workers=1, thread_name_prefix="sglang-mm-video")
+
 
 async def preprocess_video(
     vr,
     image_factor: int = IMAGE_FACTOR,
     video_config: dict = {},
 ):
-    return preprocess_video_sync(
-        vr, image_factor=image_factor, video_config=video_config
+    return await asyncio.get_running_loop().run_in_executor(
+        _VIDEO_EXECUTOR,
+        functools.partial(
+            preprocess_video_sync,
+            vr,
+            image_factor=image_factor,
+            video_config=video_config,
+        ),
     )
 
 
@@ -299,6 +313,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
+        # phala: multimodal. The artifact path expands the placeholder ids of a
+        # tokenized prompt, so an image request need not be tokenized again.
+        self.prefer_tokenized_input = (
+            self.mm_preprocess_cache.enabled or self.uses_media_artifacts_without_cache
+        )
 
     @property
     def spatial_merge_size(self):

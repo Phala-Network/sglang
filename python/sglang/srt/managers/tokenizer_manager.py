@@ -1549,6 +1549,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             contains_mm_input or is_mossvl
         )
 
+        # phala: multimodal. A prompt whose text alone exceeds the context budget
+        # is rejected before its media are decoded. Expansion only adds tokens;
+        # truncation (auto or embedding_truncate) needs the processor's complete
+        # token sequence. Without ids yet, max_new_tokens is still checked.
+        if (
+            should_run_mm_processor
+            and not self.allow_auto_truncate
+            and not (
+                isinstance(obj, EmbeddingReqInput)
+                and obj.embedding_truncate is not None
+            )
+        ):
+            self._validate_token_budget(obj, input_ids or [], is_multimodal=False)
+
         if should_run_mm_processor:
             if obj.image_data is not None and not isinstance(obj.image_data, list):
                 obj.image_data = [obj.image_data]
@@ -1766,6 +1780,66 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         return input_ids, token_type_ids, mm_inputs
 
+    def _validate_token_budget(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        input_ids: List[int],
+        *,
+        is_multimodal: bool,
+    ) -> None:
+        """Validates the input and requested token counts against the context length."""
+        input_len = len(input_ids) if input_ids is not None else 0
+        is_bidir = isinstance(obj, GenerateReqInput) and (
+            obj.bidir_prefix_len not in (None, -1)
+        )
+        error_msg = get_input_length_error(
+            input_len=input_len,
+            max_req_input_len=self.max_req_input_len,
+            is_multimodal=is_multimodal,
+            is_bidir=is_bidir,
+        )
+        if error_msg is not None:
+            if is_multimodal or is_bidir or not self.allow_auto_truncate:
+                raise ValueError(error_msg)
+            logger.warning(
+                f"The input ({input_len} tokens) is longer than the maximum "
+                f"allowed length ({self.max_req_input_len} tokens on this "
+                "server). Truncating the input."
+            )
+            input_ids[:] = truncate_input_ids(
+                input_ids,
+                max_len=self.max_req_input_len,
+                preserve_last_token_id=self._embedding_preserve_last_token_id,
+            )
+
+        input_token_num = len(input_ids) if input_ids is not None else 0
+        input_token_num += self.num_reserved_tokens
+        max_new_tokens = obj.sampling_params.get("max_new_tokens")
+        context_max_new_tokens = self.max_req_len - input_token_num
+        if (
+            self.validate_total_tokens
+            and max_new_tokens is not None
+            and max_new_tokens > context_max_new_tokens
+        ):
+            if self.allow_auto_truncate:
+                logger.warning(
+                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
+                    f"exceeds the model's context length ({self.max_req_len} tokens "
+                    "on this server). Truncating max_new_tokens."
+                )
+                obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
+            else:
+                total_tokens = max_new_tokens + input_token_num
+                error_msg = (
+                    "Requested token count exceeds the model's maximum context length. "
+                    f"{get_context_length_sentence(self.max_req_len)} "
+                    f"You requested a total of {total_tokens} "
+                    f"tokens: {input_token_num} tokens from the input messages and "
+                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
+                    f"of tokens in the input messages or the completion to fit within the limit."
+                )
+                raise ValueError(error_msg)
+
     def _validate_one_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -1828,57 +1902,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "Nemotron Decision supports single-token reads only; "
                     "use /v1/systemone or max_new_tokens <= 1."
                 )
-        input_len = len(input_ids) if input_ids is not None else 0
-        is_bidir = isinstance(obj, GenerateReqInput) and (
-            obj.bidir_prefix_len not in (None, -1)
-        )
-        error_msg = get_input_length_error(
-            input_len=input_len,
-            max_req_input_len=self.max_req_input_len,
-            is_multimodal=is_multimodal,
-            is_bidir=is_bidir,
-        )
-        if error_msg is not None:
-            if is_multimodal or is_bidir or not self.allow_auto_truncate:
-                raise ValueError(error_msg)
-            logger.warning(
-                f"The input ({input_len} tokens) is longer than the maximum "
-                f"allowed length ({self.max_req_input_len} tokens on this "
-                "server). Truncating the input."
-            )
-            input_ids[:] = truncate_input_ids(
-                input_ids,
-                max_len=self.max_req_input_len,
-                preserve_last_token_id=self._embedding_preserve_last_token_id,
-            )
-
-        input_token_num = len(input_ids) if input_ids is not None else 0
-        input_token_num += self.num_reserved_tokens
-        max_new_tokens = obj.sampling_params.get("max_new_tokens")
-        context_max_new_tokens = self.max_req_len - input_token_num
-        if (
-            self.validate_total_tokens
-            and max_new_tokens is not None
-            and max_new_tokens > context_max_new_tokens
-        ):
-            if self.allow_auto_truncate:
-                logger.warning(
-                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
-                    f"exceeds the model's context length ({self.max_req_len} tokens "
-                    "on this server). Truncating max_new_tokens."
-                )
-                obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
-            else:
-                total_tokens = max_new_tokens + input_token_num
-                error_msg = (
-                    "Requested token count exceeds the model's maximum context length. "
-                    f"{get_context_length_sentence(self.max_req_len)} "
-                    f"You requested a total of {total_tokens} "
-                    f"tokens: {input_token_num} tokens from the input messages and "
-                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
-                    f"of tokens in the input messages or the completion to fit within the limit."
-                )
-                raise ValueError(error_msg)
+        self._validate_token_budget(obj, input_ids, is_multimodal=is_multimodal)
 
         # Validate embedding requests
         if isinstance(obj, EmbeddingReqInput) and self.is_generation:

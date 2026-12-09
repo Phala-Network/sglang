@@ -65,11 +65,18 @@ def _make_tm(
     tm.model_config.hf_config = hf_config
     tm.served_model_name = "test-model"
     tm.mm_processor = _make_mm_processor(declares_audio)
+    # phala: multimodal. The token budget is checked before media decoding.
+    tm.allow_auto_truncate = False
+    tm.max_req_input_len = tm.max_req_len = 1024
+    tm.num_reserved_tokens = 0
+    tm.validate_total_tokens = True
     return tm
 
 
 def _make_request(audio_data):
-    return GenerateReqInput(input_ids=[1, 2, 3], audio_data=audio_data)
+    return GenerateReqInput(
+        input_ids=[1, 2, 3], audio_data=audio_data, sampling_params={}
+    )
 
 
 def _run_tokenize(tm, request, language_model_only=False):

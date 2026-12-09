@@ -51,6 +51,8 @@ class MultimodalProcessorMixin:
     video_preprocessing_device = None
     precompute_hash_before_cpu_transfer = False
     keep_mm_features_on_device = False
+    # phala: multimodal. Build the processor executor for a single worker too.
+    mm_processor_off_loop = False
 
     def _worker_thread_initializer(self):
         """Runs first on every IO and processor worker thread; None runs nothing."""
@@ -117,12 +119,12 @@ class MultimodalProcessorMixin:
         ):
             logger.warning(
                 "Concurrent multimodal processing is not supported by %s; "
-                "using synchronous processing.",
+                "using one worker.",
                 type(self).__name__,
             )
             self.mm_processor_worker_num = 1
         self.mm_processor_executor = None
-        if self.mm_processor_worker_num > 1:
+        if self.mm_processor_worker_num > 1 or self.mm_processor_off_loop:
             try:
                 # A callable, not the object: subclasses finish customizing
                 # `_processor` after this returns, and the workers must clone it
@@ -134,15 +136,14 @@ class MultimodalProcessorMixin:
                 )
             except Exception:
                 logger.warning(
-                    "Unable to clone the multimodal processor for concurrent "
-                    "workers; falling back to synchronous processing.",
+                    "Unable to clone the multimodal processor for worker "
+                    "threads; falling back to synchronous processing.",
                     exc_info=True,
                 )
                 self.mm_processor_worker_num = 1
         if self.mm_processor_executor is not None:
             logger.info(
-                "Multimodal processor concurrency enabled with %d isolated "
-                "worker threads (%s).",
+                "Multimodal processor runs on %d isolated worker thread(s) (%s).",
                 self.mm_processor_worker_num,
                 "auto" if requested_mm_processor_worker_num == 0 else "explicit",
             )

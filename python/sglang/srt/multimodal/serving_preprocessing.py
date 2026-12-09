@@ -7,6 +7,7 @@ import torch
 from transformers import BaseImageProcessor
 
 from sglang.srt import platforms
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_cpu, is_npu, is_xpu
 
 logger = logging.getLogger(__name__)
@@ -15,6 +16,8 @@ T = TypeVar("T")
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+# phala: multimodal. Decode and preprocess images on the CPU.
+_FORCE_CPU_IMAGE_PREPROCESSING = envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
 
 
 def is_cuda_out_of_memory(exc: BaseException) -> bool:
@@ -65,7 +68,7 @@ def preprocessing_competes_with_the_scheduler(
     the same accelerator as the scheduler. A second preprocessing worker there
     adds device contention rather than CPU preprocessing parallelism.
     """
-    if _is_cpu or rl_on_policy_target is not None:
+    if _is_cpu or _FORCE_CPU_IMAGE_PREPROCESSING or rl_on_policy_target is not None:
         return False
     if disable_fast_image_processor:
         return False
@@ -106,7 +109,7 @@ def fast_image_processor_device(
     processor, *, base_gpu_id: int, rl_on_policy_target: Optional[str]
 ) -> Optional[str]:
     """The device for the fast image processor, or None to leave it unset."""
-    if _is_cpu or rl_on_policy_target is not None:
+    if _is_cpu or _FORCE_CPU_IMAGE_PREPROCESSING or rl_on_policy_target is not None:
         return "cpu"
     if _is_xpu:
         return "xpu"

@@ -2107,7 +2107,8 @@ class Envs:
     # Name every media identity of a request in its KV namespace, even those its
     # padded prompt binds; requests then share KV only with identical media lists.
     SGLANG_FORCE_MM_KV_NAMESPACE = EnvBool(False)
-    # Supported by Kimi-K2.5 and native diffusion RGB input preprocessing.
+    # Decode and preprocess images on the CPU (every serving processor, phala:
+    # multimodal; nvJPEG decodes one image at a time per process).
     SGLANG_FORCE_CPU_IMAGE_PREPROCESSING = EnvBool(False)
     # For pre-tokenized (list[int]) multimodal prompts,
     # preserve the user's original tokens to avoid retokenization drift.

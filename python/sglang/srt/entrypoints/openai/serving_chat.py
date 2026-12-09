@@ -488,6 +488,7 @@ class OpenAIServingChat(OpenAIServingBase):
         except Exception:
             self._tokenizer_auto_adds_specials = True
         self._prompt_text_round_trip_is_lossy = self._probe_prompt_text_round_trip()
+        self._sends_prompt_ids_with_media = self._resolve_sends_prompt_ids_with_media()
         self._uses_mistral_common_tokenizer = is_mistral_common_tokenizer(
             self.tokenizer_manager.tokenizer
         )
@@ -1201,6 +1202,12 @@ class OpenAIServingChat(OpenAIServingBase):
         pre-rendered input_ids with single placeholder ids and leave the text
         empty; pass those through rather than re-tokenizing an empty prompt.
         """
+        if (
+            self._sends_prompt_ids_with_media
+            and isinstance(processed_messages.prompt_ids, list)
+            and processed_messages.prompt_ids
+        ):
+            return "input_ids", processed_messages.prompt_ids
         # Lossy tokenizers must preserve control-token IDs. Media usually needs text
         # expansion; mistral-common image placeholders can be expanded from IDs.
         has_media = (
@@ -1233,9 +1240,19 @@ class OpenAIServingChat(OpenAIServingBase):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
 
-    def _can_reuse_text_only_prompt_ids(
-        self, processed_messages: MessageProcessingResult, is_multimodal: bool
-    ) -> bool:
+    def _resolve_sends_prompt_ids_with_media(self) -> bool:
+        # phala: multimodal. A processor that expands the placeholders of a
+        # tokenized prompt (prefer_tokenized_input) gets the rendered prompt's ids
+        # with the media, not text decoded here for it to tokenize again.
+        mm_processor = getattr(self.tokenizer_manager, "mm_processor", None)
+        return (
+            getattr(mm_processor, "prefer_tokenized_input", False) is True
+            and self._prompt_ids_match_text()
+        )
+
+    def _prompt_ids_match_text(self) -> bool:
+        """Whether the rendered prompt's ids are what the tokenizer manager would
+        tokenize from its text."""
         # Moss-VL invokes its processor for text-only requests, and that processor
         # requires the rendered text rather than pre-tokenized ids.
         is_moss_vl = (
@@ -1243,12 +1260,19 @@ class OpenAIServingChat(OpenAIServingBase):
             in self.tokenizer_manager.model_config.hf_config.architectures
         )
         return (
-            is_multimodal
-            and not is_moss_vl
+            not is_moss_vl
             and self.chat_encoding_spec is None
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
             and not self._tokenizer_auto_adds_specials
+        )
+
+    def _can_reuse_text_only_prompt_ids(
+        self, processed_messages: MessageProcessingResult, is_multimodal: bool
+    ) -> bool:
+        return (
+            is_multimodal
+            and self._prompt_ids_match_text()
             and isinstance(processed_messages.prompt_ids, list)
             and bool(processed_messages.prompt_ids)
             and not processed_messages.image_data
@@ -2370,7 +2394,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if is_multimodal and not self._sends_prompt_ids_with_media:
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
@@ -2469,7 +2493,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
+            if cache_key is not None and not self._sends_prompt_ids_with_media
             else None
         )
 

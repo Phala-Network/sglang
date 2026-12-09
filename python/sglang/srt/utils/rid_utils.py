@@ -12,6 +12,7 @@ def expand_base_rid(rid: str, num: int) -> List[str]:
             f"The rid must not start with the reserved prefix "
             f"{HEALTH_CHECK_RID_PREFIX!r}."
         )
-    # The scheduler aborts by rid prefix, so unpadded <rid>_1 would also abort <rid>_10.
+    # Zero-padded since aborts once matched by prefix (<rid>_1 hit <rid>_10);
+    # kept so the sub-rid format does not change.
     width = len(str(num - 1)) if num > 1 else 1
     return [f"{rid}_{i:0{width}d}" for i in range(num)]

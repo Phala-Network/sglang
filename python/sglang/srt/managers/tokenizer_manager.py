@@ -3349,7 +3349,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
     def abort_request(self, rid: str = "", abort_all: bool = False):
-        # Empty rid would startswith-match every request on the scheduler.
+        # An empty rid targets nothing on the scheduler; abort_all is explicit.
         if not abort_all and not rid:
             logger.warning("Ignore abort_request with empty rid and abort_all=False")
             return
@@ -3599,9 +3599,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Abort the request if the client is disconnected.
         async def abort_request():
             await asyncio.sleep(2)
+            if not hasattr(obj, "is_single"):
+                return  # Never normalized, so it registered nothing.
             rids = [obj.rid] if obj.is_single else obj.rid
-            for rid in rids:
-                if rid in self.rid_to_state:
+            for i, rid in enumerate(rids):
+                state = self.rid_to_state.get(rid)
+                # The rid may belong to a newer request by now.
+                if state is not None and state.obj is (
+                    obj if obj.is_single else obj[i]
+                ):
                     self.abort_request(rid)
 
         background_tasks = BackgroundTasks()

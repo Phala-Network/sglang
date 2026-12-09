@@ -4,6 +4,7 @@ import asyncio
 import copy
 import logging
 from typing import Callable, Generic, List, Optional, TypeVar
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,7 @@ class FanOutCommunicator(Generic[T]):
         send: Callable[[T], None],
         fan_out: int,
         mode: str = "queueing",
+        correlate: bool = False,
     ):
         self._send = send
         self._fan_out = fan_out
@@ -42,8 +44,13 @@ class FanOutCommunicator(Generic[T]):
         # Replies from DP ranks at or above this are from retired ranks.
         self._live_senders: Optional[int] = None
         self._queueing_lock = asyncio.Lock()
+        # Tag each call with a nonce the replies echo, so a reply to a cancelled
+        # call cannot complete the next one.
+        self._correlate = correlate
+        self._nonce: Optional[str] = None
 
         assert mode in ["queueing", "watching"]
+        assert not correlate or mode == "queueing"
 
     async def queueing_call(self, obj: T):
         # asyncio.Lock is FIFO-fair: a new caller cannot acquire while earlier
@@ -51,15 +58,17 @@ class FanOutCommunicator(Generic[T]):
         # arrival order. It also releases on exception/cancellation, so a
         # failed caller never blocks the callers queued behind it.
         async with self._queueing_lock:
-            if obj is not None:
-                self._send(obj)
-
             self._result_event = asyncio.Event()
             self._result_values = []
             self._result_senders = []
             self._result_fan_out = self._fan_out
+            self._nonce = uuid4().hex if self._correlate else None
             requested = self._fan_out
             try:
+                if obj is not None:
+                    if self._correlate:
+                        obj.control_nonce = self._nonce
+                    self._send(obj)
                 await self._result_event.wait()
                 # Snapshot: a straggler absorbed below must not reach the caller.
                 result_values = list(self._result_values)
@@ -72,7 +81,7 @@ class FanOutCommunicator(Generic[T]):
                 return result_values
             finally:
                 self._result_event = self._result_values = None
-                self._result_senders = self._result_fan_out = None
+                self._result_senders = self._result_fan_out = self._nonce = None
 
     async def watching_call(self, obj):
         if self._result_event is None:
@@ -122,6 +131,12 @@ class FanOutCommunicator(Generic[T]):
                 self._result_event.set()
 
     def handle_recv(self, recv_obj: T, sender: Optional[int] = None):
+        if self._correlate and (
+            self._nonce is None
+            or getattr(recv_obj, "control_nonce", None) != self._nonce
+        ):
+            logger.debug("Dropping a stale %s reply", type(recv_obj).__name__)
+            return
         if (
             self._result_values is None
             or self._result_event is None

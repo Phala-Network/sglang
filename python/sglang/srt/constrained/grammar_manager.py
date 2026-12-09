@@ -131,6 +131,22 @@ class GrammarManager:
             err_type=grammar.error_type,
         )
 
+    @staticmethod
+    def _compile_failure(e: BaseException) -> InvalidGrammarObject:
+        # Not the grammar's fault, so never cached; the text stays out of the
+        # response (an exception can quote the schema).
+        if isinstance(e, futures.CancelledError):
+            return InvalidGrammarObject(
+                "Grammar compilation was cancelled; retry later",
+                status_code=503,
+                error_type="ServiceUnavailableError",
+            )
+        return InvalidGrammarObject(
+            f"Grammar compilation failed ({type(e).__name__})",
+            status_code=500,
+            error_type="InternalServerError",
+        )
+
     def _resolve_future(self, req: Req) -> tuple[object, tuple | None, bool]:
         assert isinstance(req.grammar, futures.Future) and req.grammar_key
         cached = self._resolved_futures.get(req.grammar)
@@ -138,12 +154,12 @@ class GrammarManager:
             return cached
         try:
             grammar_obj = req.grammar.result()
-        except Exception as e:
+        except (Exception, futures.CancelledError) as e:
             logger.error(
                 f"Grammar compilation raised an exception: {e}, "
                 f"grammar_key={req.grammar_key}"
             )
-            grammar_obj = InvalidGrammarObject(f"Grammar compilation failed: {e}")
+            grammar_obj = self._compile_failure(e)
             outcome = (grammar_obj, self._grammar_error(grammar_obj), False)
         else:
             if isinstance(grammar_obj, InvalidGrammarObject):
@@ -288,6 +304,7 @@ class GrammarManager:
                     key,
                     input_ids=req.origin_input_ids,
                     thinking_budget=self._get_request_thinking_bounds(req)[1],
+                    require_reasoning=req.require_reasoning,
                 )
 
                 value, cache_hit = self.grammar_backend.get_cached_or_future_value(
@@ -501,18 +518,18 @@ class GrammarManager:
             else:
                 try:
                     req.grammar = req.grammar.result()
-                except Exception as e:
+                except (Exception, futures.CancelledError) as e:
                     logger.error(
                         f"Grammar compilation raised an exception: {e}, "
                         f"grammar_key={req.grammar_key}"
                     )
-                    req.grammar = InvalidGrammarObject(
-                        f"Grammar compilation failed: {e}"
-                    )
+                    req.grammar = self._compile_failure(e)
                     # On PP1+, PP0 already admitted and cached this key; keep the
                     # cache-hit path aligned across stages so retries cannot
-                    # leave PP1+ blocked in recv_object.
+                    # leave PP1+ blocked in recv_object. Only a 400 is cached.
                     should_cache = self.pp_rank > 0
+                    if should_cache:
+                        req.grammar = InvalidGrammarObject(req.grammar.error_message)
             self.grammar_backend.release_future(future)
             if should_cache:
                 self.grammar_backend.set_cache(req.grammar_key, req.grammar.copy())
@@ -543,7 +560,9 @@ class GrammarManager:
                 self._abort_invalid_grammar(req, req.grammar_key[0], req.grammar)
             else:
                 req.set_finish_with_abort(
-                    f"Grammar preprocessing timed out: {req.grammar_key=}"
+                    "Grammar preprocessing timed out",
+                    status_code=504,
+                    err_type="TimeoutError",
                 )
 
         return return_reqs

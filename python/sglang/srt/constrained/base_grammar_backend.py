@@ -24,7 +24,6 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import (
     get_context,
@@ -208,9 +207,8 @@ class BaseGrammarBackend:
     # Compiled grammars are kept in an LRU cache bounded by host memory. Each
     # compiled grammar holds per-vocabulary token tables, so an unbounded cache
     # leaks host memory whenever clients send a different json_schema / regex /
-    # EBNF per request. The bounds are SGLANG_GRAMMAR_CACHE_MAX_BYTES and
-    # SGLANG_GRAMMAR_CACHE_MAX_ENTRIES; failed compilations have their own,
-    # smaller SGLANG_GRAMMAR_INVALID_CACHE_* bounds inside those, so a stream of
+    # EBNF per request. The bounds are fixed: 1 GiB and 4096 entries; failed
+    # compilations have their own, smaller bounds inside those, so a stream of
     # distinct invalid schemas cannot flush the valid ones. Backends and tests
     # can still pass ``cache_limit_bytes`` to the constructor. Entries are
     # charged what the backend reports, and xgrammar's ``memory_size_bytes``
@@ -218,23 +216,29 @@ class BaseGrammarBackend:
     # exceed the budget by a few times; the entry bound caps that.
     # In-flight requests keep their own ``copy()`` of a grammar, so evicting an
     # entry is safe.
+    DEFAULT_CACHE_LIMIT_BYTES = 1 << 30
+    CACHE_MAX_ENTRIES = 4096
+    INVALID_CACHE_MAX_BYTES = 4 << 20
+    INVALID_CACHE_MAX_ENTRIES = 256
+    COMPILER_WORKERS = 2
+    # Requests whose grammar is compiling or not yet consumed; past either
+    # bound a request gets an uncached 503.
+    MAX_PENDING_COMPILES = 32
+    MAX_PENDING_BYTES = 16 << 20
     # Charged per entry when the backend has no size API (outlines, llguidance).
     NOMINAL_GRAMMAR_BYTES = 1 << 20
 
     def __init__(self, cache_limit_bytes: Optional[int] = None):
-        workers = envs.SGLANG_GRAMMAR_COMPILER_WORKERS.get()
         self.executor = ThreadPoolExecutor(
-            max_workers=workers if workers > 0 else None, thread_name_prefix="grammar"
+            max_workers=self.COMPILER_WORKERS, thread_name_prefix="grammar"
         )
         if cache_limit_bytes is None:
-            cache_limit_bytes = envs.SGLANG_GRAMMAR_CACHE_MAX_BYTES.get()
+            cache_limit_bytes = self.DEFAULT_CACHE_LIMIT_BYTES
         # <= 0 disables a bound.
         self.cache_limit_bytes = int(cache_limit_bytes)
-        self.cache_max_entries = envs.SGLANG_GRAMMAR_CACHE_MAX_ENTRIES.get()
-        self.invalid_cache_max_bytes = envs.SGLANG_GRAMMAR_INVALID_CACHE_MAX_BYTES.get()
-        self.invalid_cache_max_entries = (
-            envs.SGLANG_GRAMMAR_INVALID_CACHE_MAX_ENTRIES.get()
-        )
+        self.cache_max_entries = self.CACHE_MAX_ENTRIES
+        self.invalid_cache_max_bytes = self.INVALID_CACHE_MAX_BYTES
+        self.invalid_cache_max_entries = self.INVALID_CACHE_MAX_ENTRIES
         self.cache: OrderedDict[Tuple[str, str], BaseGrammarObject] = OrderedDict()
         self._cache_entry_bytes: Dict[Tuple[str, str], int] = {}
         self.cache_size_bytes = 0
@@ -255,10 +259,20 @@ class BaseGrammarBackend:
             pp_size = get_parallel().pp_size
         except ValueError:  # not published: direct use, e.g. in tests
             pp_size = 1
-        self.max_pending_compiles = (
-            envs.SGLANG_GRAMMAR_MAX_PENDING_COMPILES.get() if pp_size == 1 else 0
+        self.max_pending_compiles = self.MAX_PENDING_COMPILES if pp_size == 1 else 0
+        self.max_pending_bytes = self.MAX_PENDING_BYTES
+        # Lifetime counters for budget_snapshot; a reset keeps them.
+        self._observations = dict.fromkeys(
+            (
+                "cache_lookup_hits",
+                "cache_lookup_misses",
+                "capacity_rejections",
+                "compiles_started",
+                "compiles_finished",
+            ),
+            0,
         )
-        self.max_pending_bytes = envs.SGLANG_GRAMMAR_MAX_PENDING_BYTES.get()
+        self._observations.update(compile_queue_seconds=0.0, compile_wall_seconds=0.0)
 
     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
         logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
@@ -274,9 +288,10 @@ class BaseGrammarBackend:
         *,
         input_ids: Sequence[int],
         thinking_budget: Optional[int],
+        require_reasoning: bool = False,
     ) -> Tuple[str, str]:
-        """Cache key for this request's grammar; may depend on how the prompt ends
-        and on the request's thinking budget."""
+        """Cache key for this request's grammar; may depend on how the prompt ends,
+        on the request's thinking budget and on whether it reasons."""
         return key
 
     def reserve_framing_tokens(self, token_ids: Sequence[int]) -> None:
@@ -353,6 +368,9 @@ class BaseGrammarBackend:
             value = self.cache.get(key)
             if value is not None:
                 self.cache.move_to_end(key)  # mark as most recently used
+                self._observations["cache_lookup_hits"] += 1
+            else:
+                self._observations["cache_lookup_misses"] += 1
         if value is not None:
             copied_value = value.copy()
             copied_value.maybe_init_reasoning(require_reasoning)
@@ -365,6 +383,7 @@ class BaseGrammarBackend:
                 len(self._pending) >= self.max_pending_compiles
                 or 0 < self.max_pending_bytes < self._pending_bytes + weight
             ):
+                self._observations["capacity_rejections"] += 1
                 future.set_result(
                     InvalidGrammarObject(
                         "Grammar compilation capacity exhausted; retry later",
@@ -378,7 +397,11 @@ class BaseGrammarBackend:
             if is_new:
                 waiters = []
                 source = self.executor.submit(
-                    self._run_compile, key, waiters, require_reasoning
+                    self._run_compile,
+                    key,
+                    waiters,
+                    require_reasoning,
+                    time.perf_counter(),
                 )
                 source._grammar_waiters = waiters
                 self._inflight[key] = source
@@ -394,7 +417,11 @@ class BaseGrammarBackend:
         return future, False
 
     def _run_compile(
-        self, key: Tuple[str, str], waiters: List[Future], require_reasoning: bool
+        self,
+        key: Tuple[str, str],
+        waiters: List[Future],
+        require_reasoning: bool,
+        submitted: float,
     ) -> Optional[BaseGrammarObject]:
         with self._lock:
             # Every request that wanted this compile was aborted or timed out.
@@ -406,7 +433,37 @@ class BaseGrammarBackend:
                 if source is not None and source._grammar_waiters is waiters:
                     del self._inflight[key]
                 return None
-        return self._init_value_dispatch(key, require_reasoning)
+            started = time.perf_counter()
+            self._observations["compiles_started"] += 1
+            self._observations["compile_queue_seconds"] += started - submitted
+        try:
+            return self._init_value_dispatch(key, require_reasoning)
+        finally:
+            with self._lock:
+                self._observations["compiles_finished"] += 1
+                self._observations["compile_wall_seconds"] += (
+                    time.perf_counter() - started
+                )
+
+    def budget_snapshot(self) -> dict:
+        """Fixed-size cache and compile-admission figures; never blocks on the
+        compile lock and never reads keys. Cache bytes are the approximate
+        admission charge, not RSS; pending bytes cover input keys only."""
+        if not self._lock.acquire(blocking=False):
+            return {"available": False, "reason": "busy"}
+        try:
+            return {
+                "available": True,
+                "cache_entries": len(self.cache),
+                "approx_cache_bytes": self.cache_size_bytes,
+                "cache_limit_bytes": self.cache_limit_bytes,
+                "pending_requests": len(self._pending),
+                "pending_input_bytes": self._pending_bytes,
+                "inflight_compiles": len(self._inflight),
+                **self._observations,
+            }
+        finally:
+            self._lock.release()
 
     def _complete_compile(self, key: Tuple[str, str], source: Future) -> None:
         with self._lock:

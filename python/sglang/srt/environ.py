@@ -2944,6 +2944,12 @@ class Envs:
     # DynBlock): correct but slower. Without this flag the model refuses to load.
     SGLANG_K31_ALLOW_NATIVE_FALLBACK = EnvBool(False)
 
+    # phala: engram cpu_private
+    # CPU threads gathering the rows of TD-private engram tables (cpu_private), and the
+    # largest forward (in tokens) gathered on the calling thread instead.
+    SGLANG_ENGRAM_PRIVATE_GATHER_THREADS = EnvInt(4)
+    SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS = EnvInt(512)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

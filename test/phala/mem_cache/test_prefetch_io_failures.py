@@ -14,9 +14,14 @@ from unittest.mock import Mock
 
 import torch
 
-from sglang.srt.managers.cache_controller import STORAGE_BATCH_SIZE, _OrderedAcks
+from sglang.srt.managers.cache_controller import _OrderedAcks
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
-from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import (
+    STORAGE_BATCH_SIZE,
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PrefetchOperation,

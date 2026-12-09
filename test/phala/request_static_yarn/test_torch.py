@@ -9,7 +9,8 @@ import torch
 
 from sglang.srt.configs.request_static_yarn import RequestStaticYarnConfig
 from sglang.srt.layers.rotary_embedding import get_rope
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 
 PARAMETERS = {
     "rope_type": "yarn",

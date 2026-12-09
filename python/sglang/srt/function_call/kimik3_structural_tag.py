@@ -451,6 +451,40 @@ def _with_reasoning(suffix: Format, thinking_mode: bool) -> Format:
     )
 
 
+def _boundary_reasoning(
+    suffix: Format, tools_tag: TagFormat, rest: Format, after_response: Format
+) -> Format:
+    # phala: reasoning the grammar covers ends at the think close, or the model
+    # opens the response or the tools section straight from it. It cannot
+    # close the tools or the message: both are stops.
+    ends = {
+        THINK_CLOSE: [suffix],
+        RESPONSE_OPEN: [after_response],
+        TOOLS_OPEN: [
+            TagFormat(begin="", content=tools_tag.content, end=TOOLS_CLOSE),
+            rest,
+        ],
+    }
+    return OrFormat(
+        elements=[
+            SequenceFormat(
+                elements=[
+                    TagFormat(
+                        begin="",
+                        content=AnyTextFormat(
+                            excludes=[other for other in ends if other != end]
+                            + [TOOLS_CLOSE, MESSAGE_CLOSE]
+                        ),
+                        end=end,
+                    ),
+                    *following,
+                ]
+            )
+            for end, following in ends.items()
+        ]
+    )
+
+
 def _single_xtml_type(
     schema: Union[bool, Dict[str, Any]], root_schema: Dict[str, Any]
 ) -> Optional[str]:
@@ -554,7 +588,10 @@ def get_kimik3_structural_tag(
     tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = "auto",
     thinking_mode: bool = False,
     parallel_tool_calls: bool = True,
+    covers_reasoning: bool = False,
 ) -> StructuralTag:
+    """``covers_reasoning`` (phala): the tag also describes the reasoning the
+    scheduler would otherwise defer it past (reasoning in grammar)."""
     if tool_choice == "none":
         # The K3 prompt still lists the tools, so forbid the tools section
         # instead of letting raw call markup reach the content.
@@ -578,6 +615,20 @@ def get_kimik3_structural_tag(
                 _OPTIONAL_MESSAGE_CLOSE,
             ]
         )
+        rest: Format = _OPTIONAL_MESSAGE_CLOSE
+        # The response the reasoning opened must close before the tools.
+        after_response: Format = SequenceFormat(
+            elements=[
+                TagFormat(begin="", content=_RESPONSE_TEXT, end=RESPONSE_CLOSE),
+                tools_tag,
+                _OPTIONAL_MESSAGE_CLOSE,
+            ]
+        )
     else:
-        suffix = _auto_suffix(tools_tag, parallel_tool_calls)
+        suffix = after_response = _auto_suffix(tools_tag, parallel_tool_calls)
+        rest = suffix if parallel_tool_calls else _OPTIONAL_MESSAGE_CLOSE
+    if covers_reasoning:
+        return StructuralTag(
+            format=_boundary_reasoning(suffix, tools_tag, rest, after_response)
+        )
     return StructuralTag(format=_with_reasoning(suffix, thinking_mode))

@@ -489,12 +489,17 @@ def _inkling_tool_call_author_name_mode(ctx: ChatEncodingAdapterContext) -> str:
 
 
 def _build_kimi_k3(ctx: ChatEncodingAdapterContext) -> ChatEncodingAdapter:
-    from sglang.srt.entrypoints.openai.serving_kimi_k3 import (
-        KimiK3ChatEncodingAdapter,
+    # phala: K3 output contract (kimi_k3_output).
+    from sglang.srt.entrypoints.openai.kimi_k3_output import (
+        PhalaKimiK3ChatEncodingAdapter,
     )
 
-    return KimiK3ChatEncodingAdapter(
-        tokenizer=ctx.tokenizer, hf_config=ctx.hf_config, chat_hooks=ctx.chat_hooks
+    return PhalaKimiK3ChatEncodingAdapter(
+        tokenizer=ctx.tokenizer,
+        hf_config=ctx.hf_config,
+        chat_hooks=ctx.chat_hooks,
+        tool_call_parser=ctx.tool_call_parser,
+        reasoning_parser=ctx.reasoning_parser,
     )
 
 

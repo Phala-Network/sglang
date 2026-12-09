@@ -1,4 +1,3 @@
-import json
 import sys
 
 import pytest
@@ -645,7 +644,7 @@ def test_auto_hook_does_not_swallow_parser_visible_closes():
 
     parsed = KimiK3Detector().detect_and_parse(output, [_tool(strict=False)])
 
-    assert json.loads(parsed.calls[0].parameters) == {"city": "Paris", "days": ""}
+    assert parsed.calls == []  # An empty JSON number must not become a string.
     assert not _token_accepts(structural_tag, output)
 
 

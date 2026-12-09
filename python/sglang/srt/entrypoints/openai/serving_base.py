@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
@@ -23,6 +24,57 @@ if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
+
+# phala: privacy-safe rejection diagnostics.
+_REJECTION_SOURCES = {
+    "entrypoints/openai/serving_base.py": "serving_base",
+    "entrypoints/openai/serving_chat.py": "serving_chat",
+    "entrypoints/openai/serving_completions.py": "serving_completions",
+    "entrypoints/openai/serving_responses.py": "serving_responses",
+    "entrypoints/openai/kimi_k3_output.py": "k3_output",
+    "entrypoints/openai/protocol.py": "protocol",
+    "constrained/json_schema_validation.py": "schema_validation",
+    "function_call/function_call_parser.py": "tool_constraint",
+    "function_call/kimik3_structural_tag.py": "k3_tool_constraint",
+    "managers/tokenizer_manager.py": "tokenizer_manager",
+    "sampling/sampling_params.py": "sampling_params",
+}
+_SRT_ROOT = __file__.replace("\\", "/").rsplit("/entrypoints/openai/", 1)[0] + "/"
+
+
+def _rejection_source(filename: str) -> Optional[str]:
+    filename = filename.replace("\\", "/")
+    if not filename.startswith(_SRT_ROOT):
+        return None
+    return _REJECTION_SOURCES.get(filename[len(_SRT_ROOT) :])
+
+
+def log_request_rejection(status_code: Any, exc: Optional[BaseException]) -> None:
+    """Log where an error response came from: a fixed source label and line,
+    never request or exception text. The location is the innermost known
+    frame of ``exc``, else the caller of ``create_error_response``."""
+    status = (
+        int(status_code)
+        if isinstance(status_code, int)
+        and not isinstance(status_code, bool)
+        and 400 <= status_code <= 599
+        else 0
+    )
+    source, line = "unknown", 0
+    caller = sys._getframe(1)
+    while caller is not None and caller.f_code.co_name == "create_error_response":
+        caller = caller.f_back
+    if caller is not None and (label := _rejection_source(caller.f_code.co_filename)):
+        source, line = label, caller.f_lineno
+    del caller
+    tb = exc.__traceback__ if exc is not None else None
+    for _ in range(32):  # Bounded; keeps no frame after the call.
+        if tb is None:
+            break
+        if (label := _rejection_source(tb.tb_frame.f_code.co_filename)) is not None:
+            source, line = label, tb.tb_lineno
+        tb = tb.tb_next
+    logger.info("Request rejected: status=%d source=%s line=%d", status, source, line)
 
 
 class ClosingStreamingResponse(StreamingResponse):
@@ -156,12 +208,14 @@ class OpenAIServingBase(ABC):
                 )
         except HTTPException as e:
             return self.create_error_response(
-                message=e.detail, err_type=str(e.status_code), status_code=e.status_code
+                message=e.detail,
+                err_type=getattr(e, "error_type", str(e.status_code)),
+                status_code=e.status_code,
             )
         except ValueError as e:
             return self.create_error_response(
                 message=str(e),
-                err_type="BadRequest",
+                err_type=getattr(e, "error_type", "BadRequest"),
                 status_code=400,
             )
         except DS32EncodingError as e:
@@ -174,7 +228,8 @@ class OpenAIServingBase(ABC):
         except Exception as e:
             logger.exception(f"Error in request: {e}")
             return self.create_error_response(
-                message=f"Internal server error: {str(e)}",
+                # phala: exception text can quote the request.
+                message="Internal server error.",
                 err_type="InternalServerError",
                 status_code=500,
             )
@@ -243,6 +298,7 @@ class OpenAIServingBase(ABC):
         param: Optional[str] = None,
     ) -> ORJSONResponse:
         """Create an error response"""
+        log_request_rejection(status_code, sys.exc_info()[1])
         # TODO: remove fastapi dependency in openai and move response handling to the entrypoint
         error = ErrorResponse(
             object="error",

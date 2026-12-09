@@ -1519,6 +1519,10 @@ def _instanttensor_tensors(
             del item
 
 
+# Files larger than this are read by every rank itself.
+_RANK_LOCAL_FILE_BYTES = 32 << 30
+
+
 def fastsafetensors_weights_iterator(
     hf_weights_files: List[str],
     enable_gds: bool = True,
@@ -1562,20 +1566,35 @@ def fastsafetensors_weights_iterator(
         disable=False,
         bar_format=_BAR_FORMAT,
     ):
-        loader = SafeTensorsFileLoader(pg, device, nogds=not enable_gds)
-        rank_file_map = {i: [f] for i, f in enumerate(f_list)}
-        loader.add_filenames(rank_file_map)
-        try:
-            fb = loader.copy_files_to_device()
-            keys = list(fb.key_to_rank_lidx.keys())
-            for k in keys:
-                t = fb.get_tensor(k)
-                yield k, t
-        finally:
-            loader.close()
-        if drop_cache_after_load:
-            for loaded_file in rank_file_map.get(rank, []):
-                _drop_file_cache_after_load(loaded_file)
+        # A shared file's owner holds it plus a clone; for huge files that does not
+        # fit, so every rank reads them itself, one file at a time, borrowing views.
+        if max(os.path.getsize(f) for f in f_list) > _RANK_LOCAL_FILE_BYTES:
+            groups = [(SingleGroup(), {0: [f]}, [f], True) for f in f_list]
+        else:
+            rank_file_map = {i: [f] for i, f in enumerate(f_list)}
+            groups = [(pg, rank_file_map, rank_file_map.get(rank, []), False)]
+        for group, rank_file_map, own_files, borrowed in groups:
+            loader = SafeTensorsFileLoader(group, device, nogds=not enable_gds)
+            loader.add_filenames(rank_file_map)
+            try:
+                fb = (
+                    loader.copy_files_to_device(borrowed_tensors=True)
+                    if borrowed
+                    else loader.copy_files_to_device()
+                )
+                try:
+                    for k in list(fb.key_to_rank_lidx.keys()):
+                        yield k, fb.get_tensor(k)
+                finally:
+                    # The tensors are views of this device buffer, which only
+                    # fb.close() frees (loader.close() does not): without it every
+                    # file stayed on the GPU, a second copy of the checkpoint.
+                    fb.close()
+            finally:
+                loader.close()
+            if drop_cache_after_load:
+                for loaded_file in own_files:
+                    _drop_file_cache_after_load(loaded_file)
 
 
 def buffered_multi_thread_safetensors_weights_iterator(

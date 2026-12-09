@@ -279,6 +279,9 @@ class TestPrefetchCheckpoints(CustomTestCase):
                 test_case.assertEqual(name, "weight")
                 return torch.tensor([1.0])
 
+            def close(self):
+                events.append("buffer.close")
+
         class FakeLoader:
             def __init__(self, group, device, nogds):
                 test_case.assertIsInstance(group, FakeGroup)
@@ -310,6 +313,9 @@ class TestPrefetchCheckpoints(CustomTestCase):
                 "sglang.srt.model_loader.weight_utils._drop_file_cache_after_load",
                 side_effect=lambda path: events.append(f"drop:{path}"),
             ),
+            patch(
+                "sglang.srt.model_loader.weight_utils.os.path.getsize", return_value=1
+            ),
         ):
             loaded = list(
                 fastsafetensors_weights_iterator(
@@ -319,7 +325,7 @@ class TestPrefetchCheckpoints(CustomTestCase):
             )
 
         torch.testing.assert_close(loaded[0][1], torch.tensor([1.0]))
-        self.assertEqual(events, ["close", "drop:model.safetensors"])
+        self.assertEqual(events, ["buffer.close", "close", "drop:model.safetensors"])
 
     @patch("torch.distributed.is_initialized", return_value=False)
     def test_fastsafetensors_uses_local_device_not_group_rank(self, _):
@@ -336,6 +342,9 @@ class TestPrefetchCheckpoints(CustomTestCase):
 
         class FakeBuffer:
             key_to_rank_lidx = {}
+
+            def close(self):
+                pass
 
         class FakeLoader:
             def __init__(self, group, device, nogds):
@@ -357,6 +366,9 @@ class TestPrefetchCheckpoints(CustomTestCase):
                 FakeLoader,
             ),
             patch("torch.cuda.current_device", return_value=1),
+            patch(
+                "sglang.srt.model_loader.weight_utils.os.path.getsize", return_value=1
+            ),
         ):
             list(fastsafetensors_weights_iterator(["model.safetensors"]))
 

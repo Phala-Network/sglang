@@ -3005,6 +3005,18 @@ def _set_uvicorn_worker_stop_hook(tokenizer_manager: TokenizerManager) -> None:
         )
 
 
+# With a bounded drain (SGLANG_SHUTDOWN_DRAIN_TIMEOUT >= 0), how long uvicorn
+# waits for open connections once its tokenizer stops it. The drain has aborted
+# every request by then, so this only cuts requests that arrived after it.
+_UVICORN_GRACEFUL_SHUTDOWN_SECS = 5
+
+
+def _uvicorn_shutdown_options() -> dict:
+    if envs.SGLANG_SHUTDOWN_DRAIN_TIMEOUT.get() < 0:
+        return {}
+    return {"timeout_graceful_shutdown": _UVICORN_GRACEFUL_SHUTDOWN_SECS}
+
+
 def _shutdown_schedulers_after_http_workers(
     *,
     router: MultiTokenizerRouter,
@@ -3380,6 +3392,7 @@ def _setup_and_run_http_server(
                     ssl_certfile=get_serving().ssl_certfile,
                     ssl_ca_certs=get_serving().ssl_ca_certs,
                     ssl_keyfile_password=get_serving().ssl_keyfile_password,
+                    **_uvicorn_shutdown_options(),
                 )
                 config.load()  # Creates the SSLContext
 
@@ -3425,6 +3438,7 @@ def _setup_and_run_http_server(
                         ssl_certfile=get_serving().ssl_certfile,
                         ssl_ca_certs=get_serving().ssl_ca_certs,
                         ssl_keyfile_password=get_serving().ssl_keyfile_password,
+                        **_uvicorn_shutdown_options(),
                     )
                 )
                 tokenizer_manager.set_server_stop_hook(
@@ -3489,6 +3503,7 @@ def _setup_and_run_http_server(
                     "ssl_certfile": get_serving().ssl_certfile,
                     "ssl_ca_certs": get_serving().ssl_ca_certs,
                     "ssl_keyfile_password": get_serving().ssl_keyfile_password,
+                    **_uvicorn_shutdown_options(),
                 }
                 with skip_main_reimport_in_spawned_workers():
                     if get_serving().enable_http_worker_reuseport:

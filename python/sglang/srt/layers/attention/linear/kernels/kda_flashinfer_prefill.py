@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from itertools import accumulate
 from typing import TYPE_CHECKING, Optional
 
@@ -15,6 +16,8 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+logger = logging.getLogger(__name__)
 
 
 def build_flashinfer_kda_checkpoint_plan(
@@ -89,6 +92,31 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
             kda, "RecurrentKDAPrefillWrapper", None
         )
 
+    def precompile(self, lower_bound: float, state_dtype: torch.dtype) -> None:
+        """Compile the packed prefill's two variants (with and without radix-cache
+        checkpoints) now, keyed as `extend` calls it (an initial state is also the
+        final one). Prefill graphs bake theirs in at capture, but an eager extend
+        (a prefix past the graphs) compiles its own at first use: ~9-11 s per
+        variant, every TP rank waiting on the slowest, in the first long request
+        of each process."""
+        # A private FlashInfer API: a version that changes it only loses the
+        # precompile.
+        try:
+            from flashinfer.kda_prefill_cute import _get_compiled_cute_dsl_kda
+
+            for ckpt in (False, True):
+                _get_compiled_cute_dsl_kda(
+                    lower_bound=float(lower_bound),
+                    state_dtype=state_dtype,
+                    has_state_in=True,
+                    has_state_out=True,
+                    has_state_ckpt=ckpt,
+                    has_state_indices=True,
+                    has_checkpoint_state_indices=ckpt,
+                )
+        except (ImportError, TypeError) as e:
+            logger.warning("Skipped the FlashInfer KDA prefill precompile: %r", e)
+
     def decode(self, *args, **kwargs):
         raise NotImplementedError("FlashInferKDAPrefillKernel is prefill-only")
 
@@ -124,7 +152,7 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
             else None
         )
         q, k, v, g, beta = contiguous_kda_inputs(
-            q, k, v, g[:, : q.shape[1]], beta[:, : q.shape[1]]
+            q, k, v, g[:, : q.shape[1]], beta[:, : q.shape[1]], finite=True
         )
         result = self._recurrent_kda(
             q=q,

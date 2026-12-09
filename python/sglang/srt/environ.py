@@ -2967,6 +2967,12 @@ class Envs:
     SGLANG_GRAMMAR_MAX_PENDING_BYTES = EnvInt(16 << 20)
     SGLANG_XGRAMMAR_MAX_THREADS = EnvInt(2)
 
+    # phala: kv page tail
+    # Kill-switch for zeroing the unwritten rest of each KV page a forward
+    # writes (mem_cache/kv_page_tail.py), which keeps a previous owner's NaN out
+    # of the masked tail that paged decode kernels still multiply.
+    SGLANG_DISABLE_KV_PAGE_TAIL_ZERO = EnvBool(False)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

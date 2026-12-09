@@ -2112,6 +2112,7 @@ class ModelRunner:
         # On the forward stream, outside every CUDA graph: orders a reused row's
         # reset after its previous request's last forward.
         self._reset_new_request_rows()
+        self._maybe_zero_kv_page_tails(forward_batch)
 
         # Try msprob debugger
         if self.msprobe_debugger is not None:
@@ -2210,6 +2211,21 @@ class ModelRunner:
             self.maybe_join_ep_ranks()
 
         return output
+
+    def _maybe_zero_kv_page_tails(self, forward_batch: ForwardBatch) -> None:
+        """Zero what a previous owner left after this forward's writes in each
+        KV page, before attention reads the page (mem_cache/kv_page_tail.py)."""
+        enabled = getattr(self, "_kv_page_tail_zero", None)
+        if enabled is None:
+            enabled = self._kv_page_tail_zero = (
+                (self.page_size or 1) > 1
+                and str(self.device).startswith("cuda")
+                and not envs.SGLANG_DISABLE_KV_PAGE_TAIL_ZERO.get()
+            )
+        if enabled:
+            zero = getattr(self.token_to_kv_pool, "zero_page_tails", None)
+            if zero is not None:
+                zero(forward_batch.out_cache_loc)
 
     def _reset_new_request_rows(self) -> None:
         if self.req_to_token_pool is None or self.token_to_kv_pool_allocator is None:

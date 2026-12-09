@@ -4118,8 +4118,9 @@ class Scheduler(
         # phala: request-static YaRN selects from the expanded prompt and the
         # requested output budget, before init_req_max_new_tokens clips it.
         yarn_config = self.request_static_yarn_config
+        context_len = None if yarn_config is None else self.model_config.context_len
         try:
-            admit_request_static_yarn(req, yarn_config, self.model_config.context_len)
+            admit_request_static_yarn(req, yarn_config, context_len)
         except ValueError as error:
             self._reject_bad_request(req, str(error))
             return

@@ -39,6 +39,7 @@ from .common import (
     resolve_runai_obj_uri,
 )
 from .gguf_native import build_gguf_tokenizer, has_native_gguf_support
+from .kimi_k31 import is_kimi_k31_checkpoint, load_kimi_k31_tokenizer
 from .mistral_utils import (
     _MISTRAL_TOKENIZER_REDIRECTS,
     is_bare_tekken_checkpoint,
@@ -570,6 +571,12 @@ def get_tokenizer(
     # Callers spell the revision either way; the HF loaders only read `revision`.
     revision = kwargs.get("revision") or tokenizer_revision
     kwargs["revision"] = revision
+
+    if is_kimi_k31_checkpoint(tokenizer_name, **kwargs):
+        tokenizer = load_kimi_k31_tokenizer(
+            tokenizer_name, *args, clean_up_tokenization_spaces=False, **kwargs
+        )
+        return _apply_post_load_fixes(tokenizer, tokenizer_name, revision)
 
     common_kwargs = dict(
         trust_remote_code=trust_remote_code,

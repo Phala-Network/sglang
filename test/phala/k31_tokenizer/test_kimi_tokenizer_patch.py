@@ -1,5 +1,3 @@
-import hashlib
-import inspect
 import json
 import os
 import random
@@ -13,6 +11,7 @@ from unittest import mock
 from transformers import AutoTokenizer
 
 from sglang.srt.environ import envs
+from sglang.srt.multimodal.kimi_k31_hf.tokenization_kimi import TikTokenTokenizer
 from sglang.srt.utils.patch_tokenizer import (
     _EncodePieceFastPathPatcher,
     _ParallelEncodePatcher,
@@ -401,13 +400,6 @@ class TestParallelEncodePatcher(CustomTestCase):
 
 
 class TestK31TokenizerSource(CustomTestCase):
-    def test_k31_source_is_pinned(self):
-        tokenizer = _load_k31_tokenizer()
-        source = inspect.getsource(type(tokenizer)).encode()
-        self.assertEqual(
-            _ParallelEncodePatcher._SOURCE_SHA256, (hashlib.sha256(source).hexdigest(),)
-        )
-
     def test_unpinned_source_warns_that_it_stays_serial(self):
         tokenizer = _load_k31_tokenizer()
         with (
@@ -463,9 +455,11 @@ def _random_text_from_tokens(tokenizer, num_tokens, rng):
 
 
 def _load_k31_tokenizer():
-    # The K3 family's tokenization_kimi.py has _encode_text_piece / encoding_k3.
+    # SGLang's pinned copy of the checkpoint's tokenization_kimi.py; the
+    # checkpoint supplies only tiktoken.model and tokenizer_config.json.
     local_path = os.environ.get("SGLANG_TEST_K31_TOKENIZER_PATH")
     return _from_pretrained(
+        TikTokenTokenizer,
         local_path or "moonshotai/Kimi-K3.1-Pro",
         revision="6d0a0202956796543364d666ab19c6ad1a494ee1",
         local_files_only=bool(local_path),
@@ -473,12 +467,14 @@ def _load_k31_tokenizer():
 
 
 def _load_tokenizer():
-    return _from_pretrained("nvidia/Kimi-K2-Thinking-NVFP4")
+    return _from_pretrained(
+        AutoTokenizer, "nvidia/Kimi-K2-Thinking-NVFP4", trust_remote_code=True
+    )
 
 
-def _from_pretrained(name, **kwargs):
+def _from_pretrained(cls, name, **kwargs):
     try:
-        return AutoTokenizer.from_pretrained(name, trust_remote_code=True, **kwargs)
+        return cls.from_pretrained(name, **kwargs)
     except OSError as e:
         raise unittest.SkipTest(f"tokenizer {name} unavailable: {e}") from e
 

@@ -22,6 +22,16 @@ namespace sglang {
 
 namespace gemm_ag {
 
+// The unicast counterpart of `ptx::multimem_store_relaxed(uint32_t*)`: one peer-visible 4B Lamport atom. Here rather
+// than in ptx.cuh, whose wide inclusion would rebuild many JIT modules.
+SGL_DEVICE void store_relaxed_sys(uint32_t* ptr, uint32_t val) {
+#ifndef USE_ROCM
+  asm volatile("st.relaxed.sys.global.b32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+#else
+  __hip_atomic_store(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#endif
+}
+
 using device::distributed::EpochCounter;
 // 16B vector = 4 packed bf16 pairs; +0.0 in a pair word is the "not arrived" marker
 using Lamport = device::distributed::LamportTrait<bf16_t, 16 / sizeof(bf16_t), /*kAtom=*/4>;
@@ -33,13 +43,15 @@ constexpr uint32_t kSpinBlock = 128;                // min consumer threads per 
 constexpr uint32_t kMaxSpinBlock = 1024;            // max consumer threads per block
 constexpr uint32_t kSpinVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per consumer thread
 
-// Producer: per-rank column-slice GEMV, multicast store with Lamport markers.
+// Producer: per-rank column-slice GEMV, multicast store with Lamport markers. A push plane without a multicast VA
+// (GPU confidential computing; `ws_mc` null) gets one store per peer instead, here and in the gather below.
 
 struct ProducerParams {
-  uint8_t* ws_mc;         // multicast VA of the push workspace base
+  uint8_t* ws_mc;         // multicast VA of the push workspace base, or null
   EpochCounter* counter;  // the push plane's phase word (READ only here)
   uint32_t half_bytes;    // bytes per phase half (world_size * slot_bytes)
   uint32_t rank;
+  uint8_t* ws[device::distributed::kMaxWorldSize];  // every rank's push workspace base (unicast stores)
 };
 
 template <uint32_t K, uint32_t N, uint32_t kWorld, uint32_t M, uint32_t N_SPLIT, bool kUsePDL>
@@ -114,11 +126,17 @@ __global__ __launch_bounds__(K / kVecSize) void gemm_ag_gemv_kernel(
     const uint32_t m = (2 * tx) / N_SPLIT;
     const uint32_t n = (2 * tx) % N_SPLIT;  // even column within the tile
     // bf16 index in the phase half's dense [world][M][N / world] prefix;
-    // one multicast store lands this rank's pair on EVERY peer
+    // one multicast store (or one store per peer) lands this rank's pair on EVERY peer
     const uint32_t elem = (params.rank * M + m) * kNLocal + bx * N_SPLIT + n;
-    const auto base = reinterpret_cast<bf16_t*>(params.ws_mc + phase * params.half_bytes);
-    const auto dst = reinterpret_cast<uint32_t*>(base + elem);
-    ptx::multimem_store_relaxed(dst, bits);
+    const auto offset = phase * params.half_bytes + elem * sizeof(bf16_t);
+    if (params.ws_mc != nullptr) {
+      ptx::multimem_store_relaxed(reinterpret_cast<uint32_t*>(params.ws_mc + offset), bits);
+    } else {
+#pragma unroll
+      for (uint32_t i = 0; i < kWorld; ++i) {
+        store_relaxed_sys(reinterpret_cast<uint32_t*>(params.ws[i] + offset), bits);
+      }
+    }
   }
   PDLTriggerSecondary<kUsePDL>();
 }
@@ -200,9 +218,10 @@ __global__ __launch_bounds__(kMaxSpinBlock) void spin_add3_kernel(const __grid_c
 
 struct GatherParams {
   ConsumerParams consumer;
-  uint8_t* ws_mc;  // multicast VA of the push workspace base
+  uint8_t* ws_mc;  // multicast VA of the push workspace base, or null
   uint32_t rank;
-  const bf16_t* local;  // [M, N / world], this rank's slice of x @ weight.T
+  const bf16_t* local;                              // [M, N / world], this rank's slice of x @ weight.T
+  uint8_t* ws[device::distributed::kMaxWorldSize];  // every rank's push workspace base (unicast stores)
 };
 
 template <uint32_t N, uint32_t kWorld, bool kHasC, bool kUsePDL>
@@ -221,12 +240,20 @@ __global__ __launch_bounds__(kMaxSpinBlock) void gather_add3_kernel(const __grid
   const uint32_t stride = gridDim.x * blockDim.x * kSpinVec;
   const uint32_t first = (bx * blockDim.x + tx) * kSpinVec;
   // this rank's block of the phase half's dense [world][M][N / world] prefix
-  const auto dst = params.ws_mc + phase * consumer.half_bytes +
-                   static_cast<size_t>(params.rank) * consumer.num_rows * kNLocal * sizeof(bf16_t);
+  const auto offset = static_cast<size_t>(phase) * consumer.half_bytes +
+                      static_cast<size_t>(params.rank) * consumer.num_rows * kNLocal * sizeof(bf16_t);
   for (uint32_t local_elem = first; local_elem < consumer.num_rows * kNLocal; local_elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
     Lamport::clear_pos_zero(&raw);  // -0.0 in the first element: never all-zero
-    ptx::st_multimem_16B(raw, dst + local_elem * sizeof(bf16_t), 0);
+    const auto elem_offset = offset + local_elem * sizeof(bf16_t);
+    if (params.ws_mc != nullptr) {
+      ptx::st_multimem_16B(raw, params.ws_mc + elem_offset, 0);
+    } else {
+#pragma unroll
+      for (uint32_t i = 0; i < kWorld; ++i) {
+        ptx::st_relaxed_16B(raw, params.ws[i] + elem_offset, 0);
+      }
+    }
   }
   PDLTriggerSecondary<kUsePDL>();
 
@@ -281,7 +308,6 @@ struct GEMMAGKernel {
       TensorView out) {
     using namespace host;
     CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
     // the dense [world][M][N / world] staging prefix must fit one phase half
     CHECK_HOST(int64_t(num_tokens) * kNLocal * 2 <= push.slot_bytes)
         << "staging slice exceeds the push slot size " << push.slot_bytes;
@@ -330,12 +356,13 @@ struct GEMMAGKernel {
     CHECK_HOST(num_tokens >= 1 && num_tokens <= kMaxM);
     const auto params = consumer_params(push, num_tokens, b, c, out);
     // producer: GEMV
-    const auto producer_params = gemm_ag::ProducerParams{
+    auto producer_params = gemm_ag::ProducerParams{
         .ws_mc = push.mc_workspace,
         .counter = push.counter,
         .half_bytes = params.half_bytes,
         .rank = push.rank,
     };
+    std::copy_n(push.workspaces.data(), kWorld, producer_params.ws);
     LaunchKernel(kNumProducerBlocks, kGemvBlock, device.unwrap())
         .enable_pdl(kUsePDL)(
             kGemvTable[num_tokens],
@@ -367,12 +394,13 @@ struct GEMMAGKernel {
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
     CHECK_HOST(reinterpret_cast<uintptr_t>(local.data_ptr()) % 16 == 0) << "the slice is read in 16B vectors";
-    const auto params = gemm_ag::GatherParams{
+    auto params = gemm_ag::GatherParams{
         .consumer = consumer_params(push, num_tokens, b, c, out),
         .ws_mc = push.mc_workspace,
         .rank = push.rank,
         .local = static_cast<const bf16_t*>(local.data_ptr()),
     };
+    std::copy_n(push.workspaces.data(), kWorld, params.ws);
     using gemm_ag::gather_add3_kernel;
     const auto kernel =
         c.has_value() ? gather_add3_kernel<N, kWorld, 1, kUsePDL> : gather_add3_kernel<N, kWorld, 0, kUsePDL>;

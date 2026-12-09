@@ -112,8 +112,10 @@ PUSH_KERNEL void nvlink_push_kernel(const __grid_constant__ NVLinkCommPushParams
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   void* push_ptrs[kWorldSize];
-  /// NOTE: broadcast write is only fast when world size is large
-  if constexpr (kWorldSize < 8 && (kPrim & Primitive::AG)) {
+  /// NOTE: broadcast write is only fast when world size is large; a plane without a multicast VA (GPU confidential
+  /// computing) fans out per peer at every world size
+  const bool unicast = kWorldSize < 8 || params.ws.mc_workspace == nullptr;
+  if (unicast && (kPrim & Primitive::AG)) {
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       // `dst_offset` is a slot stride for the all-reduce but a packed token
@@ -136,7 +138,7 @@ PUSH_KERNEL void nvlink_push_kernel(const __grid_constant__ NVLinkCommPushParams
         vec = reduce_vec(vec, res);
       }
       Lamport::clear_pos_zero(vec.data());
-      if constexpr (kWorldSize < 8) {
+      if (unicast) {
 #pragma unroll
         for (uint32_t i = 0; i < kWorldSize; ++i) {
           ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
@@ -359,15 +361,16 @@ PULL_KERNEL void nvlink_pull_kernel(const __grid_constant__ NVLinkCommPullParams
 }
 
 /// Block size for the push kernel: the smallest that still spreads the work
-/// over every SM, capped at the launch bound.
-inline auto choose_push_block_size(uint32_t num_vecs) -> uint32_t {
+/// over every SM of a `num_blocks` grid, capped at the launch bound.
+inline auto choose_push_block_size(uint32_t num_vecs, uint32_t num_blocks) -> uint32_t {
   static const uint32_t kNumSM = [] {
     int device = 0;
     CHECK_CUDA(cudaGetDevice(&device));
     return host::runtime::get_sm_count(device);
   }();
+  const auto width = std::min(kNumSM, num_blocks);
   for (const uint32_t block_size : {128u, 256u, 384u, 512u}) {
-    if (host::div_ceil(num_vecs, block_size) <= kNumSM) return block_size;
+    if (host::div_ceil(num_vecs, block_size) <= width) return block_size;
   }
   return 1024u;
 }
@@ -484,7 +487,7 @@ struct NVLinkComm {
     }
 
     // Slice the whole plane: the kernel reaches every slot, not just this rank's.
-    const auto block_size = choose_push_block_size(std::max(num_push_vecs, num_poll_vecs));
+    const auto block_size = choose_push_block_size(std::max(num_push_vecs, num_poll_vecs), push.default_blocks);
     CHECK_HOST(num_vecs_per_token > 0) << "fast div-mod rejects a zero divisor";
     const auto in_tokens_total = static_cast<uint32_t>(in.size(0));
     // The all-reduce reduces the whole tensor on every rank; the other two work

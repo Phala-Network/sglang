@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
     HiCacheStorageConfig,
@@ -65,6 +66,25 @@ from sglang.srt.utils.device import async_h2d_tensor
 logger = logging.getLogger(__name__)
 
 device_module = get_device_module()
+
+
+class _OrderedAcks(Queue):
+    """`prefetch_sync_queue` with several prefetch IO workers: an ack put on a
+    worker thread goes to its operation's own queue, and `_prefetch_io_workers`
+    forwards them one operation after another, in the order the operations were
+    taken, so every rank reduces the same acks in the same order."""
+
+    def __init__(self, workers: int):
+        super().__init__()
+        self.workers = workers
+        self.local = threading.local()
+
+    def put(self, ack, block=True, timeout=None):
+        own = getattr(self.local, "acks", None)
+        (own if own is not None else super()).put(ack, block, timeout)
+
+    def forward(self, ack) -> None:
+        super().put(ack)
 
 
 def storage_model_name(
@@ -556,7 +576,8 @@ class HiCacheController:
         self.prefetch_queue = Queue()
         self.backup_queue = Queue()
         self.prefetch_buffer = Queue()
-        self.prefetch_sync_queue = Queue()
+        workers = envs.SGLANG_HICACHE_PREFETCH_IO_WORKERS.get()
+        self.prefetch_sync_queue = _OrderedAcks(workers) if workers > 1 else Queue()
         self.prefetch_hit_queue = Queue()
         self.ack_prefetch_queue = Queue()
         self.ack_backup_queue = Queue()
@@ -1574,6 +1595,8 @@ class HiCacheController:
         """
         Auxiliary function conducting IO operations for prefetching.
         """
+        if isinstance(self.prefetch_sync_queue, _OrderedAcks):
+            return self._prefetch_io_workers(self.prefetch_sync_queue)
         # After the stop event the queued operations are still taken, and the
         # worker waits for any producer still alive, so every rank publishes the
         # acks of the same lockstep-dispatched operations (_page_transfer issues
@@ -1585,25 +1608,89 @@ class HiCacheController:
                 continue
             if operation is None:
                 continue
+            self._prefetch_io(operation)
+
+    def _prefetch_io(self, operation) -> None:
+        try:
+            self._page_transfer(operation)
+        except Exception:
+            # An exception escaping the transfer ends the prefetch IO thread;
+            # the tick's dead-worker check then fails the rank loudly.
+            logger.error(
+                "HiCache prefetch transfer failed for request %s; prefetch IO stops",
+                operation.request_id,
+            )
+            raise
+        finally:
+            self.prefetch_sync_queue.put(
+                PrefetchAck(
+                    rid=operation.request_id,
+                    completed_req=True,
+                    operation=operation,
+                )
+            )
+
+    def _prefetch_io_thread_init(self) -> None:
+        """Per-thread setup of a thread that runs prefetch transfers."""
+
+    def _prefetch_io_workers(self, acks: _OrderedAcks) -> None:
+        """Run the operations on `acks.workers` threads, taken as in the single
+        worker loop. A sequencer forwards each operation's acks whole, in the
+        order taken; this thread exits only after the last one is forwarded, so
+        the sync thread still sees every ack. A failed transfer stops the
+        taking and is raised once the operations in flight are done."""
+        work, order, failures = Queue(), Queue(), []
+
+        def worker():
             try:
-                self._page_transfer(operation)
-            except Exception:
-                # An exception escaping the transfer ends this worker; the
-                # tick's dead-worker check then fails the rank loudly.
-                logger.error(
-                    "HiCache prefetch transfer failed for request %s; the "
-                    "prefetch IO worker exits",
-                    operation.request_id,
-                )
-                raise
-            finally:
-                self.prefetch_sync_queue.put(
-                    PrefetchAck(
-                        rid=operation.request_id,
-                        completed_req=True,
-                        operation=operation,
-                    )
-                )
+                self._prefetch_io_thread_init()
+            except BaseException as exc:
+                failures.append(exc)
+            # Taken operations are always run (their acks are owed to the
+            # sequencer), even after a failure stops the taking.
+            while (item := work.get()) is not None:
+                operation, own = item
+                acks.local.acks = own
+                try:
+                    self._prefetch_io(operation)
+                except BaseException as exc:
+                    failures.append(exc)
+                finally:
+                    acks.local.acks = None
+
+        def sequence():
+            while (own := order.get()) is not None:
+                while not (ack := own.get()).completed_req:
+                    acks.forward(ack)
+                acks.forward(ack)
+
+        name = threading.current_thread().name
+        threads = [threading.Thread(target=sequence, name=f"{name}-order", daemon=True)]
+        threads += [
+            threading.Thread(target=worker, name=f"{name}-{i}", daemon=True)
+            for i in range(acks.workers)
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            while not failures and self._io_thread_should_run():
+                try:
+                    operation = self.prefetch_buffer.get(block=True, timeout=1)
+                except Empty:
+                    continue
+                if operation is None:
+                    continue
+                own = Queue()
+                order.put(own)
+                work.put((operation, own))
+        finally:
+            for _ in range(acks.workers):
+                work.put(None)
+            order.put(None)
+            for thread in threads:
+                thread.join()
+        if failures:
+            raise failures[0]
 
     def prefetch_rate_limited(self) -> bool:
         """

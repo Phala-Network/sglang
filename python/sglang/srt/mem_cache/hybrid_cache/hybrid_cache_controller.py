@@ -485,8 +485,11 @@ class HybridCacheController(BaseHiCacheController):
 
     def prefetch_io_aux_func(self) -> None:
         """Run the inherited transfer loop with hybrid caller attribution."""
-        self._register_thread_trace_info("Prefetch")
+        self._prefetch_io_thread_init()
         super().prefetch_io_aux_func()
+
+    def _prefetch_io_thread_init(self) -> None:
+        self._register_thread_trace_info("Prefetch")
 
     def _prefetch_producers_alive(self) -> bool:
         thread = self.pp_prefetch_command_thread

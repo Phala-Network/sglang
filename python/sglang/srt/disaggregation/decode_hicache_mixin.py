@@ -155,6 +155,8 @@ class DecodeHiCachePreallocMixin:
                 extra_key=req.extra_key,
                 cache_salt=req.cache_salt,
                 storage_hit_end=matched_len + prefix_match.l3_storage_hit_length,
+                # query_storage_hit_length probes KV only.
+                storage_hit_end_kv_only=True,
                 kv_hints=req.kv_hints,
                 request_cache_salt=req._user_cache_salt,
             )

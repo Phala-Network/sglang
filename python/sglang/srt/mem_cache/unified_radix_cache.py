@@ -3297,6 +3297,7 @@ class UnifiedRadixCache(BasePrefixCache):
         cache_salt: Optional[str] = None,
         storage_hit_end: Optional[int] = None,
         *,
+        storage_hit_end_kv_only: bool = False,
         kv_hints: Optional[KvHintsEnvelope] = None,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
@@ -3425,6 +3426,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
+        if storage_hit_end_kv_only and aux_xfers:
+            # A KV-only hit length does not prove the sidecar pools (a sparse
+            # trailing checkpoint may be missing at that end): query them.
+            assume_stored = False
         # Built after the hit query, from its hit page keys; passed only when
         # this shard publishes, keeping every other call shape.
         event_kwargs = {}
@@ -4429,8 +4434,11 @@ class UnifiedRadixCache(BasePrefixCache):
             request = operation.handle
             info = self.ongoing_prefetch.get(request)
             hit_tokens = operation.storage_hit_count
-            if info is None:
-                return True  # aborted/cleaned; nothing to retry
+            if info is None or info.operation is not operation:
+                # Aborted/cleaned, or a cancelled attempt still parked after a
+                # new attempt took the handle: it must not allocate or revoke
+                # the new attempt's staging.
+                return True
             if operation.is_terminated():
                 if operation.deadline_expired:
                     # Cut by the tick vote while parked: same reason as the poll.
@@ -4563,6 +4571,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 request = operation.handle
                 hit_tokens = operation.storage_hit_count
                 info = self.ongoing_prefetch.get(request)
+                if info is not None and info.operation is not operation:
+                    # A late hit reply of an older attempt: not the
+                    # replacement's accounting, reservations or transfers.
+                    continue
                 if info is None:
                     if hit_tokens > 0:
                         self.discard_storage_prefetch_accounting(request)

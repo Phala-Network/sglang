@@ -7,7 +7,17 @@ from typing import List, Tuple
 
 import torch
 
-from sglang.srt.utils.device import async_d2h
+from sglang.srt.environ import envs
+from sglang.srt.utils.device import async_d2h, is_pin_memory_available
+
+_readback_streams = {}
+
+
+def _defer_readback(device: torch.device) -> bool:
+    return (
+        envs.SGLANG_GRAMMAR_TREE_COPY_AFTER_VERIFY_LAUNCH.get()
+        and not is_pin_memory_available(device)
+    )
 
 
 class HostVerifyTree:
@@ -16,11 +26,18 @@ class HostVerifyTree:
 
     ``from_device`` starts an async copy, so build it as soon as the ids exist;
     ``from_host`` is for algorithms that build the tree there (NGRAM).
+
+    Without pinned memory (NVIDIA CC) that copy is synchronous and waits for the
+    whole current stream, holding the target verify launch until the draft is done.
+    With SGLANG_GRAMMAR_TREE_COPY_AFTER_VERIFY_LAUNCH the tree is then snapshotted
+    on device instead and copied in ``resolve`` on a side stream that waits only
+    for the snapshot.
     """
 
-    def __init__(self, host: Tuple[torch.Tensor, ...], done_event):
+    def __init__(self, host: Tuple[torch.Tensor, ...], done_event, deferred=None):
         self._host = host
         self._done = done_event
+        self._deferred = deferred
 
     @classmethod
     def from_device(
@@ -30,13 +47,21 @@ class HostVerifyTree:
         draft_tokens: torch.Tensor,
     ) -> HostVerifyTree:
         tensors = (retrieve_next_token, retrieve_next_sibling, draft_tokens)
-        host = tuple(async_d2h(t) for t in tensors)
         # Sources may be mixed -- an algorithm can synthesize part of the tree on
         # the host -- so the event has to key off whichever one is on device.
         device = next((t.device for t in tensors if t.device.type != "cpu"), None)
         if device is None:
-            return cls(host, None)
-        done = torch.get_device_module(device).Event()
+            return cls(tensors, None)
+        module = torch.get_device_module(device)
+        if _defer_readback(device):
+            snapshot = tuple(
+                t if t.device.type == "cpu" else t.clone() for t in tensors
+            )
+            ready = module.Event()
+            ready.record()
+            return cls(snapshot, ready, deferred=device)
+        host = tuple(async_d2h(t) for t in tensors)
+        done = module.Event()
         done.record()
         return cls(host, done)
 
@@ -64,7 +89,18 @@ class HostVerifyTree:
         return cls.from_device(next_token, next_sibling, draft_tokens)
 
     def resolve(self) -> Tuple[torch.Tensor, ...]:
-        if self._done is not None:
+        if self._deferred is not None:
+            module = torch.get_device_module(self._deferred)
+            stream = _readback_streams.get(self._deferred)
+            if stream is None:
+                stream = _readback_streams[self._deferred] = module.Stream(
+                    self._deferred
+                )
+            with module.stream(stream):
+                stream.wait_event(self._done)
+                self._host = tuple(t.to("cpu") for t in self._host)
+            self._deferred = self._done = None
+        elif self._done is not None:
             self._done.synchronize()
         return self._host
 

@@ -2995,6 +2995,9 @@ class Envs:
     # Under CC, stage a small `async_h2d` as a non-blocking copy from pageable
     # memory rather than wait for the stream.
     SGLANG_CC_ASYNC_SMALL_H2D = EnvBool(False)
+    # When pinned memory is unavailable (CC), copy the grammar verify tree to the
+    # host on a side stream after the target verify launch.
+    SGLANG_GRAMMAR_TREE_COPY_AFTER_VERIFY_LAUNCH = EnvBool(False)
 
 
 envs = Envs()

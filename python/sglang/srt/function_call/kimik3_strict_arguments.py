@@ -38,6 +38,8 @@ silently widen. XGrammar's own narrowings remain and are tolerated:
   "maxItems": 3}`` allows only ``[]``); a bare ``{"type": "object"}`` or
   ``{"type": "array"}`` stays open;
 - full-match ``pattern``;
+- number bounds beyond int64 (near 2**64 and up) cut off valid numbers
+  (``{"type": "number", "maximum": 2**70}`` rejects ``2**63``);
 - constrained JSON strings, including nested length-bounded strings, cannot
   carry JSON escapes.
 """

@@ -796,3 +796,77 @@ def test_safe_key_keywords_and_bounds_compile(schema):
 
 def test_integer_enum_ignores_fractional_bounds():
     assert_exact({"type": "integer", "minimum": 0.5, "enum": [0, 1, 2]})
+
+
+# Round-6 review: values that pass validation but fail XGrammar compilation
+# (or that it silently makes unsatisfiable) are refused with a reason code.
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "integer", "exclusiveMinimum": 2**63 - 1},
+        {"type": "integer", "exclusiveMaximum": -(2**63)},
+        {"type": "string", "maxLength": 2**63},
+        {"type": "array", "maxItems": 2**64},
+        {"type": "array", "items": {}, "minItems": 1.5},
+        {"type": "object", "maxProperties": 2**64},
+        {"type": "string", "minLength": 2**31},
+        {"type": "string", "maxLength": 10**400},
+        {"type": "number", "minimum": 10**400},
+        {"type": "object", "propertyNames": False},
+        {
+            "type": "object",
+            "propertyNames": True,
+            "additionalProperties": {"type": "integer"},
+        },
+        {
+            "type": "object",
+            "propertyNames": {"type": "integer"},
+            "additionalProperties": {"type": "integer"},
+        },
+        {"type": "object", "patternProperties": {"^a": False}},
+        {"type": "array", "prefixItems": [{"type": "integer"}, False]},
+        {
+            "type": "object",
+            "properties": {"x": {"type": "object", "properties": {"a": False}}},
+        },
+        {"type": "integer", "enum": [2**64]},
+        {"enum": [2**64, 1]},
+        {"type": "array", "const": [1, 2**64]},
+    ],
+)
+def test_values_xgrammar_fails_on_are_refused(schema):
+    assert_refused(schema, "unsupported_schema_constraint")
+
+
+@pytest.mark.parametrize(
+    "schema, accepted, rejected",
+    [
+        ({"type": "array", "prefixItems": [True], "items": False}, "[1]", "[1, 2]"),
+        ({"type": "string", "maxLength": 1.0}, '"a"', '"ab"'),
+        ({"type": "array", "items": {}, "minItems": 2.0}, "[1, 2]", "[1]"),
+        ({"type": "integer", "exclusiveMinimum": 2**63 - 2}, str(2**63 - 1), "0"),
+        (
+            {
+                "type": "object",
+                "propertyNames": {"type": "string", "maxLength": 1},
+                "additionalProperties": {"type": "integer"},
+            },
+            '{"a": 1}',
+            '{"ab": 1}',
+        ),
+        (
+            {
+                "type": "object",
+                "propertyNames": {"enum": ["a"]},
+                "additionalProperties": {"type": "integer"},
+            },
+            '{"a": 1}',
+            '{"b": 1}',
+        ),
+    ],
+)
+def test_xgrammar_limits_compile_exactly(schema, accepted, rejected):
+    bound = validate_k3_value_schema(schema)
+    grammar = xgr.Grammar.from_json_schema(json.dumps(bound), strict_mode=True)
+    assert _is_grammar_accept_string(grammar, accepted)
+    assert not _is_grammar_accept_string(grammar, rejected)

@@ -1,0 +1,141 @@
+name: Attest maintenance model images
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: maintenance-model-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    if: github.repository == 'Phala-Network/sglang' && github.ref == 'refs/tags/phala-maintenance-model-images-v1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: qwen38
+            source_tag: phala-v0.5.23-1
+            engine: 35f00f8cfaaa56fa3f13edb9e81ae0ae1d4504ed
+            image_tag: phala-qwen38-h200-0523-attested-v1
+          - model: gemma4
+            source_tag: phala-v0.5.22-grammar-sampling-20261205
+            engine: 0f180d524249977f7c2d56ca6b42d7deeccdf4e9
+            image_tag: phala-gemma4-0522-attested-v1
+    env:
+      IMAGE: ghcr.io/phala-network/sglang
+      IMAGE_TAG: ${{ matrix.image_tag }}
+      SOURCE_TAG: ${{ matrix.source_tag }}
+      ENGINE: ${{ matrix.engine }}
+      BUILD_CONTEXT: ${{ runner.temp }}/model-image
+      PATCHES: bf8d7c92d4046d06129b97d2951c3d0b51a65a3e
+      QWEN_RECIPE: 037a04412c9795be1032210290e21eebe7230b98
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: matrix.model == 'qwen38'
+        with:
+          repository: Phala-Network/sglang-serving-patches
+          ref: bf8d7c92d4046d06129b97d2951c3d0b51a65a3e
+          path: serving-patches
+          persist-credentials: false
+      - name: Read back the published engine source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$SOURCE_TAG" --json isDraft,isPrerelease,tagName \
+            | jq -e --arg tag "$SOURCE_TAG" '.tagName == $tag and ((.isDraft or .isPrerelease) | not)'
+          test "$(git rev-parse "refs/tags/$SOURCE_TAG^{commit}")" = "$ENGINE"
+      - name: Make room for the pinned CUDA base
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /var/lib/docker
+      - name: Build and qualify Qwen3.8
+        if: matrix.model == 'qwen38'
+        run: |
+          set -euo pipefail
+          recipe="$RUNNER_TEMP/qwen-recipe"
+          git worktree add --detach "$recipe" "$QWEN_RECIPE"
+          recipe="$recipe/docker/phala/v0.5.23"
+          python3 serving-patches/scripts/stack.py verify \
+            --stack-root serving-patches/versions/v0.5.23 --source "$GITHUB_WORKSPACE"
+          python3 "$recipe/prepare.py" --engine-repo "$GITHUB_WORKSPACE" --engine-commit "$ENGINE" \
+            --patches-repo serving-patches --patches-commit "$PATCHES" --recipe-commit "$QWEN_RECIPE" \
+            --version "$IMAGE_TAG" --output "$BUILD_CONTEXT"
+          mapfile -t args < <(jq -r '.build_args | to_entries[] | "--build-arg\n" + .key + "=" + .value' "$BUILD_CONTEXT/context.json")
+          docker build --platform linux/amd64 --network=none --provenance=false "${args[@]}" \
+            --tag "$IMAGE:$IMAGE_TAG" --iidfile "$RUNNER_TEMP/image-id" "$BUILD_CONTEXT"
+          python3 "$recipe/verify_cli.py" --image "$(cat "$RUNNER_TEMP/image-id")" \
+            --context "$BUILD_CONTEXT/context.json" --output "$RUNNER_TEMP/qwen-cli-results"
+      - name: Build and qualify Gemma 4
+        if: matrix.model == 'gemma4'
+        run: |
+          set -euo pipefail
+          detector=python/sglang/srt/function_call/gemma4_detector.py
+          tests=test/registered/unit/function_call/test_function_call_parser.py
+          mkdir "$BUILD_CONTEXT"
+          git show "$ENGINE:$detector" > "$BUILD_CONTEXT/gemma4_detector.py"
+          git show "$ENGINE:$tests" > "$RUNNER_TEMP/test_function_call_parser.py"
+          printf '%s\n' \
+            "8f61f1487060bbf5986cbd02306436b59c10017d2e51599e52b96115050a964f  $BUILD_CONTEXT/gemma4_detector.py" \
+            "8200c35b03ca892fb61c00fe5102b4d9b36762464d5a16ec4d5968baf2b41d55  $RUNNER_TEMP/test_function_call_parser.py" \
+            | sha256sum --check
+          docker build --platform linux/amd64 --network=none --provenance=false \
+            --file docker/phala/gemma4-0522/Dockerfile --build-arg "ENGINE_REVISION=$ENGINE" \
+            --build-arg "IMAGE_VERSION=$IMAGE_TAG" --tag "$IMAGE:$IMAGE_TAG" \
+            --iidfile "$RUNNER_TEMP/image-id" "$BUILD_CONTEXT"
+          docker run --rm --pull=never --network=none --env NVIDIA_VISIBLE_DEVICES=none \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --mount "type=bind,src=$RUNNER_TEMP/test_function_call_parser.py,dst=/tmp/test_function_call_parser.py,readonly" \
+            --entrypoint python3 "$(cat "$RUNNER_TEMP/image-id")" \
+            -m pytest -q -p no:cacheprovider /tmp/test_function_call_parser.py::TestGemma4Detector
+      - name: Publish the tested image
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$SOURCE_TAG" --jq '.object | select(.type == "commit") | .sha')" = "$ENGINE"
+          export DOCKER_CONFIG="$RUNNER_TEMP/model-image-docker-auth"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG" > /dev/null 2> "$RUNNER_TEMP/inspect-error"; then
+            echo "::error::The image tag $IMAGE_TAG already exists"
+            exit 1
+          fi
+          grep -Ei 'not found|manifest unknown' "$RUNNER_TEMP/inspect-error"
+          docker push "$IMAGE:$IMAGE_TAG" | tee "$RUNNER_TEMP/push.log"
+          digest=$(sed -n 's/.*digest: \(sha256:[a-f0-9]\{64\}\) size:.*/\1/p' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$(docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG" --format '{{.Manifest.Digest}}')" = "$digest"
+          docker buildx imagetools inspect "$IMAGE@$digest" --raw \
+            | jq -e --arg id "$(cat "$RUNNER_TEMP/image-id")" '.config.digest == $id'
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the published digest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/phala-network/sglang
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: false
+      - name: Verify build provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" --deny-self-hosted-runners \
+            --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/phala-maintenance-model-images.yml@$GITHUB_REF"
+          printf 'Image `%s:%s@%s`\n\nEngine `%s`\n' "$IMAGE" "$IMAGE_TAG" "$DIGEST" "$ENGINE" >> "$GITHUB_STEP_SUMMARY"

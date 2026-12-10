@@ -1,0 +1,122 @@
+name: Phala Gemma 4 on SGLang v1.0.0
+
+on:
+  pull_request:
+    branches: ['codex/sglang-v1.0.0-maintenance']
+    paths:
+      - 'python/sglang/srt/function_call/gemma4_detector.py'
+      - 'test/registered/unit/function_call/test_function_call_parser.py'
+      - '.github/workflows/phala-v100-gemma4-image.yml'
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phala-gemma4-v100-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACKAGE: ghcr.io/phala-network/sglang
+  TAG: sglang-v1.0.0-phala-gemma4-r1
+  BASE_REVISION: b8800000f1e5c0a515e3e9869a0b3d9e6a83b7eb
+  BASE_IMAGE: ghcr.io/phala-network/sglang@sha256:0b1f360b10b177309c40abdd6fd611ef3d2fedfac827073dcc2f46dc92320925
+
+jobs:
+  qualify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - &space
+        name: Make room for the pinned CUDA image
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /var/lib/docker
+      - &build
+        name: Build and test the Gemma 4 detector in the pinned image
+        run: |
+          set -euo pipefail
+          detector=python/sglang/srt/function_call/gemma4_detector.py
+          tests=test/registered/unit/function_call/test_function_call_parser.py
+          git merge-base --is-ancestor "$BASE_REVISION" HEAD
+          test "$(git diff --name-only "$BASE_REVISION" HEAD -- python/sglang)" = "$detector"
+          docker pull --platform linux/amd64 "$BASE_IMAGE"
+          test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$BASE_IMAGE")" = "$BASE_REVISION"
+          context="$RUNNER_TEMP/gemma4-context"
+          mkdir "$context"
+          git show "HEAD:$detector" > "$context/gemma4_detector.py"
+          git show "HEAD:$tests" > "$RUNNER_TEMP/test_function_call_parser.py"
+          printf 'FROM %s\nCOPY gemma4_detector.py /sgl-workspace/sglang/%s\n' "$BASE_IMAGE" "$detector" > "$context/Dockerfile"
+          docker build --platform linux/amd64 --network=none --provenance=false --pull=false \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.version=$TAG" \
+            --tag "$PACKAGE:$TAG" --iidfile "$RUNNER_TEMP/gemma4-image-id" "$context"
+          vendor_ld_path=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$BASE_IMAGE" | sed -n 's/^LD_LIBRARY_PATH=//p')
+          docker run --rm --runtime=runc --pull=never --network=none --env NVIDIA_VISIBLE_DEVICES=none \
+            --env PYTHONDONTWRITEBYTECODE=1 --env SGLANG_USE_CPU_ENGINE=1 \
+            --env "LD_LIBRARY_PATH=/usr/local/cuda/compat${vendor_ld_path:+:$vendor_ld_path}" \
+            --mount "type=bind,src=$RUNNER_TEMP/test_function_call_parser.py,dst=/checks/test_function_call_parser.py,readonly" \
+            --entrypoint python3 "$(cat "$RUNNER_TEMP/gemma4-image-id")" \
+            -m pytest -q -p no:cacheprovider /checks/test_function_call_parser.py::TestGemma4Detector
+
+  publish:
+    if: >-
+      github.repository == 'Phala-Network/sglang' && github.repository_id == '1324822097' &&
+      github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.0-phala-gemma4-r1' &&
+      !github.event.release.draft && !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - *checkout
+      - *space
+      - *build
+      - name: Publish and read back the tested digest
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object | select(.type == "commit") | .sha')" = "$GITHUB_SHA"
+          export DOCKER_CONFIG="$RUNNER_TEMP/gemma4-docker-auth"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$PACKAGE:$TAG" >/dev/null 2> "$RUNNER_TEMP/inspect-error"; then
+            echo "::error::The Gemma 4 image tag already exists"
+            exit 1
+          fi
+          grep -Ei 'not found|manifest unknown' "$RUNNER_TEMP/inspect-error"
+          docker push "$PACKAGE:$TAG" | tee "$RUNNER_TEMP/gemma4-push.log"
+          digest=$(sed -n 's/.*digest: \(sha256:[a-f0-9]\{64\}\) size:.*/\1/p' "$RUNNER_TEMP/gemma4-push.log")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$(docker buildx imagetools inspect "$PACKAGE:$TAG" --format '{{.Manifest.Digest}}')" = "$digest"
+          docker buildx imagetools inspect "$PACKAGE@$digest" --raw \
+            | jq -e --arg id "$(cat "$RUNNER_TEMP/gemma4-image-id")" --arg digest "$digest" '.config.digest == $id or $digest == $id'
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the tested image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/phala-network/sglang
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: false
+      - name: Verify the image provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://$PACKAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" --deny-self-hosted-runners \
+            --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/phala-v100-gemma4-image.yml@$GITHUB_REF"
+          printf 'Gemma 4 image `%s:%s@%s` from `%s`.\n' "$PACKAGE" "$TAG" "$DIGEST" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

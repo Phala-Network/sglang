@@ -6166,6 +6166,21 @@ class TestGemma4Detector(unittest.TestCase):
         self.assertEqual(params0["location"], "Tokyo")
         self.assertEqual(params1["timezone"], "UTC")
 
+    def test_streaming_repeated_tool_calls_use_call_indices(self):
+        chunks = [
+            "<|tool_call>call:get_weather{",
+            'location:<|"|>Tokyo<|"|>}<tool_call|>',
+            "<|tool_call>call:get_weather{",
+            'location:<|"|>Paris<|"|>}<tool_call|>',
+        ]
+        _, calls = self._collect_streaming(chunks)
+        self.assertEqual(list(calls), [0, 1])
+        for index, location in enumerate(("Tokyo", "Paris")):
+            self.assertEqual(calls[index]["name"], "get_weather")
+            self.assertEqual(
+                json.loads(calls[index]["parameters"]), {"location": location}
+            )
+
     def test_streaming_very_small_chunks(self):
         """Test streaming with character-by-character chunks."""
         full_text = '<|tool_call>call:get_weather{location:<|"|>Rome<|"|>}<tool_call|>'

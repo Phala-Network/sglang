@@ -23,6 +23,7 @@ ROOT = "/sgl-workspace/sglang"
 BUILD_FILES = {
     ".github/workflows/phala-source-check.yml",
     ".github/workflows/phala-v100-qwen38-image.yml",
+    ".github/workflows/phala-v100-gemma4-image.yml",
     ".github/workflows/phala-v100-qwen4-image.yml",
     *(f"{QWEN_RECIPE}/{p}" for p in ("build.sh", "qualify.sh", "README.md")),
     *(f"{QWEN4_RECIPE}/{p}" for p in ("build.sh", "qualify.sh", "README.md")),

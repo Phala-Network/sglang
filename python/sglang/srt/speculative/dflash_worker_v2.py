@@ -882,6 +882,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             lm_head=unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
         )
         self._aux_graphs = {}
+        self._aux_graphs_epoch = None
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
             is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
@@ -2725,6 +2726,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
                 target_hidden = self.draft_model.project_target_hidden(target_hidden)
 
+        self._drop_stale_aux_graphs()
         key = (tuple(target_hidden.shape), tuple(cache_loc_2d.shape))
         entry = self._aux_graphs.get(key)
         inputs = (target_hidden, cache_loc, positions, commit_lens)
@@ -2754,6 +2756,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             with torch.cuda.stream(stream):
                 append()
             current.wait_stream(stream)
+            # The warm-up may have grown the fused KV workspace under the other graphs.
+            self._drop_stale_aux_graphs()
             graph = torch.cuda.CUDAGraph()
             # Captured while serving, beside other threads' CUDA calls (D2H copies,
             # the storage backend's): in the default global mode any of them
@@ -2779,6 +2783,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._replay_aux_overlapped(entry[1])
         else:
             entry[1].replay()
+
+    def _drop_stale_aux_graphs(self) -> None:
+        # The aux graphs write through the fused KV helper's workspace and RoPE cache;
+        # replaying one over reallocated buffers writes freed memory (Xid 31).
+        helper = self._fused_kv_helper
+        epoch = (helper, getattr(helper, "generation", None))
+        if epoch != self._aux_graphs_epoch:
+            self._aux_graphs.clear()
+            self._aux_graphs_epoch = epoch
 
     def _replay_aux_overlapped(self, graph: torch.cuda.CUDAGraph) -> None:
         current = torch.cuda.current_stream(self.device)

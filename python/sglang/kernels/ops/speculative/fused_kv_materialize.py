@@ -291,6 +291,9 @@ class FusedKVMaterializeHelper:
             getattr(self.rotary_emb, "cos_sin_cache", torch.empty((0,))).shape[0]
         )
         self._mm_out_supported = True
+        # Bumped whenever a buffer materialize() writes through is reallocated: CUDA
+        # graphs captured over materialize() hold the old pointers.
+        self.generation = 0
         self._workspace_capacity = 0
         self._workspace_dtype: Optional[torch.dtype] = None
         self._proj_workspace: Optional[torch.Tensor] = None
@@ -356,6 +359,7 @@ class FusedKVMaterializeHelper:
                 self._reserved_rope_cache_len = int(
                     self.rotary_emb.cos_sin_cache.shape[0]
                 )
+                self.generation += 1
 
         cos_sin_cache = self.rotary_emb.cos_sin_cache
         if max_position >= int(cos_sin_cache.shape[0]):
@@ -394,6 +398,7 @@ class FusedKVMaterializeHelper:
         self._v_workspace = torch.empty_like(self._k_workspace)
         self._workspace_capacity = new_capacity
         self._workspace_dtype = dtype
+        self.generation += 1
 
     def materialize(
         self,

@@ -883,6 +883,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._aux_graphs = {}
         self._aux_graphs_epoch = None
+        self._aux_capture_stream: Optional[torch.cuda.Stream] = None
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
             is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
@@ -2749,7 +2750,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     corrector_locs=corrector_bufs[0] if corrector_bufs else None,
                 )
 
-            stream = torch.cuda.Stream(device=target_hidden.device)
+            stream = self._get_aux_capture_stream()
             current = torch.cuda.current_stream(target_hidden.device)
             stream.wait_stream(current)
             # Warm-up before capture: rewriting only the committed rows is idempotent.
@@ -2783,6 +2784,25 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._replay_aux_overlapped(entry[1])
         else:
             entry[1].replay()
+
+    def _get_aux_capture_stream(self) -> torch.cuda.Stream:
+        # Not torch.cuda.Stream(): that cycles through 32 pooled streams, HiCache's and
+        # ccbridge's copy streams among them, and their threads' copies issued while
+        # one is capturing land in the graph.
+        if self._aux_capture_stream is None:
+            from cuda.bindings import runtime as cuda_rt
+
+            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
+                checkCudaErrors,
+            )
+
+            handle = checkCudaErrors(
+                cuda_rt.cudaStreamCreateWithFlags(cuda_rt.cudaStreamNonBlocking)
+            )
+            self._aux_capture_stream = torch.cuda.ExternalStream(
+                int(handle), device=self.device
+            )
+        return self._aux_capture_stream
 
     def _drop_stale_aux_graphs(self) -> None:
         # The aux graphs write through the fused KV helper's workspace and RoPE cache;

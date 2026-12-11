@@ -1,4 +1,4 @@
-"""DFLASH aux CUDA graphs are dropped once the fused KV workspace they write through moves."""
+"""DFLASH aux CUDA graphs: dropped once the fused KV workspace moves, captured on a private stream."""
 
 import unittest
 from types import SimpleNamespace
@@ -81,6 +81,14 @@ class TestAuxGraphWorkspace(unittest.TestCase):
         worker._fused_kv_helper = None
         drop()
         self.assertEqual(worker._aux_graphs, {})
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_capture_stream_is_not_pooled(self):
+        worker = SimpleNamespace(_aux_capture_stream=None, device=torch.device("cuda"))
+        stream = DFlashWorkerV2._get_aux_capture_stream(worker)
+        self.assertIs(DFlashWorkerV2._get_aux_capture_stream(worker), stream)
+        pooled = {torch.cuda.Stream().cuda_stream for _ in range(64)}
+        self.assertNotIn(stream.cuda_stream, pooled)
 
 
 if __name__ == "__main__":

@@ -60,9 +60,11 @@ Use the [Phala release procedure](../../../PHALA_REPOSITORY.md) and the
 3. Record the workflow run and resulting `tag@sha256` in the Release. Pin the
    exact digest in Compose and qualify it on the B300 canary.
 
-The workflow checks the installed sources, serve arguments and CPU LoRA
-behavior without a model or GPU. Decoder, adapter, throughput and ingress
-acceptance remain canary gates.
+Dispatch `phala-qwen4-image.yml` on a branch to build and test the image
+without publishing it. The workflow checks the installed sources, serve
+arguments, CPU LoRA behavior, and HTTP loop responsiveness during video
+processing. Only the release tag can publish. Decoder, adapter, throughput
+and ingress acceptance remain canary gates.
 
 The release commands are run after the PR is merged at the merge commit.
 

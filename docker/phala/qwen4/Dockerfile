@@ -4,7 +4,7 @@ FROM lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee9977
 ARG RECIPE_REVISION
 LABEL org.opencontainers.image.source="https://github.com/Phala-Network/sglang" \
       org.opencontainers.image.revision="$RECIPE_REVISION" \
-      org.opencontainers.image.version="qwen4-phala-lora-3" \
+      org.opencontainers.image.version="qwen4-phala-lora-4" \
       org.phala.upstream-engine.revision="cd1dc2840977f9a39c731442f09fcee9cabd2225"
 
 RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-lora-hidden-dim.patch,target=/tmp/s1.patch \
@@ -76,3 +76,12 @@ RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-gdn-fused-in-proj.p
     patch --batch --forward --fuzz=0 -p1 < /tmp/gdn-in-proj.patch; \
     printf '%s  %s\n' 5d8fa10df4348dc1e4023c58f05b29519bb49a9ab896c49005545b0fe0638aec "$model" | sha256sum -c -; \
     rm -f python/sglang/srt/models/__pycache__/qwen3_5.*.pyc
+
+RUN --mount=type=bind,source=docker/phala/qwen4/sglang-qwen4-video-worker.patch,target=/tmp/video-worker.patch \
+    set -eu; \
+    cd /sgl-workspace/sglang; \
+    processor=python/sglang/srt/multimodal/processors/qwen_vl.py; \
+    printf '%s  %s\n' 7d426569ba654d72674a2805d70055b0976e1e03c8f51c62f89a8e645b9519cb "$processor" | sha256sum -c -; \
+    patch --batch --forward --fuzz=0 -p1 < /tmp/video-worker.patch; \
+    printf '%s  %s\n' c36420b36f2f38658363af83b7abf473534760ff048de39803f6adbd5a6cc221 "$processor" | sha256sum -c -; \
+    rm -f python/sglang/srt/multimodal/processors/__pycache__/qwen_vl.*.pyc

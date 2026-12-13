@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   release-qwen4:
-    if: github.ref == 'refs/tags/qwen4-phala-lora-3'
+    if: github.ref == 'refs/tags/qwen4-phala-lora-4'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -22,7 +22,7 @@ jobs:
       attestations: write
     env:
       BASE_IMAGE: lmsysorg/sglang:qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd
-      IMAGE: ghcr.io/phala-network/sglang:qwen4-phala-lora-3
+      IMAGE: ghcr.io/phala-network/sglang:qwen4-phala-lora-4
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -74,6 +74,7 @@ jobs:
               "model_executor/runner/decode_cuda_graph_runner.py": "206e5a3e5f386e3ebf72b0a83b546353ea74138a5b3d848696d9ffd3d229d657",
               "models/qwen3_5.py": "5d8fa10df4348dc1e4023c58f05b29519bb49a9ab896c49005545b0fe0638aec",
               "models/qwen4_exp.py": "cd336018061ec5b0813f4dedf4a0f224021d9ff2c49afc6500fe493ed873faa1",
+              "multimodal/processors/qwen_vl.py": "c36420b36f2f38658363af83b7abf473534760ff048de39803f6adbd5a6cc221",
           }
           for name, expected in hashes.items():
               path = root / name
@@ -88,6 +89,7 @@ jobs:
           PY
           "${run[@]}" -i --entrypoint python "$image_id" - -v < test/manual/lora/test_qwen4_ffn_out_lora.py
           "${run[@]}" -i --entrypoint python "$image_id" - < test/manual/lora/test_triton_v2_decode_metadata_reuse.py
+          "${run[@]}" -i --entrypoint python "$image_id" - < docker/phala/qwen4/test_video_worker.py
       - name: Publish and verify the same image
         id: publish
         env:

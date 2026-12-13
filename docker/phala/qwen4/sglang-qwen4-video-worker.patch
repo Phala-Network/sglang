@@ -1,0 +1,47 @@
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -1,5 +1,7 @@
++import asyncio
+ import logging
+ import re
+ import time
++from concurrent.futures import ThreadPoolExecutor
+ from copy import deepcopy
+ from dataclasses import dataclass, replace
+@@ -193,7 +195,9 @@
+     image_factor: int = IMAGE_FACTOR,
+     video_config: dict = {},
++    *,
++    executor=None,
+ ):
+-    return preprocess_video_sync(
+-        vr, image_factor=image_factor, video_config=video_config
++    return await asyncio.get_running_loop().run_in_executor(
++        executor, preprocess_video_sync, vr, image_factor, video_config
+     )
+
+@@ -282,4 +286,15 @@
+             audio_token_id=self.audio_token_id,
+         ).build(_processor)
++        # A single clip may already use multiple decoder threads. Keep clips
++        # serialized without blocking the tokenizer HTTP loop or media I/O.
++        self._video_executor = ThreadPoolExecutor(
++            max_workers=1,
++            thread_name_prefix="sglang-qwen-video",
++            initializer=self._worker_thread_initializer(),
++        )
++
++    def shutdown(self) -> None:
++        self._video_executor.shutdown(wait=False, cancel_futures=True)
++        super().shutdown()
+
+     @property
+@@ -1011,5 +1026,7 @@
+         if base_output.videos and not isinstance(base_output.videos[0], dict):
+             videos_processed = [
+-                await preprocess_video(video, video_config=self.video_config)
++                await preprocess_video(
++                    video, video_config=self.video_config, executor=self._video_executor
++                )
+                 for video in base_output.videos
+             ]

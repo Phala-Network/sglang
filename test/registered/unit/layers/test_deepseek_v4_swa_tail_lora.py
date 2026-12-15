@@ -9,6 +9,9 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     _enter_late_layer_tail_lora,
     _exit_late_layer_tail_lora,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RecordingLoRAManager:

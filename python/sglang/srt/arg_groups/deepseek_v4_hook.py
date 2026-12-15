@@ -461,15 +461,20 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
 
     incompatible = (
         # Only the CUDA eager prefill path rebuilds adapter segments for the tail.
-        ("LoRA", _lora_requested(cfg) and not (
-            get_platform().is_cuda
-            and cfg.enable_decoder_swa_bounded_replay is True
-            and cfg.cuda_graph_config.prefill.backend == Backend.DISABLED
-            and cfg.lora_backend == "triton"
-            and not cfg.enable_prefill_cp and cfg.attn_cp_size == 1
-            and cfg.disaggregation_mode == "null"
-            and not attn_dp_enabled_of(cfg)
-        )),
+        (
+            "LoRA",
+            _lora_requested(cfg)
+            and not (
+                get_platform().is_cuda
+                and cfg.enable_decoder_swa_bounded_replay is True
+                and cfg.cuda_graph_config.prefill.backend == Backend.DISABLED
+                and cfg.lora_backend == "triton"
+                and not cfg.enable_prefill_cp
+                and cfg.attn_cp_size == 1
+                and cfg.disaggregation_mode == "null"
+                and not attn_dp_enabled_of(cfg)
+            ),
+        ),
         (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)

@@ -138,7 +138,13 @@ class TestDecoderReplayUnderLoRA(CustomTestCase):
     def test_cuda_triton_opt_in(self):
         for name, lora in LORA_REQUESTS.items():
             with self.subTest(name):
-                self.assertTrue(self._validate(enable_decoder_swa_bounded_replay=True, lora_backend="triton", **lora))
+                self.assertTrue(
+                    self._validate(
+                        enable_decoder_swa_bounded_replay=True,
+                        lora_backend="triton",
+                        **lora,
+                    )
+                )
 
     @override_platform(is_cuda=False, is_hip=True)
     def test_hip_replay_with_lora_is_rejected(self):

@@ -61,7 +61,9 @@ class TestDeepseekV4SwaTailLoRA(unittest.TestCase):
         self.assertEqual(len(lora_mgr.calls), 2)
         self.assertEqual(lora_mgr.calls[1]["extend_seq_lens_cpu"], [14080, 4096])
         self.assertEqual(lora_mgr.calls[1]["extend_num_tokens"], 18176)
-        self.assertEqual(lora_mgr.calls[1]["extend_logprob_start_lens_cpu"], [14079, 4095])
+        self.assertEqual(
+            lora_mgr.calls[1]["extend_logprob_start_lens_cpu"], [14079, 4095]
+        )
         self.assertIs(forward_batch.extend_seq_lens, orig_seq_lens)
 
     def test_noop_when_lora_disabled(self):

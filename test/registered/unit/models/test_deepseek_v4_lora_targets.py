@@ -115,7 +115,8 @@ class TestDeepseekV4LoRATargets(CustomTestCase):
 
 
 class TestDecoderReplayUnderLoRA(CustomTestCase):
-    """LoRA tail replay requires an explicit opt-in on CUDA."""
+    """Decoder SWA bounded replay runs the late layers over a per-request tail,
+    which the LoRA batch info does not describe, so LoRA turns it off."""
 
     def _validate(self, **server_args):
         args = _server_args(**server_args)
@@ -135,19 +136,7 @@ class TestDecoderReplayUnderLoRA(CustomTestCase):
                 self.assertFalse(self._validate(**lora))
 
     @override_platform(is_cuda=True, is_hip=False)
-    def test_cuda_triton_opt_in(self):
-        for name, lora in LORA_REQUESTS.items():
-            with self.subTest(name):
-                self.assertTrue(
-                    self._validate(
-                        enable_decoder_swa_bounded_replay=True,
-                        lora_backend="triton",
-                        **lora,
-                    )
-                )
-
-    @override_platform(is_cuda=False, is_hip=True)
-    def test_hip_replay_with_lora_is_rejected(self):
+    def test_explicit_replay_with_lora_is_rejected(self):
         for name, lora in LORA_REQUESTS.items():
             with self.subTest(name), self.assertRaisesRegex(ValueError, "LoRA"):
                 self._validate(enable_decoder_swa_bounded_replay=True, **lora)

@@ -137,7 +137,7 @@ PY
 # Mount only Git-exported tests. Runtime imports must come from the image.
 unit=test/registered/unit
 cpu_files=(layers/test_engram_private.py layers/test_engram_history.py layers/test_engram_group_shards.py
-           layers/test_dsv41_prefill_request_rows.py layers/test_deepseek_v4_swa_tail_lora.py
+           layers/test_dsv41_prefill_request_rows.py
            models/test_deepseek_v4_lora_targets.py models/test_deepseek_v41_cp_bounded_replay.py)
 files=("${cpu_files[@]}" lora/test_triton_decode_metadata_reuse.py lora/test_triton_v2_decode_metadata_reuse.py
        mem_cache/test_hicache_host_register.py mem_cache/test_hicache_auto_size.py

@@ -201,6 +201,24 @@ class TestKimiK31NativeHF(unittest.TestCase):
                 row["git_blob"],
             )
 
+    def test_first_token_and_eos_finish(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.managers.req import Req
+
+        for trust, tokenizer in self.tokenizers.items():
+            for loaded in (tokenizer, self.processors[trust].tokenizer):
+                req = SimpleNamespace(
+                    tokenizer=loaded,
+                    sampling_params=SimpleNamespace(ignore_eos=False, stop_token_ids=[]),
+                    eos_token_ids=set(),
+                    output_ids=[42],
+                )
+                self.assertFalse(Req._check_token_based_finish(req, [42]))
+                req.output_ids.append(loaded.eos_token_id)
+                self.assertTrue(Req._check_token_based_finish(req, [loaded.eos_token_id]))
+                self.assertEqual(req.finished_len, 2)
+
     def test_utf8_roundtrip(self):
         text = '你好 🌏 café Ελληνικά\nTools: {"city":"杭州"}\tend'
         for tokenizer in self.tokenizers.values():

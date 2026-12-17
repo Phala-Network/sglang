@@ -15,31 +15,50 @@
              )
 --- a/python/sglang/srt/hf_transformers/tokenizer.py
 +++ b/python/sglang/srt/hf_transformers/tokenizer.py
-@@ -604,6 +604,10 @@
-     # Callers spell the revision either way; the HF loaders only read `revision`.
-     revision = kwargs.get("revision") or tokenizer_revision
-     kwargs["revision"] = revision
-+    from .kimi_k31 import is_kimi_k31_checkpoint, load_kimi_k31_tokenizer
-+
-+    if is_kimi_k31_checkpoint(tokenizer_name, revision):
-+        return patch_tokenizer(load_kimi_k31_tokenizer(tokenizer_name, *args, **kwargs))
+@@ -613,7 +613,11 @@
+     )
 
-     common_kwargs = dict(
-         trust_remote_code=trust_remote_code,
+     try:
+-        if tokenizer_mode == "mistral" or is_bare_tekken_checkpoint(
++        from .kimi_k31 import is_kimi_k31_checkpoint, load_kimi_k31_tokenizer
++
++        if is_kimi_k31_checkpoint(tokenizer_name, revision):
++            tokenizer = load_kimi_k31_tokenizer(tokenizer_name, *args, **common_kwargs)
++        elif tokenizer_mode == "mistral" or is_bare_tekken_checkpoint(
+             tokenizer_name, revision
+         ):
+             from transformers.tokenization_mistral_common import (
 --- a/python/sglang/srt/hf_transformers/processor.py
 +++ b/python/sglang/srt/hf_transformers/processor.py
-@@ -381,6 +381,14 @@
+@@ -381,7 +381,12 @@
      if model_name is not None:
          model_name = resolve_runai_obj_uri(model_name)
 
+-    if is_mistral_model(tokenizer_name, revision=revision):
 +    from .kimi_k31 import load_kimi_k31_config, load_kimi_k31_processor
 +
-+    config = load_kimi_k31_config(model_name or tokenizer_name, revision=revision)
-+    if config is not None:
-+        if image_processor_backend == "torchvision":
-+            raise ValueError("Kimi-K3.1 requires the PIL backend")
-+        return load_kimi_k31_processor(tokenizer_name, *args, revision=revision, **kwargs)
-+
-     if is_mistral_model(tokenizer_name, revision=revision):
++    native_config = load_kimi_k31_config(model_name or tokenizer_name, revision=revision)
++    if native_config is not None:
++        config = native_config
++    elif is_mistral_model(tokenizer_name, revision=revision):
          config = load_mistral_config(
              tokenizer_name,
+             trust_remote_code=trust_remote_code,
+@@ -443,7 +448,16 @@
+         trust_remote_code = False
+
+     try:
+-        if config.model_type == "minimax_m3_vl":
++        if native_config is not None:
++            if image_processor_backend == "torchvision":
++                raise ValueError("Kimi-K3.1 requires the PIL backend")
++            # The packaged processor already implements PIL. Avoid HF auto_map.
++            image_processor_backend = "auto"
++            kwargs.setdefault("clean_up_tokenization_spaces", False)
++            processor = load_kimi_k31_processor(
++                tokenizer_name, *args, revision=revision, **kwargs
++            )
++        elif config.model_type == "minimax_m3_vl":
+             processor = _get_minimax_m31_processor(tokenizer_name, config, revision)
+         elif "InternVL3_5" in tokenizer_name:
+             processor = AutoTokenizer.from_pretrained(

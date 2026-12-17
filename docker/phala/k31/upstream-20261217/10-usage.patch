@@ -1,0 +1,36 @@
+--- a/python/sglang/srt/entrypoints/openai/kimi_k3_wire.py
++++ b/python/sglang/srt/entrypoints/openai/kimi_k3_wire.py
+@@ -130,6 +130,7 @@
+     def finalize_usage(self, usage: UsageInfo, *, cached_tokens: int) -> UsageInfo:
+         """Both token-detail objects are mandatory on every K3 usage object;
+         cached_tokens ignores --enable-cache-report, as the usage headers do."""
++        cached_tokens = max(0, min(cached_tokens or 0, usage.prompt_tokens))
+         usage.completion_tokens_details = CompletionTokensDetails(
+             reasoning_tokens=int(usage.reasoning_tokens or 0)
+         )
+@@ -221,7 +222,7 @@
+         if not prefix:
+             return {}
+         prompt = reported_prompt_tokens(meta_info, GENERATION_STUB_TOKENS)
+-        cached = meta_info.get("cached_tokens", 0) or 0
++        cached = max(0, min(meta_info.get("cached_tokens", 0) or 0, prompt))
+         return {
+             f"{prefix}-Prompt-Tokens": str(prompt),
+             f"{prefix}-Cached-Tokens": str(cached),
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -1053,7 +1053,13 @@
+         if not get_serving().enable_cache_report:
+             return None
+         return PromptTokensDetails(
+-            cached_tokens=content["meta_info"].get("cached_tokens", 0)
++            cached_tokens=max(
++                0,
++                min(
++                    content["meta_info"].get("cached_tokens", 0) or 0,
++                    self._reported_prompt_tokens(content["meta_info"]),
++                ),
++            )
+         )
+ 
+     def _uncounted_prompt_tokens(self) -> int:

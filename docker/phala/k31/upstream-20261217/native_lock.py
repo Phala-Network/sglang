@@ -1,4 +1,4 @@
-"""Fingerprint installed native Python libraries, including the rail replacements."""
+"""Fingerprint installed Python and native dependencies, including the rail replacements."""
 
 import hashlib
 import importlib.metadata
@@ -13,7 +13,7 @@ def fingerprint():
         digest = hashlib.sha256()
         count = 0
         for item in sorted(dist.files or [], key=str):
-            if ".so" not in item.suffixes and item.suffix != ".cubin":
+            if ".so" not in item.suffixes and item.suffix not in {".py", ".cubin"} and item.name != "METADATA":
                 continue
             path = Path(dist.locate_file(item))
             with path.open("rb") as stream:
@@ -34,4 +34,4 @@ if __name__ == "__main__":
         changed = sorted(name for name in pins.keys() | packages.keys()
                          if pins.get(name) != packages.get(name))
         if changed:
-            raise SystemExit(f"Native package drift: {changed}")
+            raise SystemExit(f"Installed package drift: {changed}")

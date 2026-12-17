@@ -1,0 +1,26 @@
+--- a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
++++ b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
+@@ -2286,10 +2286,21 @@
+         self, key_strs: List[str], buffer_ptrs: List[Any], buffer_sizes: List[Any]
+     ) -> List[int]:
+         if self._uses_multi_buffer(buffer_ptrs):
+-            return self.store.batch_get_into_multi_buffers(
++            results = self.store.batch_get_into_multi_buffers(
+                 key_strs, buffer_ptrs, buffer_sizes
+             )
+-        return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
++            expected = [sum(parts) for parts in buffer_sizes]
++        else:
++            results = self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
++            expected = buffer_sizes
++
++        # A truncated response cannot be mapped reliably to hybrid page groups.
++        if len(results) != len(key_strs) or len(expected) != len(key_strs):
++            return [-1] * len(key_strs)
++        return [
++            count if count == size and size > 0 else -1
++            for count, size in zip(results, expected)
++        ]
+ 
+     def _batch_exist(self, key_strs: List[str]) -> List[int]:
+         return self.store.batch_is_exist(key_strs)

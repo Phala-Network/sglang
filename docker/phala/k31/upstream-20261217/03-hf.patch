@@ -23,7 +23,7 @@
 +
 +    if is_kimi_k31_checkpoint(tokenizer_name, revision):
 +        return patch_tokenizer(load_kimi_k31_tokenizer(tokenizer_name, *args, **kwargs))
- 
+
      common_kwargs = dict(
          trust_remote_code=trust_remote_code,
 --- a/python/sglang/srt/hf_transformers/processor.py
@@ -31,7 +31,7 @@
 @@ -381,6 +381,14 @@
      if model_name is not None:
          model_name = resolve_runai_obj_uri(model_name)
- 
+
 +    from .kimi_k31 import load_kimi_k31_config, load_kimi_k31_processor
 +
 +    config = load_kimi_k31_config(model_name or tokenizer_name, revision=revision)

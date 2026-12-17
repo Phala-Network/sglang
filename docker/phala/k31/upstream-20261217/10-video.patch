@@ -2,8 +2,8 @@
 +++ b/python/sglang/srt/multimodal/processors/kimi_k3.py
 @@ -187,6 +187,25 @@
      return f"{hours:02d}:{minutes:02d}:{secs:02d}.{ms % 1000:03d}"
- 
- 
+
+
 +def _k31_video_config(defaults, source):
 +    options = getattr(source, "preprocess_kwargs", None) or {}
 +    if isinstance(source, dict):

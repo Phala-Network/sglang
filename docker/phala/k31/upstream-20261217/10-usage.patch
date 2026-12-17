@@ -32,5 +32,5 @@
 +                ),
 +            )
          )
- 
+
      def _uncounted_prompt_tokens(self) -> int:

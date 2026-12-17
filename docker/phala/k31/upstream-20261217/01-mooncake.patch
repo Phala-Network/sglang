@@ -21,6 +21,6 @@
 +            count if count == size and size > 0 else -1
 +            for count, size in zip(results, expected)
 +        ]
- 
+
      def _batch_exist(self, key_strs: List[str]) -> List[int]:
          return self.store.batch_is_exist(key_strs)

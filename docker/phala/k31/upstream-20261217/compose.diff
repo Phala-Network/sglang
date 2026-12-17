@@ -1,0 +1,5 @@
+--- a/docker-compose.yaml
++++ b/docker-compose.yaml
+@@ -6 +6 @@
+-x-sglang-image: &sglang-image "ghcr.io/phala-network/sglang:phala-dev-kimi-k31-4@sha256:1b56364d12871d614c429af1fe1f6f8a1428af730d90fc13996fbc43e76494ea"
++x-sglang-image: &sglang-image "${K31_CANDIDATE_IMAGE:?supply qualified image by digest}"

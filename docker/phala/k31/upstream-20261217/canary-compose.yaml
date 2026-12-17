@@ -1,0 +1,250 @@
+# Production-derived template. Render the isolated CVM profiles in CANARY-RUNBOOK.md before deployment.
+# Engine: d62a7005b48c10d7b51aa5ab335dfa04a690720f / upstream f9a30d615561d3471e2cd4f1a43de3cdd1f64f61.
+# Patches: docker/phala/k31/upstream-20261217 at the image PHALA_RECIPE_COMMIT.
+x-domain-kimi-k3-1-pro: &domain "kimi-k3.usw2.phala.com"
+x-cert-path-kimi-k3-1-pro: &cert-path "/evidences/cert-kimi-k3.usw2.phala.com.pem"
+x-sglang-image: &sglang-image "ghcr.io/kingsleydon/sglang:kimi-k31-upstream-20261217-rc1@sha256:e4b13d596cdb3ffe3be5b1dbe819515840a8516c5fbfd6715ce2fe8b6c7e2337"
+x-pig-image: &pig-image "ghcr.io/phala-network/phala-inference-guard:v0.12.41@sha256:e72d0402412fb8fb9192e675ff0f54bc3741d6f9b62d4a96632cc12f68ef260d"
+x-model-artifacts:
+  target:
+    repository: &model-repository "moonshotai/Kimi-K3.1-Pro"
+    revision: &model-revision "6d0a0202956796543364d666ab19c6ad1a494ee1"
+    snapshot: &model-snapshot "/opt/phala/hf/hub/models--moonshotai--Kimi-K3.1-Pro/snapshots/6d0a0202956796543364d666ab19c6ad1a494ee1"
+    host: &model-host "/opt/Mooncake/k3.1-hfdl/Kimi-K3.1-Pro"
+  draft:
+    repository: &draft-repository "RadixArk/Kimi-K3.1-Dflash2-Preview"
+    revision: &draft-revision "d0d8bc2e3c6d0a195d2e00a49017e71ca8d881f1"
+    snapshot: &draft-snapshot "/opt/phala/hf/hub/models--RadixArk--Kimi-K3.1-Dflash2-Preview/snapshots/d0d8bc2e3c6d0a195d2e00a49017e71ca8d881f1"
+    host: &draft-host "/opt/Mooncake/k3.1-image/draft-dl/Kimi-K3.1-Dflash2-Preview"
+name: "kimi-k3-1-pro-usw2"
+x-shared-provider:
+  owner: "kvin-mooncake-provider.service"
+  master: "10.80.10.203:19551"
+  dram_target_bytes: 1099511627776
+  note: "Managed separately; never start a second provider from this Compose."
+x-host-tls:
+  domain: *domain
+  termination: "host-haproxy; dedicated authenticated HTTP frontend behind SNI mux"
+  certificate: "/etc/haproxy/certs/kimi-k3.usw2.phala.com.pem"
+  pig_attestation: "disabled; bare metal, non-TEE"
+x-logging: &logging
+  driver: "json-file"
+  options:
+    max-size: "50m"
+    max-file: "5"
+services:
+  model-downloader-kimi-k3-1-pro:
+    image: *sglang-image
+    container_name: "model-downloader-kimi-k3-1-pro"
+    restart: "no"
+    entrypoint: ["hf", "download"]
+    command: [
+      *model-repository,
+      "--revision", *model-revision,
+      "--local-dir", *model-snapshot,
+      "--max-workers", "8"
+    ]
+    environment:
+      HF_HOME: "/opt/phala/hf"
+      HF_HUB_CACHE: "/opt/phala/hf/download-cache"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      NVIDIA_VISIBLE_DEVICES: "void"
+    runtime: "runc"
+    volumes:
+      - "/opt/Mooncake/kimi-k3-1-pro/hf:/opt/phala/hf"
+      - type: bind
+        source: *model-host
+        target: *model-snapshot
+    logging: *logging
+
+  model-downloader-kimi-k3-1-pro-dflash:
+    image: *sglang-image
+    container_name: "model-downloader-kimi-k3-1-pro-dflash"
+    restart: "no"
+    entrypoint: ["hf", "download"]
+    command: [
+      *draft-repository,
+      "--revision", *draft-revision,
+      "--local-dir", *draft-snapshot,
+      "--max-workers", "2"
+    ]
+    environment:
+      HF_HOME: "/opt/phala/hf"
+      HF_HUB_CACHE: "/opt/phala/hf/download-cache"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      NVIDIA_VISIBLE_DEVICES: "void"
+    runtime: "runc"
+    volumes:
+      - "/opt/Mooncake/kimi-k3-1-pro/hf:/opt/phala/hf"
+      - type: bind
+        source: *draft-host
+        target: *draft-snapshot
+    logging: *logging
+
+  sglang-kimi-k3-1-pro:
+    image: *sglang-image
+    container_name: "sglang-kimi-k3-1-pro"
+    restart: "unless-stopped"
+    stop_signal: "SIGTERM"
+    stop_grace_period: "10m"
+    depends_on:
+      model-downloader-kimi-k3-1-pro:
+        condition: "service_completed_successfully"
+      model-downloader-kimi-k3-1-pro-dflash:
+        condition: "service_completed_successfully"
+    entrypoint: []
+    command: [
+      "sglang", "serve",
+      "--model-path", *model-snapshot,
+      "--served-model-name", "moonshotai/kimi-k3.1-pro",
+      "--host", "127.0.0.1",
+      "--port", "19601",
+      "--dist-init-addr", "127.0.0.1:19610",
+      "--tp-size", "8",
+      "--dcp-size", "1",
+      "--context-length", "1048576",
+      "--kv-cache-dtype", "fp8_e4m3",
+      "--page-size", "64",
+      "--mem-fraction-static", "0.90",
+      "--mamba-full-memory-ratio", "0.20",
+      "--mamba-ssm-dtype", "float32",
+      "--mamba-radix-cache-strategy", "extra_buffer",
+      "--mamba-max-states-per-path", "1",
+      "--chunked-prefill-size", "8192",
+      "--max-prefill-tokens", "8192",
+      "--prefill-decode-interval", "0",
+      "--max-running-requests", "16",
+      "--schedule-policy", "hrrn",
+      "--cuda-graph-max-bs-decode", "16",
+      "--cuda-graph-max-bs-prefill", "8192",
+      "--cuda-graph-bs-prefill", "4", "8", "16", "32", "64", "128", "256", "512", "1024", "2048", "4096", "8192",
+      "--cuda-graph-max-seq-len-prefill", "65536",
+      "--cuda-graph-backend-prefill", "breakable",
+      "--speculative-algorithm", "DFLASH",
+      "--speculative-draft-model-path", *draft-snapshot,
+      "--speculative-dflash-block-size", "4",
+      "--speculative-draft-kv-cache-dtype", "fp8_e4m3",
+      "--speculative-draft-attention-backend", "cutedsl_mla",
+      "--enable-linear-replayssm-spec",
+      "--linear-replayssm-cache-len", "16",
+      "--linear-attn-decode-backend", "triton",
+      "--linear-attn-verify-backend", "nv_cutedsl",
+      "--enable-multimodal",
+      "--image-processor-backend", "pil",
+      "--enable-hierarchical-cache",
+      "--hicache-size", "128",
+      "--hicache-io-backend", "direct",
+      "--hicache-mem-layout", "page_first_direct",
+      "--hicache-host-memory-mode", "cache",
+      "--hicache-write-policy", "write_through",
+      "--hicache-storage-backend", "mooncake",
+      "--hicache-storage-prefetch-policy", "timeout",
+      "--hicache-storage-backend-extra-config", "{\"local_hostname\":\"10.80.10.102\",\"metadata_server\":\"P2PHANDSHAKE\",\"global_segment_size\":0,\"local_buffer_size\":16777216,\"protocol\":\"rdma\",\"device_name\":\"{\\\"0\\\":\\\"mlx5_0,mlx5_1\\\",\\\"1\\\":\\\"mlx5_6,mlx5_7\\\",\\\"2\\\":\\\"mlx5_10,mlx5_11\\\",\\\"3\\\":\\\"mlx5_12,mlx5_13\\\",\\\"4\\\":\\\"mlx5_14,mlx5_15\\\",\\\"5\\\":\\\"mlx5_16,mlx5_17\\\",\\\"6\\\":\\\"mlx5_18,mlx5_19\\\",\\\"7\\\":\\\"mlx5_20,mlx5_21\\\"}\",\"master_server_address\":\"10.80.10.203:19551\",\"master_metrics_port\":19003,\"check_server\":false,\"standalone_storage\":false,\"enable_ssd_offload\":false,\"extra_backend_tag\":\"kimi-k31-6d0a0202-dflash2-d0d8bc2e-tp8-dcp1-fp8-f32-p64-v1\"}",
+      "--load-format", "fastsafetensors",
+      "--model-loader-extra-config", "{\"enable_gds\":false}",
+      "--weight-loader-drop-cache-after-load",
+      "--numa-node", "0", "0", "1", "1", "2", "2", "3", "3",
+      "--reasoning-parser", "kimi_k3",
+      "--tool-call-parser", "kimi_k3",
+      "--enable-metrics",
+      "--enable-cache-report",
+      "--uvicorn-access-log-exclude-prefixes", "/metrics", "/health", "/ready",
+      "--dist-timeout", "1800",
+      "--watchdog-timeout", "3600"
+    ]
+    environment:
+      HF_HOME: "/opt/phala/hf"
+      HF_HUB_CACHE: "/opt/phala/hf/download-cache"
+      HF_MODULES_CACHE: "/jit/huggingface/modules"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      PYTHONUNBUFFERED: "1"
+      OMP_NUM_THREADS: "4"
+      SGLANG_NUMA_BIND_V2: "1"
+      SGLANG_CRASH_ON_NUMA_BIND_FAILURE: "1"
+      SGLANG_RAGGED_VERIFY_MODE: "static"
+      SGLANG_K3_AR_FUSION: "0"
+      SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND: "1"
+      CUDA_CACHE_PATH: "/jit/cuda"
+      FLASHINFER_WORKSPACE_BASE: "/jit/flashinfer"
+      SGLANG_CACHE_DIR: "/jit/sglang"
+      SGLANG_JIT_CACHE_DIR: "/jit/sglang-jit"
+      TORCHINDUCTOR_CACHE_DIR: "/jit/torchinductor"
+      TORCH_EXTENSIONS_DIR: "/jit/torch-extensions"
+      TRITON_CACHE_DIR: "/jit/triton"
+      XDG_CACHE_HOME: "/jit/xdg"
+      MOONCAKE_LOCAL_HOSTNAME: "10.80.10.102"
+      MC_GID_INDEX: "3"
+      MC_IB_TC: "106"
+      MC_IB_SL: "3"
+      MC_ENABLE_DEST_DEVICE_AFFINITY: "1"
+      MC_RDMA_RAIL_GROUPS: "10.80.20.0/24;10.80.21.0/24"
+      MC_MAX_MR_SIZE: "17179869184"
+      MC_MAX_CONCURRENT_REG_MR: "4"
+      MC_RPC_CONNECT_TIMEOUT_MS: "2000"
+      MC_RPC_TIMEOUT_MS: "2000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: "nvidia"
+              device_ids: ["0", "1", "2", "3", "4", "5", "6", "7"]
+              capabilities: ["gpu"]
+    ipc: "host"
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    cap_add: ["SYS_NICE", "IPC_LOCK"]
+    security_opt: ["seccomp=unconfined"]
+    init: true
+    devices:
+      - "/dev/infiniband:/dev/infiniband"
+    network_mode: "host"
+    volumes:
+      - "/opt/Mooncake/kimi-k3-1-pro/hf:/opt/phala/hf:ro"
+      - type: bind
+        source: *model-host
+        target: *model-snapshot
+        read_only: true
+      - type: bind
+        source: *draft-host
+        target: *draft-snapshot
+        read_only: true
+      - "/opt/Mooncake/kimi-k3-1-pro/jit-upstream-20261217:/jit"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "10", "-o", "/dev/null", "http://127.0.0.1:19601/ready"]
+      interval: "30s"
+      timeout: "12s"
+      retries: 3
+      start_period: "90m"
+    logging: *logging
+
+  phala-inference-guard-kimi-k3-1-pro:
+    image: *pig-image
+    container_name: "phala-inference-guard-kimi-k3-1-pro"
+    restart: "unless-stopped"
+    stop_grace_period: "120s"
+    depends_on:
+      sglang-kimi-k3-1-pro:
+        condition: "service_healthy"
+    environment:
+      LISTEN: "10.80.10.102:19602"
+      UPSTREAM: "http://127.0.0.1:19601"
+      TLS_CERT_PATH: *cert-path
+      TOKEN: "${TOKEN:?Node-specific TOKEN is required}"
+      PREDICTIVE_ADMISSION_MODE: "enforce"
+      PREDICTIVE_TPS_REFERENCE: "50"
+      PREDICTIVE_RUNNING_LIMIT: "16"
+      PREDICTIVE_WINDOW_CONCURRENCY: "2"
+      PREDICTIVE_STARTUP_PROBE_TIMEOUT_MS: "300000"
+      PROXY_TIMEOUT_SECONDS: "7200"
+      ATTESTATION_ENABLED: "false"
+      API_AUTH_ENABLED: "true"
+      SGLANG_METRICS_TP_SIZE: "8"
+      SGLANG_METRICS_DP_SIZE: "1"
+    init: true
+    network_mode: "host"
+    volumes:
+      - "/etc/haproxy/certs:/evidences:ro"
+    logging: *logging

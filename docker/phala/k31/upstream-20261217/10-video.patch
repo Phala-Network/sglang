@@ -1,0 +1,63 @@
+--- a/python/sglang/srt/multimodal/processors/kimi_k3.py
++++ b/python/sglang/srt/multimodal/processors/kimi_k3.py
+@@ -187,6 +187,25 @@
+     return f"{hours:02d}:{minutes:02d}:{secs:02d}.{ms % 1000:03d}"
+ 
+ 
++def _k31_video_config(defaults, source):
++    options = getattr(source, "preprocess_kwargs", None) or {}
++    if isinstance(source, dict):
++        options = source.get("preprocess_kwargs") or source
++    config = defaults.copy()
++    fps = options.get("fps")
++    limit = options.get("max_frames")
++    if fps is not None:
++        if not isinstance(fps, (int, float)) or not math.isfinite(fps) or fps <= 0:
++            raise ValueError("Invalid video fps")
++        config["sample_fps"] = fps
++    if limit is not None:
++        if type(limit) is not int or limit <= 0:
++            raise ValueError("Invalid video max_frames")
++        cap = config["max_num_frames_each_video"]
++        config["max_num_frames_each_video"] = min(cap, limit) if cap else limit
++    return config
++
++
+ def _plan_k3_video(
+     num_frames: int,
+     fps: Optional[float],
+@@ -986,16 +1005,32 @@
+         # Videos need no processor clone, so they decode on the IO pool and do
+         # not hold the processor workers that image requests wait on.
+         loop = asyncio.get_running_loop()
++        sources = request_obj.video_data
++        if not isinstance(sources, list):
++            sources = [sources]
++        configs = [_k31_video_config(self.media_proc_cfg, item) for item in sources]
++        pairs = list(zip(base_output.videos, configs, strict=True))
++        # Reserve the image4 staging budget across all concurrent decoders.
++        for video, config in pairs:
++            height, width = video.frame_shape
++            indices, resize = _plan_k3_video(
++                len(video), video.avg_fps, width, height, config,
++                self._processor.preprocess_config,
++            )
++            decoded = min(len(indices), config["temporal_merge_kernel_size"]) * width * height * 3
++            processed = len(indices) * resize["new_width"] * resize["new_height"] * 12
++            if decoded + processed > (4 << 30) // len(pairs):
++                raise ValueError("Video staging budget exceeded")
+         video_futures = [
+             loop.run_in_executor(
+                 self.io_executor,
+                 _preprocess_k3_video,
+                 video,
+-                self.media_proc_cfg,
++                config,
+                 self._processor.preprocess_config,
+                 self._pixel_values_dtype,
+             )
+-            for video in base_output.videos
++            for video, config in pairs
+         ]
+         try:
+             if not base_output.images:

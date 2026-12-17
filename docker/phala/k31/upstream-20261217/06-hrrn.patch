@@ -1,0 +1,11 @@
+--- a/python/sglang/srt/managers/schedule_policies/rankers/hrrn.py
++++ b/python/sglang/srt/managers/schedule_policies/rankers/hrrn.py
+@@ -18,7 +18,7 @@
+     def _uncached_len(r: Req) -> int:
+         """Number of tokens that must actually be prefilled for this req
+         (all cache levels, device and host via hicache, counted as cached)."""
+-        return max(0, len(r.origin_input_ids) - r.num_matched_prefix_tokens)
++        return max(0, r.seqlen - r.num_matched_prefix_tokens)
+ 
+     def sort(
+         self,

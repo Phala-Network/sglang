@@ -1,0 +1,45 @@
+--- a/python/sglang/srt/hf_transformers/config.py
++++ b/python/sglang/srt/hf_transformers/config.py
+@@ -260,7 +260,11 @@
+         config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
+             model, revision=revision, **kwargs
+         )
+-        if is_dspine_config(config_dict, allow_legacy=allow_legacy_dspine):
++        if config_dict.get("model_type") == "kimi_k31":
++            from sglang.srt.configs.kimi_k3 import KimiK31Config
++
++            config = KimiK31Config.from_pretrained(model, revision=revision, **kwargs)
++        elif is_dspine_config(config_dict, allow_legacy=allow_legacy_dspine):
+             config = Qwen3Config.from_dict(
+                 normalize_dspine_config(config_dict), **unused_kwargs
+             )
+--- a/python/sglang/srt/hf_transformers/tokenizer.py
++++ b/python/sglang/srt/hf_transformers/tokenizer.py
+@@ -604,6 +604,10 @@
+     # Callers spell the revision either way; the HF loaders only read `revision`.
+     revision = kwargs.get("revision") or tokenizer_revision
+     kwargs["revision"] = revision
++    from .kimi_k31 import is_kimi_k31_checkpoint, load_kimi_k31_tokenizer
++
++    if is_kimi_k31_checkpoint(tokenizer_name, revision):
++        return patch_tokenizer(load_kimi_k31_tokenizer(tokenizer_name, *args, **kwargs))
+ 
+     common_kwargs = dict(
+         trust_remote_code=trust_remote_code,
+--- a/python/sglang/srt/hf_transformers/processor.py
++++ b/python/sglang/srt/hf_transformers/processor.py
+@@ -381,6 +381,14 @@
+     if model_name is not None:
+         model_name = resolve_runai_obj_uri(model_name)
+ 
++    from .kimi_k31 import load_kimi_k31_config, load_kimi_k31_processor
++
++    config = load_kimi_k31_config(model_name or tokenizer_name, revision=revision)
++    if config is not None:
++        if image_processor_backend == "torchvision":
++            raise ValueError("Kimi-K3.1 requires the PIL backend")
++        return load_kimi_k31_processor(tokenizer_name, *args, revision=revision, **kwargs)
++
+     if is_mistral_model(tokenizer_name, revision=revision):
+         config = load_mistral_config(
+             tokenizer_name,

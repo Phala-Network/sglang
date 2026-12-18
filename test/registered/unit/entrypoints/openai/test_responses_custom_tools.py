@@ -433,7 +433,7 @@ class ModelValidationTestCase(CustomTestCase):
         self.assertEqual(error.status_code, 404)
         self.assertIsNone(serving._validate_model(None))
         self.assertIsNone(serving._validate_model("x"))
-        self.assertIsNone(serving._validate_model("x:my-adapter"))
+        self.assertEqual(serving._validate_model("x:my-adapter").status_code, 404)
 
 
 if __name__ == "__main__":

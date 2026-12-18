@@ -33,16 +33,18 @@ def _read_adapter(path):
         expected[name] = digest
     if expected != hashes:
         raise ValueError("Kimi output adapter checksum mismatch")
-    # KV event lookup uses the final 32 hex characters of Req.extra_key.
+    # Req appends this ID to the caller's key. NUL is reserved at admission.
     identity = "k31-output-v1:" + ":".join(hashes.values())
     return (
-        hashlib.sha256(identity.encode()).hexdigest()[:32],
+        "\0" + hashlib.sha256(identity.encode()).hexdigest()[:32],
         json.loads(config),
         weights,
     )
 
 
 def resolve_adapter(cfg):
+    if cfg.enable_streaming_session:
+        raise ValueError("Kimi output adapters cannot share streaming session state")
     if len(cfg.lora_paths) != 1 or cfg.max_loras_per_batch < 2:
         raise ValueError(
             "Kimi requires one output adapter and at least two batch slots"
@@ -165,10 +167,28 @@ def row_mask(batch, uid):
 
 
 class OutputAdapter:
-    def __init__(self, ref, device):
+    def __init__(self, ref, device, *, enable_metrics=False):
         self.uid = ref.lora_id
         self.factors = load_factors(ref).to(device)
         self.mask = torch.zeros(MAX_ROWS, dtype=torch.uint8, device=device)
+        self.replays = None
+        if enable_metrics:
+            from prometheus_client import Counter
+
+            self.replays = Counter(
+                "sglang:k31_output_replays_total",
+                "Completed Kimi target graph replays by batch composition and graph.",
+                ("batch", "variant"),
+            )
+
+    def record_replay(self, batch, variant):
+        if self.replays is None:
+            return
+        ids = batch.lora_ids
+        composition = "base"
+        if self.uid in ids:
+            composition = "mixed" if None in ids else "adapter"
+        self.replays.labels(composition, variant).inc()
 
     def prepare(self, batch):
         # Copy the entire padded mask before replay on the forward stream.

@@ -286,13 +286,18 @@ class OpenAIServingResponses(OpenAIServingChat):
             param=param,
         )
 
-    def _known_model_names(self) -> set[str]:
-        """Model ids a caller may address, mirroring what ``/v1/models`` lists."""
-        names = {self.tokenizer_manager.served_model_name}
-        registry = getattr(self.tokenizer_manager, "lora_registry", None)
-        if registry is not None:
-            names.update(registry.get_all_adapters().keys())
-        return names
+    def _response_adapter(self, model: str) -> Optional[str]:
+        served = self.tokenizer_manager.served_model_name
+        if model == served:
+            return None
+        base, suffix = self._parse_model_parameter(model)
+        registry = self.tokenizer_manager.lora_registry
+        adapters = registry.get_all_adapters() if registry is not None else {}
+        if model in adapters:
+            return model
+        if base == served and suffix in adapters:
+            return suffix
+        raise ValueError(f"The model '{model}' does not exist")
 
     def _validate_model(self, model: Optional[str]) -> Optional[ORJSONResponse]:
         """Reject an unknown ``model``, as the Responses API does.
@@ -302,16 +307,14 @@ class OpenAIServingResponses(OpenAIServingChat):
         """
         if model is None:
             return None
-        base_model, _ = self._parse_model_parameter(model)
-        known = self._known_model_names()
-        if model in known or base_model in known:
-            return None
-        return self.create_error_response(
-            message=f"The model '{model}' does not exist",
-            err_type="invalid_request_error",
-            status_code=HTTPStatus.NOT_FOUND,
-            param="model",
-        )
+        try:
+            self._response_adapter(model)
+        except ValueError as exc:
+            return self.create_error_response(
+                message=str(exc), err_type="invalid_request_error",
+                status_code=HTTPStatus.NOT_FOUND, param="model",
+            )
+        return None
 
     async def create_responses(
         self,
@@ -428,7 +431,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             prev_response = None
 
         try:
+            if request.model is None:
+                request.model = (
+                    prev_response.model if prev_response is not None
+                    else self.tokenizer_manager.served_model_name
+                )
             model_name = request.model
+            lora_path = self._response_adapter(model_name)
             tokenizer = self.tokenizer_manager.tokenizer
             processed_messages: Optional[MessageProcessingResult] = None
 
@@ -566,6 +575,7 @@ class OpenAIServingResponses(OpenAIServingChat):
 
                     adapted_request = GenerateReqInput(
                         **prompt_kwargs,
+                        lora_path=lora_path,
                         **logprob_kwargs,
                         image_data=(
                             processed_messages.image_data
@@ -3102,6 +3112,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             # Update the adapted request with new prompt
             adapted_request = GenerateReqInput(
                 input_ids=prompt_token_ids,
+                lora_path=adapted_request.lora_path,
                 sampling_params=sampling_params,
                 stream=adapted_request.stream,
                 rid=request_id,

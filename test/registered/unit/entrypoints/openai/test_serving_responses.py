@@ -2158,6 +2158,30 @@ def test_response_store_configuration(mode, enabled):
         assert not serving.is_disaggregated
 
 
+def test_responses_adapter_continuation(response_serving):
+    from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
+
+    serving = response_serving(enabled=True)
+    manager = serving.tokenizer_manager
+    manager.lora_registry = LoRARegistry([LoRARef(lora_name="demo", lora_path="/demo")])
+
+    async def run():
+        previous = None
+        for model in ("x:demo", None, "demo", "x"):
+            response = await create_response_result(
+                serving, ResponsesRequest(model=model, input="next", previous_response_id=previous)
+            )
+            assert response.status == "completed"
+            actual = manager.generate_request.call_args.args[0].lora_path
+            assert actual == (None if model == "x" else "demo")
+            previous = response.id
+        error = await serving.create_responses(ResponsesRequest(model="x:missing", input="next"))
+        assert error.status_code == 404
+        assert manager.generate_request.call_count == 4
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_response_store_persistence_and_continuation(response_serving, stream, enabled):

@@ -2110,6 +2110,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._publish_read_done(in_graph=False)
 
             output = self.backend.replay(self._replay_graph_key, forward_batch)
+            if self.model_runner.output_adapter is not None:
+                self.model_runner.output_adapter.record_replay(
+                    forward_batch, self._replay_graph_key.variant_label
+                )
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)

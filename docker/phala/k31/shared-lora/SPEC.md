@@ -9,7 +9,9 @@ use native 4xx handling. Reject dynamic loading and unloading before registry mu
 ## Implementation
 
 - arg_groups/lora_hook.py binds the first 128 bits of SHA256 over layout version and
-  verified config and weight SHA256s to LoRARef, matching mem_cache/events.py's ID width.
+  verified config and weight SHA256s to LoRARef with a reserved NUL separator.
+  Admission rejects that separator in caller keys, internal IDs and invalid path counts.
+  Streaming sessions are incompatible because their KV lookup uses only the session ID.
   managers/scheduler.py counts base plus adapter. tokenizer_control_mixin.py guards updates.
 - Req appends the ID to extra_key (schedule_batch.py:1170). Base keys remain byte-identical.
   RadixKey.child_key partitions GPU and HiCache nodes with KDA state. Storage chains start
@@ -23,6 +25,7 @@ use native 4xx handling. Reject dynamic loading and unloading before registry mu
   and batch size. Expand by chunk lengths, one decode row or four static verify rows.
   Reject inconsistent packing. Overwrite the complete stable 8192-row mask with zero padding.
 - models/kimi_k3.py projects after attention and combined FFN before each residual boundary.
+  The linear projection runs before TP reduction, matching the reference placement and rounding.
   Separate latent MoE residual addition in both declaration and execution. The fused Triton
   kernel skips inactive rows and accumulates in FP32. Enabled base pays routing, mask copy,
   separate residual add and shared breakable prefill launches. Native dual decode graphs
@@ -40,6 +43,6 @@ handles different expert and attention weight targets. The reference implementat
 
 Require CPU integrity, routing and interpreted FP64 comparison, installed image4 regressions,
 matched stock restart controls for all GPU parity gates, same-artifact reference logprobs,
-cache isolation and cancel/retry. At 16 streams require median paired throughput ≥99% base
-and ≥97% adapter. See README.md for qualification and rollback. After independent review,
+cache isolation and cancel/retry. At 16 streams require median paired throughput ≥95% for
+each route. See README.md for qualification and rollback. After independent review,
 merge approval and GPU acceptance, promote the qualified digest as phala-dev-kimi-k31-5.

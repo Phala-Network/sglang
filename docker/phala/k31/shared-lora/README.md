@@ -28,23 +28,27 @@ adapter_config.json, adapter_model.safetensors and independently pinned SHA256SU
 --enable-lora --lora-paths output=/adapters/output --max-loras-per-batch 2
 ```
 
-Run from an isolated client with NumPy and requests. Point the same private URL at each
+Disable streaming sessions. The server reserves NUL in extra_key for adapter isolation.
+Run from an isolated client with NumPy, prometheus-client and requests. Point the same private URL at each
 fresh engine as prompted. Supply SGLANG_API_KEY via the environment if needed. Use the
 reference service's LoRA request prefix only for that service. Controls are a frozen JSON
 object with a control array of at least 16 strings. Keep the client running through restarts.
 
 ```sh
 python3 "$recipe/accept.py" --url "$url" --model moonshotai/kimi-k3.1-pro --adapter output \
-  --sha256 "$weight_sha256" --reference-prefix "$reference_prefix" --controls "$controls"
+  --sha256 "$weight_sha256" --reference-model "$reference_model" \
+  --reference-prefix "$reference_prefix" --controls "$controls"
 ```
 
 1. Confirm image and artifact hashes at each prompt. Keep the same tokenizer, prompts,
    cache conditions and sampling settings. The client holds token data in memory and reports
    aggregate errors and throughput. Each MAE and p99 must fit twice the larger matched
-   stock repeat/restart noise. Reject unstable controls or weak adapter signal.
+   stock repeat/restart noise for that operation and tier. Check completions, chat and
+   Responses numerically and compare long suffixes to the same adapter on the reference.
 2. Four fresh starts pair each stock with an enabled engine, reversing traffic order.
    Warm 16 requests, then measure the whole set at 16 streams, high effort, cap 256.
-   Confirm actual mixed scheduler batches, accepted and rejected DFLASH proposals, graph
+   Require ≥95% median paired throughput for each route. Check sglang:k31_output_replays_total
+   for mixed prefill and decode and both decode variants. Confirm accepted and rejected DFLASH proposals, graph
    replay through BS16 and padded/chunked prefill through 8192 with aggregate traces.
 3. At eviction prompts apply unrelated prefix pressure until GPU eviction while retaining
    host state. Confirm KDA/SSM and KV transfers per tier, including write completion before

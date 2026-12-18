@@ -78,6 +78,7 @@ class OpenAIServingScore(OpenAIServingBase):
                 )
 
             result = await self.tokenizer_manager.score_request(
+                lora_path=self._resolve_lora_path(request.model, None),
                 query=request.query,
                 items=request.items,
                 label_token_ids=request.label_token_ids,

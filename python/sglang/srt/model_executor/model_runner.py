@@ -883,7 +883,10 @@ class ModelRunner:
                 if not get_lora().lora_paths or len(layers) != LAYERS:
                     raise ValueError("Kimi requires one output adapter and 93 layers")
                 self.output_adapter = OutputAdapter(
-                    get_lora().lora_paths[0], self.device
+                    get_lora().lora_paths[0],
+                    self.device,
+                    enable_metrics=get_observability().enable_metrics
+                    and get_parallel().tp_rank == 0,
                 )
                 for layer in layers:
                     if (
@@ -2178,6 +2181,8 @@ class ModelRunner:
                     ret = self.prefill_cuda_graph_runner.execute(
                         forward_batch, **kwargs
                     )
+                if self.output_adapter is not None:
+                    self.output_adapter.record_replay(forward_batch, "prefill")
                 can_run_graph = True
             else:
                 # Eager: decode / extend / idle dispatched inside the runner.

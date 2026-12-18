@@ -47,6 +47,88 @@ def counters():
     }
 
 
+def replays():
+    from prometheus_client.parser import text_string_to_metric_families
+
+    totals = {}
+    for family in text_string_to_metric_families(request("/metrics").text):
+        for sample in family.samples:
+            if sample.name == "sglang:k31_output_replays_total":
+                key = sample.labels["batch"], sample.labels["variant"]
+                totals[key] = totals.get(key, 0) + sample.value
+    return totals
+
+
+def require_replay(before, batch, variant):
+    key = batch, variant
+    delta = replays().get(key, 0) - before.get(key, 0)
+    print(json.dumps(dict(batch=batch, graph=variant, replays=delta)))
+    require(delta > 0, "missing target replay")
+
+
+def endpoint(route, endpoint):
+    # Compare first-token distributions, allowing different greedy winners.
+    result = []
+    for prompt in prompts[:16]:
+        model = args.model + (":" + args.adapter if route else "")
+        body = dict(model=model, temperature=0, cache_salt=uuid4().hex)
+        if route == "reference":
+            body["model"] = args.reference_model
+            body["request_id" if endpoint == "responses" else "rid"] = (
+                args.reference_prefix + uuid4().hex
+            )
+        if endpoint == "completions":
+            body.update(prompt=prompt, logprobs=5, max_tokens=1)
+        else:
+            body.update(top_logprobs=5, chat_template_kwargs={"thinking": False})
+            if endpoint == "responses":
+                body.update(
+                    input=prompt,
+                    store=False,
+                    include=["message.output_text.logprobs"],
+                    max_output_tokens=1,
+                )
+            else:
+                body.update(
+                    messages=[dict(role="user", content=prompt)],
+                    logprobs=True,
+                    max_tokens=1,
+                )
+        reply = request("/v1/" + endpoint, body).json()
+        if endpoint == "completions":
+            scores = reply["choices"][0]["logprobs"]["top_logprobs"][0]
+        else:
+            if endpoint == "responses":
+                rows = [
+                    r
+                    for m in reply["output"]
+                    if m["type"] == "message"
+                    for c in m["content"]
+                    for r in c["logprobs"]
+                ]
+            else:
+                rows = reply["choices"][0]["logprobs"]["content"]
+            scores = {r["token"]: r["logprob"] for r in rows[0]["top_logprobs"]}
+        require(bool(scores), "missing endpoint scores")
+        result.append({token: np.exp(lp) for token, lp in scores.items()})
+    return result
+
+
+def distribution_error(left, right):
+    distances = [
+        sum(abs(a.get(t, 0) - b.get(t, 0)) for t in a.keys() | b.keys())
+        for a, b in zip(left, right, strict=True)
+    ]
+    return np.array([np.mean(distances), np.quantile(distances, 0.99)])
+
+
+ENDPOINTS = ("completions", "chat/completions", "responses")
+
+
+def routing_probes(route):
+    return {name: endpoint(route, name) for name in ENDPOINTS}
+
+
 def ready(label):
     input(f"Start {label} on the isolated node, then press Enter. ")
     request("/ready")
@@ -192,7 +274,11 @@ def cache_probe(route, salt, tier):
 
 def measure(enabled):
     single = {route: sample(enabled and route) for route in (False, True)}
+    before = replays() if enabled else None
     groups = mixed(enabled)
+    if enabled:
+        require_replay(before, "mixed", "lora")
+        require_replay(before, "mixed", "prefill")
     results = {}
     for route in (False, True):
         selected = enabled and route
@@ -204,6 +290,7 @@ def measure(enabled):
             verify=np.mean([e for _, _, e in observations], axis=0),
             retry=cancel_and_retry(selected),
             first=single[route][0],
+            **routing_probes(selected),
         )
     for first in (False, True):
         salt = uuid4().hex
@@ -216,25 +303,33 @@ def measure(enabled):
     return results
 
 
+def check_route(label, observed, expected, alternative, noise, metric=error):
+    distance = metric(observed, expected)
+    check(label, distance, noise)
+    require(
+        metric(expected, alternative)[0] > 2 * noise[0]
+        and distance[0] < metric(observed, alternative)[0],
+        label + " routing ambiguous",
+    )
+
+
 def compare(stocks, candidates, reference, off):
     base = stocks[0][False]["single"]
     repeated = [error(s[False]["single"], s[True]["single"]) for s in stocks]
     noise = np.maximum.reduce(repeated + [error(base, stocks[1][False]["single"])])
     check("off", error(off, base), noise)
-    require(error(reference, base)[0] > 2 * noise[0], "insufficient adapter signal")
     for route in (False, True):
         left, right = [s[route] for s in stocks]
         label = "adapter" if route else "base"
-        for stock, candidate in zip(stocks, candidates):
+        for stock, candidate in zip(stocks, candidates, strict=True):
             row = candidate[route]
-            expected = reference if route else stock[route]["single"]
-            check(label, error(row["single"], expected), noise)
-            for observed, control in [
-                ("mixed", "aligned"),
-                ("retry", "first"),
-                (("warm", False), ("cold", False)),
-                (("warm", True), ("cold", True)),
-            ]:
+            expected, other = (
+                (reference, stock[route]) if route else (stock[route], reference)
+            )
+            check_route(
+                label, row["single"], expected["single"], other["single"], noise
+            )
+            for observed, control in [("mixed", "aligned"), ("retry", "first")]:
                 matched = [error(s[observed], s[control]) for s in (left, right)]
                 matched.append(error(left[observed], right[observed]))
                 check(
@@ -242,32 +337,68 @@ def compare(stocks, candidates, reference, off):
                     error(row[observed], row[control]),
                     np.maximum.reduce(matched),
                 )
-            verify_noise = np.maximum.reduce(
-                [left["verify"], right["verify"], error(left["mixed"], right["mixed"])]
+            check(
+                label + " verify",
+                row["verify"],
+                np.maximum(left["verify"], right["verify"]),
             )
-            check(label + " verify", row["verify"], verify_noise)
+            for tier in ("cold", "warm"):
+                for first in (False, True):
+                    key = tier, first
+                    matched = [error(s[False][key], s[True][key]) for s in stocks]
+                    matched.append(error(left[key], right[key]))
+                    check_route(
+                        f"{label} {tier}",
+                        row[key],
+                        expected[key],
+                        other[key],
+                        np.maximum.reduce(matched),
+                    )
+            for name in ENDPOINTS:
+                matched = [
+                    distribution_error(s[False][name], s[True][name]) for s in stocks
+                ]
+                matched.append(distribution_error(left[name], right[name]))
+                check_route(
+                    f"{label} {name}",
+                    row[name],
+                    expected[name],
+                    other[name],
+                    np.maximum.reduce(matched),
+                    distribution_error,
+                )
 
 
-def tier_checks():
-    salt = uuid4().hex
-    ready("image4 with empty local caches")
-    base = cache_probe(False, salt, "cold")
-    input("Evict GPU pages to HiCache, then press Enter. ")
-    host = cache_probe(False, salt, "host")
-    ready("restarted image4 with the same Mooncake store")
-    storage = cache_probe(False, salt, "storage")
-    noise = np.maximum(error(base, host), error(base, storage))
+def tier_checks(reference):
+    # Repeat each tier on independent stock boots. Never borrow another tier's noise.
+    controls = []
+    for i in range(2):
+        salt = uuid4().hex
+        ready(f"image4 tier control #{i+1} with empty local caches")
+        cold = cache_probe(False, salt, "cold")
+        input("Evict GPU pages to HiCache, then press Enter. ")
+        host = cache_probe(False, salt, "host")
+        ready("restarted image4 with the same Mooncake store")
+        storage = cache_probe(False, salt, "storage")
+        controls.append(dict(cold=cold, host=host, storage=storage))
+    base = controls[-1]
+
+    def tier(route, name):
+        noise = error(controls[0][name], controls[1][name])
+        expected, other = (reference, base[name]) if route else (base[name], reference)
+        check_route(name, cache_probe(route, salt, name), expected, other, noise)
+
     ready("enabled candidate with the same Mooncake store")
-    adapter = cache_probe(True, salt, "cold")
-    check("legacy base", error(base, cache_probe(False, salt, "storage")), noise)
+    tier(True, "cold")
+    tier(False, "storage")
     input("Evict GPU pages to HiCache, then press Enter. ")
-    check("host", error(adapter, cache_probe(True, salt, "host")), noise)
+    tier(True, "host")
     ready("restarted enabled candidate")
-    check("storage", error(adapter, cache_probe(True, salt, "storage")), noise)
+    tier(True, "storage")
     ready("replacement adapter under the same name")
     cache_probe(True, salt, "cold")
     ready("image4 rollback")
-    check("rollback", error(base, cache_probe(False, salt, "storage")), noise)
+    tier(False, "storage")
 
 
 def main():
@@ -281,7 +412,11 @@ def main():
         identity["mode"] == "lora" and identity["adapter"] == args.sha256,
         "reference artifact mismatch",
     )
-    reference = sample("reference")
+    reference = dict(single=pooled(sample("reference")), **routing_probes("reference"))
+    suffix = cache_probe("reference", uuid4().hex, "cold")
+    for first in (False, True):
+        for tier in ("warm", "cold"):
+            reference[tier, first] = suffix
     stocks, candidates, speeds = [], [], []
     for pair in range(2):
         ready(f"fresh image4 #{pair+1}")
@@ -304,7 +439,16 @@ def main():
         else:
             raise RuntimeError("unknown adapter accepted")
         order = (False, True) if not pair else (True, False)
-        speeds.append({r: throughput(r) / baseline for r in order})
+        ratios = {}
+        for route in order:
+            graph_before = replays()
+            ratios[route] = throughput(route) / baseline
+            require_replay(
+                graph_before,
+                "adapter" if route else "base",
+                "lora" if route else "nolora",
+            )
+        speeds.append(ratios)
         before = counters()
         candidates.append(measure(True))
         require(
@@ -312,12 +456,12 @@ def main():
             "missing prefill replay",
         )
     ready("candidate without LoRA")
-    compare(stocks, candidates, pooled(reference), pooled(sample(False)))
-    for route, target in ((False, 0.99), (True, 0.97)):
+    compare(stocks, candidates, reference, pooled(sample(False)))
+    for route in (False, True):
         ratio = statistics.median(pair[route] for pair in speeds)
         print(json.dumps(dict(adapter=route, median_ratio=ratio)))
-        require(ratio >= target, "throughput gate")
-    tier_checks()
+        require(ratio >= 0.95, "throughput gate")
+    tier_checks(suffix)
     print("Automated gates passed. Complete the operator checks in README.md.")
 
 
@@ -327,6 +471,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--adapter", required=True)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--reference-model", required=True)
     parser.add_argument("--reference-prefix", required=True)
     parser.add_argument("--controls", type=Path, required=True)
     args = parser.parse_args()

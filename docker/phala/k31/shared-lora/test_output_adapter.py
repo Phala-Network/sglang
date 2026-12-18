@@ -164,3 +164,72 @@ def test_invalid_routing():
     ):
         with pytest.raises(ValueError, match="packing"):
             row_mask(b, "demo")
+
+
+def test_streaming_session_incompatible(tmp_path):
+    artifact(tmp_path)
+    with pytest.raises(ValueError, match="streaming session"):
+        register(tmp_path, enable_streaming_session=True)
+
+
+def test_untrusted_lora_fields():
+    from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+    manager = TokenizerManager.__new__(TokenizerManager)
+    for cls in (GenerateReqInput, EmbeddingReqInput):
+        with pytest.raises(ValueError, match="lora_id"):
+            asyncio.run(
+                anext(manager.generate_request(cls(text="a", lora_id="forged")))
+            )
+        for options in (
+            dict(text=["a", "b"], lora_path=["demo"]),
+            dict(text="a", lora_path=["demo", None]),
+            dict(text="a", lora_path=[]),
+        ):
+            with pytest.raises(ValueError, match="lora_"):
+                cls(**options).normalize_batch_and_arguments()
+        single = cls(text="a", lora_path=["demo"])
+        single.normalize_batch_and_arguments()
+        assert single.lora_path == "demo"
+    batch = GenerateReqInput(
+        text=["a", "b"], lora_path=[None, "demo"], sampling_params={"n": 2}
+    )
+    batch.normalize_batch_and_arguments()
+    assert batch.lora_path == [None, "demo"] * 2
+
+
+def test_base_cannot_forge_adapter_namespace(tmp_path):
+    from sglang.srt.managers.io_struct import GenerateReqInput
+    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.mem_cache.events import LoRANameTable
+    from sglang.srt.runtime_context import get_context
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    artifact(tmp_path)
+    ref = register(tmp_path)
+    names = LoRANameTable.from_lora_refs([ref])
+    tokens = array("q", range(128))
+
+    def key(extra, uid=None):
+        obj = GenerateReqInput(input_ids=list(tokens), extra_key=extra)
+        obj.normalize_batch_and_arguments()
+        req = Req(
+            "r", "", tokens, SamplingParams(), lora_id=uid, extra_key=obj.extra_key
+        )
+        return RadixKey(tokens, extra_key=req.extra_key)
+
+    with get_context().override_server_args():
+        for tenant in ("", "tenant"):
+            legacy = tenant + ref.lora_id[-32:]
+            base = key(legacy)
+            adapted = key(tenant, ref.lora_id)
+            assert base.extra_key == legacy
+            assert base.child_key(64) != adapted.child_key(64)
+            assert get_storage_hash_str(base, page_size=64) != get_storage_hash_str(
+                adapted, page_size=64
+            )
+            assert names.get(adapted.extra_key) == "demo"
+            assert names.get(base.extra_key) is None
+            with pytest.raises(ValueError, match="extra_key"):
+                key(adapted.extra_key)

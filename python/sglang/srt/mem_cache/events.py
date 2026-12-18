@@ -39,9 +39,13 @@ from sglang.srt.mem_cache.utils import (
 if TYPE_CHECKING:
     from sglang.srt.lora.lora_registry import LoRARef
 
-# Length of LoRARef.lora_id, a uuid4 or uuid5 hex string. Req adds the id to the
-# end of extra_key, so the last 32 characters of extra_key are the id.
+# Req appends a 32-character ID, optionally tagged with a reserved separator.
 _LORA_ID_LEN = 32
+
+
+def _adapter_suffix(key: str) -> str:
+    suffix = key[-(_LORA_ID_LEN + 1) :]
+    return suffix if suffix.startswith("\0") else key[-_LORA_ID_LEN:]
 
 
 class LoRANameTable:
@@ -71,7 +75,7 @@ class LoRANameTable:
     def resolve(self, extra_key: Optional[str]) -> Optional[str]:
         if not extra_key:
             return None
-        return self._names.get(extra_key[-_LORA_ID_LEN:])
+        return self._names.get(_adapter_suffix(extra_key))
 
 
 class KvEventLoraNames(LoRANameTable):
@@ -112,7 +116,7 @@ class KvEventLoraNames(LoRANameTable):
         if not extra_key:
             return None
         return self._names.get(extra_key) or self._adapter_names.get(
-            extra_key[-_LORA_ID_LEN:]
+            _adapter_suffix(extra_key)
         )
 
 

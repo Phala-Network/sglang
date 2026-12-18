@@ -897,6 +897,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
+        # Reject before batch slicing or acquiring any registry references.
+        if obj.lora_id is not None:
+            raise ValueError("lora_id is internal. Select an adapter with lora_path.")
         self.auto_create_handle_loop()
 
         # Normalize the request

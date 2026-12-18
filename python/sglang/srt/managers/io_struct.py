@@ -173,6 +173,14 @@ MultimodalDataInputFormat = Union[
 ]
 
 
+def _validate_lora_input(obj):
+    if isinstance(obj.lora_path, list):
+        if len(obj.lora_path) != obj.batch_size:
+            raise ValueError("lora_path list length must match batch size")
+        if obj.is_single:
+            obj.lora_path = obj.lora_path[0]
+
+
 @dataclass
 class GenerateReqInput:
     # Request ID(s). If omitted, generated during normalization. For batch
@@ -430,6 +438,10 @@ class GenerateReqInput:
 
         self._validate_inputs()
         self._determine_batch_size()
+        _validate_lora_input(self)
+        keys = self.extra_key if isinstance(self.extra_key, list) else [self.extra_key]
+        if any(isinstance(key, str) and "\0" in key for key in keys):
+            raise ValueError("extra_key contains a reserved NUL separator")
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
@@ -1354,6 +1366,7 @@ class EmbeddingReqInput:
                 self.batch_size = 1
                 self.is_single = True
 
+        _validate_lora_input(self)
         if not self.is_single:
             self._validate_mm_batch_lengths()
 

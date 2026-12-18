@@ -15,6 +15,7 @@ from fastapi.responses import ORJSONResponse, StreamingResponse
 from sglang.srt.constants import ROUTING_KEY_HEADER
 from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
 from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
+from sglang.srt.lora.lora_registry import kimi_output_enabled
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability
@@ -58,7 +59,16 @@ class GenerationStreamingResponse(StreamingResponse):
                 stack.push_async_callback(self.body_iterator.aclose)
 
 
-# Base class for specific endpoint handlers
+def split_model_parameter(model: str, served: str) -> Tuple[str, Optional[str]]:
+    # Match the full name first because object-storage URIs contain colons.
+    if model == served or ":" not in model:
+        return model, None
+    if model.startswith(f"{served}:"):
+        return served, model[len(served) + 1 :]
+    base, _, suffix = model.partition(":")
+    return base, suffix
+
+
 class OpenAIServingBase(ABC):
     """Abstract base class for OpenAI endpoint handlers"""
 
@@ -72,26 +82,21 @@ class OpenAIServingBase(ABC):
         )
 
     def _parse_model_parameter(self, model: str) -> Tuple[str, Optional[str]]:
-        """Parse 'base-model:adapter-name' syntax to extract LoRA adapter.
+        base, suffix = split_model_parameter(
+            model, self.tokenizer_manager.served_model_name
+        )
+        if suffix is None:
+            return base, None
+        return base.strip(), suffix.strip() or None
 
-        Returns (base_model, adapter_name), preserving an exact served model
-        name even when it contains colons (e.g. an object-storage URI).
-        """
-        if ":" not in model:
-            return model, None
+    @property
+    def kimi_output_enabled(self) -> bool:
+        return kimi_output_enabled(self.tokenizer_manager)
 
-        served_model_name = self.tokenizer_manager.served_model_name
-        if model == served_model_name:
-            return model, None
-
-        # Match the full served name before splitting URI schemes like s3://.
-        if model.startswith(f"{served_model_name}:"):
-            base_model = served_model_name
-            adapter_name = model[len(served_model_name) + 1 :]
-        else:
-            base_model, adapter_name = model.split(":", 1)
-
-        return base_model.strip(), adapter_name.strip() or None
+    def _kimi_output_path(self, model: str) -> Optional[str]:
+        return (
+            self._parse_model_parameter(model)[1] if self.kimi_output_enabled else None
+        )
 
     def _resolve_lora_path(
         self,

@@ -97,6 +97,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         else:
             sampling_params = self._adapter.build_sampling_params(request)
         adapted_request = GenerateReqInput(
+            lora_path=self._kimi_output_path(request.model),
             text=self._adapter.build_prompt(request, self.tokenizer_manager.tokenizer),
             audio_data=request.audio_data,
             sampling_params=sampling_params,
@@ -336,6 +337,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         sampling_params = adapted_request.sampling_params
         assert isinstance(sampling_params, dict)
         chunk_request = GenerateReqInput(
+            lora_path=adapted_request.lora_path,
             text=adapted_request.text,
             audio_data=chunk_audio,
             sampling_params=dict(sampling_params),
@@ -752,6 +754,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
                     state=state,
                     audio_data=chunk_audio,
                     sampling_params=adapted_request.sampling_params,
+                    lora_path=adapted_request.lora_path,
                     is_last=is_last,
                     raw_request=raw_request,
                     routing_key=self.extract_routing_key(raw_request),

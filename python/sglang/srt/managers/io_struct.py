@@ -216,6 +216,14 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
             )
 
 
+def _validate_lora_input(obj):
+    if isinstance(obj.lora_path, list):
+        if len(obj.lora_path) != obj.batch_size:
+            raise ValueError("lora_path list length must match batch size")
+        if obj.is_single:
+            obj.lora_path = obj.lora_path[0]
+
+
 @dataclass
 class GenerateReqInput:
     # Request ID(s). If omitted, generated during normalization. For batch
@@ -487,6 +495,7 @@ class GenerateReqInput:
         """
         self._validate_inputs()
         self._determine_batch_size()
+        _validate_lora_input(self)
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
@@ -1509,6 +1518,8 @@ class EmbeddingReqInput:
 
         if not self.is_single:
             self._validate_mm_batch_lengths()
+        else:
+            _validate_lora_input(self)
 
         # Fill in default arguments
         if self.is_single:

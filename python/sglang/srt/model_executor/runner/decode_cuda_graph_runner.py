@@ -320,7 +320,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # The env only opts in to the automatic LoRA variant pair; explicit
         # requests (the UNO runner) are honoured regardless.
         self.record_nolora_graph = _should_record_nolora_graph(
-            model_runner, record_nolora_graph
+            model_runner, record_nolora_graph or model_runner.output_adapter is not None
         )
 
         # In-graph metadata prep: shared buffers -> in-graph private data
@@ -2157,6 +2157,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._publish_read_done(in_graph=False)
 
             output = self.backend.replay(self._replay_graph_key, forward_batch)
+            if self.model_runner.output_adapter is not None:
+                self.model_runner.output_adapter.record_replay(
+                    forward_batch, self._replay_graph_key.variant_label
+                )
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)

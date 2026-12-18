@@ -70,6 +70,7 @@ class OpenAIServingClassify(OpenAIServingBase):
 
         adapted_request = EmbeddingReqInput(
             **prompt_kwargs,
+            lora_path=self._kimi_output_path(request.model),
             rid=request.rid,
             priority=request.priority,
         )

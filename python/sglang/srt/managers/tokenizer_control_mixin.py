@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import fastapi
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.lora_registry import LoRARef, kimi_output_enabled
 from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
     AddExternalCorpusReqInput,
@@ -180,6 +180,15 @@ def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) ->
         result.success or lora_name in (result.loaded_adapters or {})
         for result in results
     )
+
+
+def _check_dynamic_lora(manager):
+    if not get_lora().enable_lora:
+        raise ValueError(
+            "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
+        )
+    if kimi_output_enabled(manager):
+        raise ValueError("Kimi output adapters are fixed at startup")
 
 
 class TokenizerControlMixin:
@@ -692,10 +701,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
+            _check_dynamic_lora(self)
 
             assert get_parallel().dp_size == 1, (
                 "data-parallel replicas are not supported for dynamic lora loading"
@@ -778,10 +784,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
+            _check_dynamic_lora(self)
 
             assert get_parallel().dp_size == 1, (
                 "data-parallel replicas are not supported for dynamic lora loading"
@@ -864,10 +867,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
+            _check_dynamic_lora(self)
 
             assert obj.lora_name is not None, (
                 "lora_name must be provided to unload LoRA adapter"

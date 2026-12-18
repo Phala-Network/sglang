@@ -148,7 +148,10 @@ files=("${cpu_files[@]}" lora/test_triton_decode_metadata_reuse.py lora/test_tri
        function_call/test_deepseekv41_detector.py entrypoints/test_ready.py managers/test_tokenizer_manager_rid_cleanup.py
        managers/test_schedule_policy.py
        multimodal/test_base_processor_bad_input.py observability/test_req_time_stats.py server_args/test_server_args.py)
-git archive "$rev" "${files[@]/#/$unit/}" "$recipe/dsv41-models/test_prepare_models.py" | tar -x -C "$tmp"
+kimi_files=(lora/test_kimi_output.py lora/test_native_request_keys.py
+            entrypoints/openai/test_serving_responses.py entrypoints/openai/utils.py)
+git archive "$rev" "${files[@]/#/$unit/}" "${kimi_files[@]/#/$unit/}" \
+  "$recipe/dsv41-models/test_prepare_models.py" "$recipe/kimi" | tar -x -C "$tmp"
 model=deepseek-ai/DeepSeek-V4.1-Flash-1017
 tokenizer_rev=1bae0e1088993b9b82de08f59de5be5a34e42170
 tokenizer="$tmp/hub/models--${model/\//--}/snapshots/$tokenizer_rev/tokenizer.json"
@@ -185,6 +188,12 @@ tests=("${run[@]}" "${cpu_env[@]}" -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixt
 "${tests[@]}" mem_cache/test_hicache_host_register.py -k 'non_userptr or registration_failure'
 printf 'Two B300s are required for full serve resolution, CUDA-private Engram, DSPARK, graph capture, LoRA weight loading, and `test_v4_cuda_host_alloc_views_survive_pool_destroy`.\n' >> "$summary"
 "${tests[@]}" mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k 'swa_branch_checkpoint_keeps'
+"${run[@]}" "${cpu_env[@]}" -e TRITON_INTERPRET=1 -v "$tmp/$unit:/checks:ro" \
+  -v "$tmp/$recipe/kimi:/kimi:ro" -w /checks --entrypoint python "$image" \
+  -m pytest -q -rs -p no:cacheprovider lora/test_kimi_output.py lora/test_native_request_keys.py \
+  entrypoints/openai/test_serving_responses.py::test_responses_adapter_continuation \
+  entrypoints/openai/test_serving_responses.py::test_responses_alias_without_output_adapter \
+  entrypoints/openai/test_serving_responses.py::test_ollama_adapter_routes /kimi/test_accept.py
 "${run[@]}" -v "$tmp/$recipe/dsv41-models/test_prepare_models.py:/opt/phala/dsv41/test_prepare_models.py:ro" \
   -w /opt/phala/dsv41 --entrypoint python "$image" -m unittest -v test_prepare_models
 printf 'Installed image `%s` passed Linux CPU qualification for `%s`.\n' "$image" "$rev" | tee -a "$summary"

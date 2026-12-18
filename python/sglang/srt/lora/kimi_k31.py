@@ -124,7 +124,7 @@ def load_factors(ref):
     return packed.view(LAYERS, 2, 2, rank, WIDTH)
 
 
-def row_mask(batch, uid):
+def row_lengths(batch, uid):
     ids = batch.lora_ids
     count = batch.batch_size
     rows = batch.input_ids.numel()
@@ -155,6 +155,10 @@ def row_mask(batch, uid):
         or rows > MAX_ROWS
     ):
         raise ValueError("Invalid Kimi output adapter row packing")
+    return lengths
+
+
+def row_mask(ids, lengths):
     mask = bytearray(MAX_ROWS)
     start = 0
     for adapter, length in zip(ids, lengths):
@@ -169,6 +173,7 @@ class OutputAdapter:
         self.uid = ref.lora_id
         self.factors = load_factors(ref).to(device)
         self.mask = torch.zeros(MAX_ROWS, dtype=torch.uint8, device=device)
+        self.active_prefix = 0
         self.replays = None
         if enable_metrics:
             from prometheus_client import Counter
@@ -188,18 +193,31 @@ class OutputAdapter:
             composition = "mixed" if None in ids else "adapter"
         self.replays.labels(composition, variant).inc()
 
-    def prepare(self, batch):
-        if batch.forward_mode.is_idle():
-            self.mask.zero_()
+    def prepare(self, batch, *, decode_graph=False):
+        active = 0
+        if not batch.forward_mode.is_idle():
+            lengths = row_lengths(batch, self.uid)
+            if self.uid in batch.lora_ids:
+                active = None if None in batch.lora_ids else batch.input_ids.numel()
+        if active is not None:
+            # A nolora replay never reads the mask. Keep its cached contents.
+            if (decode_graph and active == 0) or active == self.active_prefix:
+                return
+            if active:
+                self.mask[:active].fill_(1)
+            self.mask[active:].zero_()
+            self.active_prefix = active
             return
-        host = torch.frombuffer(row_mask(batch, self.uid), dtype=torch.uint8)
+        host = torch.frombuffer(row_mask(batch.lora_ids, lengths), dtype=torch.uint8)
         if self.mask.is_cuda:
             host = host.pin_memory()
         self.mask.copy_(host, non_blocking=True)
+        self.active_prefix = None
 
-    def project(self, y, layer, site):
+    def project(self, y, layer, site, *, shared=None, prefix=None) -> bool:
+        """Return whether the kernel wrote y, including any MoE tail adds."""
         if get_capture_lora_variant() == "nolora" or not len(y):
-            return
+            return False
         if (
             y.ndim != 2
             or y.shape[1] != WIDTH
@@ -208,5 +226,13 @@ class OutputAdapter:
             or len(y) > MAX_ROWS
         ):
             raise ValueError("Invalid Kimi output adapter activation layout")
+        for operand in (shared, prefix):
+            if operand is not None and (
+                operand.shape != y.shape
+                or operand.dtype != y.dtype
+                or not operand.is_contiguous()
+            ):
+                raise ValueError("Invalid Kimi output adapter MoE tail layout")
         a, b = self.factors[layer, site].unbind()
-        project_output(y, a, b, self.mask)
+        project_output(y, a, b, self.mask, shared, prefix)
+        return True

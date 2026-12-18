@@ -13,7 +13,7 @@ from safetensors.torch import save_file
 
 from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 from sglang.srt.arg_groups.model_override_base import resolving_view
-from sglang.srt.lora.kimi_k31 import OutputAdapter, load_factors, row_mask
+from sglang.srt.lora.kimi_k31 import OutputAdapter, load_factors, row_lengths
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.utils import get_hash_str, get_storage_hash_str
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -125,6 +125,62 @@ def test_projection_and_replay_mask(tmp_path, rank):
     assert adapter.mask[:12].tolist() == [0, 1] + [0] * 10
 
 
+@pytest.mark.skipif(
+    os.getenv("TRITON_INTERPRET") != "1", reason="requires Triton CPU interpreter"
+)
+def test_moe_tail(tmp_path):
+    from sglang.srt.models.kimi_k3 import KimiK3MoE
+
+    artifact(tmp_path)
+    adapter = OutputAdapter(register(tmp_path), "cpu")
+    moe = KimiK3MoE.__new__(KimiK3MoE)
+    moe.layer_idx = 92
+    moe.output_adapter = adapter
+    adapter.prepare(batch(ForwardMode.TARGET_VERIFY, [adapter.uid, None], 8))
+    routed = torch.ones(8, 7168, dtype=torch.bfloat16)
+    shared = torch.full_like(routed, 2**-8)
+    prefix = -routed
+    a, b = adapter.factors[92, 1]
+    a.zero_()
+    a[0, 0] = 1
+    b.fill_(2**-8)
+    b[0, 1] = 0.25
+    # Two half-ULP additions must round separately before cancellation.
+    base = routed + shared
+    reference = base.double() + (base.double() @ a.double().T) @ b.double()
+    expected = base + prefix
+    with capture_lora_variant("nolora"):
+        stock = moe._finish_latent(routed.clone(), shared, prefix)
+    assert torch.equal(stock.view(torch.uint8), expected.view(torch.uint8))
+    expected[:4] = reference[:4].bfloat16() + prefix[:4]
+    actual = moe._finish_latent(routed, shared, prefix)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_mask_reuse_and_padding(tmp_path):
+    artifact(tmp_path)
+    adapter = OutputAdapter(register(tmp_path), "cpu")
+    uid = adapter.uid
+
+    def verify(ids):
+        adapter.prepare(
+            batch(ForwardMode.TARGET_VERIFY, ids, 4 * len(ids)), decode_graph=True
+        )
+
+    verify([uid, uid])
+    version = adapter.mask._version
+    verify([None])
+    verify([uid, uid])
+    assert adapter.mask._version == version
+    verify([None, uid])
+    verify([uid])
+    assert adapter.mask[:8].tolist() == [1] * 4 + [0] * 4
+    adapter.prepare(batch(ForwardMode.EXTEND, [None], 8, [8]))
+    assert not adapter.mask.any()
+    with pytest.raises(ValueError, match="ID"):
+        verify(["unknown"])
+
+
 def test_read_only_hub_snapshot(tmp_path):
     blobs = tmp_path / "blobs"
     blobs.mkdir()
@@ -172,13 +228,13 @@ def test_invalid_routing():
         b = batch(ForwardMode.DECODE, [None, "demo"], 2)
         b.lora_ids = ids
         with pytest.raises(ValueError, match="ID"):
-            row_mask(b, "demo")
+            row_lengths(b, "demo")
     for b in (
         batch(ForwardMode.EXTEND, [None, "demo"], 5, [2, 2]),
         batch(ForwardMode.TARGET_VERIFY, ["demo"], 3),
     ):
         with pytest.raises(ValueError, match="packing"):
-            row_mask(b, "demo")
+            row_lengths(b, "demo")
 
 
 def test_incompatible_options(tmp_path):

@@ -582,6 +582,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         self.alt_stream = alt_stream
 
         self.use_latent_moe = _uses_latent_moe(config)
+        self.output_adapter = None
         # Merged front weight ([H, gate_up + E + latent]), built after weight
         # loading by _merge_front_weights().
         self._front_w: Optional[torch.Tensor] = None
@@ -1491,8 +1492,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 and not self._shared_experts_tp_comm
             ):
                 shared_output = self._reduce_shared(shared_output)
-            out = _add3(out, shared_output, prefix_sum)
-            return out
+            return self._finish_latent(out, shared_output, prefix_sum)
         out = out if prefix_sum is None else out + prefix_sum
         return out
 
@@ -1789,7 +1789,14 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
 
         # prefetch_bc: b and c complete before the norm / up_proj chain
         # starts; only `a`'s producer can still be in flight at PDL entry.
-        return _add3(out, shared_output, prefix_sum, prefetch_bc=True)
+        return self._finish_latent(out, shared_output, prefix_sum, prefetch_bc=True)
+
+    def _finish_latent(self, routed, shared, prefix, *, prefetch_bc=False):
+        if self.output_adapter is not None and self.output_adapter.project(
+            routed, self.layer_idx, 1, shared=shared, prefix=prefix
+        ):
+            return routed
+        return _add3(routed, shared, prefix, prefetch_bc=prefetch_bc)
 
     def _forward_cp_shard_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's CP rows of the complete output, for rows gathered
@@ -2971,8 +2978,15 @@ def _latent_moe_writes_stream(config: KimiLinearConfig, layer_idx: int) -> bool:
         config.attn_res_block_size is not None
         and _is_moe_layer(config, layer_idx)
         and _uses_latent_moe(config)
-        # Project shared + routed output before the residual bank adds its prefix.
-        and not (is_kimi_k31(config) and get_lora().enable_lora)
+        # Only the CUDA shared + routed tail can project before adding the prefix.
+        and (
+            not (is_kimi_k31(config) and get_lora().enable_lora)
+            or (
+                get_platform().is_cuda
+                and (config.num_shared_experts or 0) > 0
+                and not k3_ar_fusion.enabled()
+            )
+        )
         and not (is_dp_attention_enabled() and not _uses_ep_a2a())
         # A prefill-CP extend gathers the MoE input over attention CP, so
         # its output rows are not this rank's residual rows.
@@ -3305,7 +3319,7 @@ class KimiK3DecoderLayer(nn.Module):
             hidden_states = self.mlp(hidden_states, cp_shard_rows=True)
         else:
             hidden_states = self.mlp(hidden_states)
-        if self.output_adapter is not None:
+        if self.output_adapter is not None and not self._ffn_writes_stream:
             self.output_adapter.project(hidden_states, self.layer_idx, 1)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
 

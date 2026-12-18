@@ -912,15 +912,13 @@ class ModelRunner:
                     and get_parallel().tp_rank == 0,
                 )
                 for layer in layers:
-                    if (
-                        layer._sp_moe
-                        or layer.all_reduce_fusion
-                        or layer._ffn_writes_stream
-                    ):
+                    if layer._sp_moe or layer.all_reduce_fusion:
                         raise ValueError(
-                            "Kimi output adapter requires plain TP and separate residual addition"
+                            "Kimi output adapter requires plain TP and separate attention reduction"
                         )
                     layer.output_adapter = self.output_adapter
+                    if layer._ffn_writes_stream:
+                        layer.mlp.output_adapter = self.output_adapter
                 return
             self.init_lora_manager()
 
@@ -2129,8 +2127,6 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
-        if self.output_adapter is not None:
-            self.output_adapter.prepare(forward_batch)
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)
@@ -2178,6 +2174,9 @@ class ModelRunner:
                     replays_graph=can_run_graph,
                     decode_graph_runner=self.decode_cuda_graph_runner,
                 )
+
+            if self.output_adapter is not None:
+                self.output_adapter.prepare(forward_batch, decode_graph=can_run_graph)
 
             # Replay cuda graph if applicable
             if can_run_graph:

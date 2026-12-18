@@ -8,6 +8,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,22 @@ def handle_hicache(server_args: Any):
     2) Storage <-> layout compatibility (may rewrite layout).
     """
     cfg = resolving_view(server_args)
+    minimum = envs.SGLANG_HICACHE_MIN_PREFIX_TOKENS.get()
+    if minimum < 0:
+        raise ValueError("SGLANG_HICACHE_MIN_PREFIX_TOKENS must be nonnegative")
+    if minimum and (
+        not cfg.enable_hierarchical_cache
+        or cfg.hicache_host_memory_mode != "cache"
+        or cfg.hicache_write_policy == "write_back"
+        or cfg.hicache_storage_backend is not None
+        or envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.get()
+    ):
+        raise ValueError(
+            "SGLANG_HICACHE_MIN_PREFIX_TOKENS requires local HiCache in cache mode "
+            "with write_through or write_through_selective, without storage or "
+            "host-only Mamba checkpoints"
+        )
+
     from sglang.srt.mem_cache.unified_cache.linker_config import (
         UnifiedCacheLinkerConfig,
         parse_linker_load_options,

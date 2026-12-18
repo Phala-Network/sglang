@@ -296,8 +296,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     ):
         super().__init__(model_runner)
         # Inactive dense LoRA batches replay a separate base-only graph.
-        self.record_nolora_graph = record_nolora_graph or _lora_backend_skips_inactive(
-            model_runner
+        self.record_nolora_graph = (
+            record_nolora_graph
+            or model_runner.output_adapter is not None
+            or _lora_backend_skips_inactive(model_runner)
         )
 
         # In-graph metadata prep: shared buffers -> in-graph private data

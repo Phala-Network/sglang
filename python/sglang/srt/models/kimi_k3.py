@@ -152,6 +152,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.runtime_context import (
     get_exec,
+    get_lora,
     get_parallel,
     get_platform,
     get_spec,
@@ -2804,6 +2805,8 @@ def _latent_moe_writes_stream(config: KimiLinearConfig, layer_idx: int) -> bool:
         config.attn_res_block_size is not None
         and _is_moe_layer(config, layer_idx)
         and _uses_latent_moe(config)
+        # Project shared + routed output before the residual bank adds its prefix.
+        and not (is_kimi_k31(config) and get_lora().enable_lora)
         and not (is_dp_attention_enabled() and not _uses_ep_a2a())
         # A prefill-CP extend gathers the MoE input over attention CP, so
         # its output rows are not this rank's residual rows.
@@ -2988,6 +2991,7 @@ class KimiK3DecoderLayer(nn.Module):
             )
 
         self._ffn_writes_stream = _latent_moe_writes_stream(config, layer_idx)
+        self.output_adapter = None
         self._declare_stages(config, layer_idx, attn_bank)
 
     def _declare_stages(self, config, layer_idx, attn_bank):
@@ -3084,6 +3088,8 @@ class KimiK3DecoderLayer(nn.Module):
         hidden_states = self._run_self_attn(
             hidden_states, positions, forward_batch, zero_allocator
         )
+        if self.output_adapter is not None:
+            self.output_adapter.project(hidden_states, self.layer_idx, 0)
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
@@ -3116,6 +3122,8 @@ class KimiK3DecoderLayer(nn.Module):
             hidden_states = self.mlp(hidden_states, cp_shard_rows=True)
         else:
             hidden_states = self.mlp(hidden_states)
+        if self.output_adapter is not None:
+            self.output_adapter.project(hidden_states, self.layer_idx, 1)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
 
 

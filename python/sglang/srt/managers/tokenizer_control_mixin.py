@@ -177,6 +177,18 @@ def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) ->
     )
 
 
+def _check_dynamic_lora(manager):
+    if not get_lora().enable_lora:
+        raise ValueError(
+            "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
+        )
+    if (
+        manager.model_config.hf_config.architectures[0]
+        == "KimiK31ForConditionalGeneration"
+    ):
+        raise ValueError("Kimi output adapters are fixed at startup")
+
+
 class TokenizerControlMixin:
     """Mixin for TokenizerManager's control-plane operations (weights, cache, lora,
     profile, internal state, etc.) -- everything that talks to the scheduler via
@@ -664,10 +676,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
+            _check_dynamic_lora(self)
 
             assert get_parallel().dp_size == 1, (
                 "data-parallel replicas are not supported for dynamic lora loading"
@@ -750,10 +759,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
+            _check_dynamic_lora(self)
 
             assert get_parallel().dp_size == 1, (
                 "data-parallel replicas are not supported for dynamic lora loading"
@@ -836,10 +842,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
+            _check_dynamic_lora(self)
 
             assert obj.lora_name is not None, (
                 "lora_name must be provided to unload LoRA adapter"

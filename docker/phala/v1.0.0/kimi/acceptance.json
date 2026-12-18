@@ -1,0 +1,25 @@
+{
+  "source_commit": "c149729ffce25a5a0065fa042a5f520d863aaa6d",
+  "source_tree": "ec526e1b3951be8f4544b7494360533eb75fc8c9",
+  "manifest_sha256": "0483c849d9131cc65534ddfde0b94701dfdb640c15f1f1e73c887643fa80bd3d",
+  "gpu": {
+    "boots": 2,
+    "stock_image": "ghcr.io/phala-network/sglang@sha256:0b1f360b10b177309c40abdd6fd611ef3d2fedfac827073dcc2f46dc92320925",
+    "candidate_image_source": "c09b95d784a349d56850812421dee0c92261d864",
+    "adapter_sha256": "963fb48f9b8ac6cbef581963cef797c576812f23c20683c4b3958a4e6340f3bd",
+    "base_ratio": 0.9844,
+    "adapter_ratio": 0.9713,
+    "acceptance_length": {
+      "stock": 2.643,
+      "base": 2.646,
+      "adapter": 2.635
+    },
+    "automated_passed": false,
+    "automated_failures": [
+      "candidate1: missing long radix/KDA hit",
+      "candidate1: missing target replay"
+    ],
+    "operator_passed": true,
+    "operator_note": "Two-boot qualification approved for release; parity comparison and behavioral recheck deferred."
+  }
+}

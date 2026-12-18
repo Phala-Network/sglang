@@ -2940,6 +2940,23 @@ class TestHiCacheArgs(CustomTestCase):
                 expected_decode_backend,
             )
 
+    def test_hicache_min_prefix_requires_local_write_through(self):
+        with envs.SGLANG_HICACHE_MIN_PREFIX_TOKENS.override(20000):
+            for opts in (
+                dict(hicache_write_policy="write_back"),
+                dict(hicache_storage_backend="file"),
+                dict(hicache_host_memory_mode="buffer_only"),
+            ):
+                with (
+                    self.subTest(opts=opts),
+                    self.assertRaisesRegex(
+                        ValueError, "SGLANG_HICACHE_MIN_PREFIX_TOKENS"
+                    ),
+                ):
+                    handle_hicache(
+                        self._make_args(enable_hierarchical_cache=True, **opts)
+                    )
+
     def test_buffer_only_accepts_both_tree_cores(self):
         for backend in ("python", "rust"):
             args = self._make_args(

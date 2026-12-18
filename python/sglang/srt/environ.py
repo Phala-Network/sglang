@@ -922,6 +922,8 @@ class Envs:
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
     SGLANG_HICACHE_CUDA_HOST_ALLOC = EnvBool(False)
+    # Minimum aligned prefix depth for local HiCache write-through admission.
+    SGLANG_HICACHE_MIN_PREFIX_TOKENS = EnvInt(0)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)

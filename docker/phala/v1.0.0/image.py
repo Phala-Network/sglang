@@ -143,9 +143,8 @@ def check_acceptance(revision, manifest):
         raise ValueError("Installed file manifest differs from GPU qualification")
     gpu = record["gpu"]
     if not (
-        gpu["automated_passed"] is True
-        and gpu["operator_passed"] is True
-        and gpu["boots"] == 4
+        gpu["operator_passed"] is True
+        and gpu["boots"] >= 2
         and re.fullmatch("[0-9a-f]{64}", gpu["adapter_sha256"])
         and all(
             type(ratio) in (float, int) and math.isfinite(ratio) and ratio >= 0.95

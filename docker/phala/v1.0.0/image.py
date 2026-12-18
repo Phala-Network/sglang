@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -12,15 +13,17 @@ UPSTREAM = "168f85b3a1d85935da845cef2dd7fdd777329db1"
 BASE_DIGEST = "sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475"
 BASE = f"docker.io/lmsysorg/sglang@{BASE_DIGEST}"
 BASE_CONFIG = "sha256:e21b633654406e021e6c9af832ccd5a6b2b07ea083f2b1b1e11c3a59ccbf1b4d"
-TAG = "sglang-v1.0.0-phala-deepseek-v4.1-tp2-r8"
+TAG = "sglang-v1.0.0-phala-r9"
 QWEN_TAG = "sglang-v1.0.0-phala-qwen3.8-r1"
 QWEN4_TAG = "sglang-v1.0.0-phala-qwen4-r1"
 RECIPE = "docker/phala/v1.0.0"
 QWEN_RECIPE = "docker/phala/v1.0.0-qwen3.8"
 QWEN4_RECIPE = "docker/phala/v1.0.0-qwen4"
 HELPER = f"{RECIPE}/dsv41-models"
+ACCEPTANCE = f"{RECIPE}/kimi/acceptance.json"
 ROOT = "/sgl-workspace/sglang"
 BUILD_FILES = {
+    ACCEPTANCE,
     ".github/workflows/phala-source-check.yml",
     ".github/workflows/phala-v100-qwen38-image.yml",
     ".github/workflows/phala-v100-gemma4-image.yml",
@@ -28,6 +31,7 @@ BUILD_FILES = {
     *(f"{QWEN_RECIPE}/{p}" for p in ("build.sh", "qualify.sh", "README.md")),
     *(f"{QWEN4_RECIPE}/{p}" for p in ("build.sh", "qualify.sh", "README.md")),
     *(f"{RECIPE}/{p}" for p in ("image.py", "qualify.sh", "review.sh", "promote.py")),
+    *(f"{RECIPE}/kimi/{p}" for p in ("README.md", "accept.py", "test_accept.py")),
     *(
         f"{HELPER}/{p}"
         for p in ("models.lock.json", "prepare_models.py", "test_prepare_models.py")
@@ -111,7 +115,47 @@ def context(revision, tag, directory, files, caches):
         os.utime(path, (epoch, epoch))
 
 
-def verify(revision, tag, image, files):
+def installed_manifest(files):
+    return "".join(
+        f"{hashlib.sha256(data).hexdigest()}  {target}\n"
+        for target, data in sorted(files.items())
+    )
+
+
+def check_acceptance(revision, manifest):
+    record = json.loads(git("show", f"{revision}:{ACCEPTANCE}"))
+    source = record["source_commit"]
+    if not re.fullmatch("[0-9a-f]{40}", source):
+        raise ValueError("Invalid GPU source commit")
+    tree = git("rev-parse", f"{source}^{{tree}}").decode().strip()
+    changed = git(
+        "diff",
+        "--name-status",
+        "--no-renames",
+        "--ignore-submodules=none",
+        source,
+        revision,
+        "--",
+    )
+    if tree != record["source_tree"] or changed != f"A\t{ACCEPTANCE}\n".encode():
+        raise ValueError("Tagged tree differs from the GPU-qualified source")
+    if record["manifest_sha256"] != hashlib.sha256(manifest.encode()).hexdigest():
+        raise ValueError("Installed file manifest differs from GPU qualification")
+    gpu = record["gpu"]
+    if not (
+        gpu["automated_passed"] is True
+        and gpu["operator_passed"] is True
+        and gpu["boots"] == 4
+        and re.fullmatch("[0-9a-f]{64}", gpu["adapter_sha256"])
+        and all(
+            type(ratio) in (float, int) and math.isfinite(ratio) and ratio >= 0.95
+            for ratio in (gpu["base_ratio"], gpu["adapter_ratio"])
+        )
+    ):
+        raise ValueError("Missing or unsuccessful GPU qualification")
+
+
+def verify(revision, tag, image, files, receipt=None):
     base, result = json.loads(
         subprocess.check_output(["docker", "image", "inspect", BASE, image])
     )
@@ -130,10 +174,7 @@ def verify(revision, tag, image, files):
     )
     layers = base["RootFS"]["Layers"]
     assert result["RootFS"]["Layers"][: len(layers)] == layers
-    sums = "".join(
-        f"{hashlib.sha256(data).hexdigest()}  {target}\n"
-        for target, data in sorted(files.items())
-    )
+    sums = installed_manifest(files)
     subprocess.run(
         [
             "docker",
@@ -153,9 +194,20 @@ def verify(revision, tag, image, files):
         input=sums,
         check=True,
     )
+    if tag == TAG and os.getenv("GITHUB_EVENT_NAME") == "release":
+        check_acceptance(revision, sums)
+    binding = dict(
+        source_commit=revision,
+        source_tree=git("rev-parse", f"{revision}^{{tree}}").decode().strip(),
+        manifest_sha256=hashlib.sha256(sums.encode()).hexdigest(),
+    )
+    if receipt:
+        with receipt.open("x") as out:
+            json.dump(binding, out, indent=2)
     print(
         json.dumps(
             {
+                **binding,
                 "vendor_manifest": BASE_DIGEST,
                 "vendor_config": BASE_CONFIG,
                 "upstream_commit": UPSTREAM,
@@ -175,7 +227,10 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("base")
     commands.add_parser("context").add_argument("directory", type=Path)
-    commands.add_parser("verify").add_argument("image")
+    commands.add_parser("check-acceptance")
+    verification = commands.add_parser("verify")
+    verification.add_argument("image")
+    verification.add_argument("--receipt", type=Path)
     args = parser.parse_args()
     if args.command == "base":
         print(BASE)
@@ -187,5 +242,7 @@ if __name__ == "__main__":
         files, caches = sources(revision, tag)
         if args.command == "context":
             context(revision, tag, args.directory, files, caches)
+        elif args.command == "check-acceptance":
+            check_acceptance(revision, installed_manifest(files))
         else:
-            verify(revision, tag, args.image, files)
+            verify(revision, tag, args.image, files, args.receipt)

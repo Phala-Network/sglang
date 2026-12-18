@@ -224,6 +224,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_model,
+    get_observability,
     get_parallel,
     get_schedule,
     get_spec,
@@ -411,6 +412,7 @@ class ModelRunner:
         # Set by maybe_init_lora_manager; stays None when LoRA is off and on
         # draft runners, which serve adapters' target model unadapted.
         self.lora_manager: Optional[LoRAManager] = None
+        self.output_adapter = None
         self.device = get_device().device
         self.draft_attention_backend = resolve_draft_attention_backend(
             draft_attention_backend=draft_attention_backend,
@@ -894,6 +896,32 @@ class ModelRunner:
 
         # Adapters apply to the target model only; the draft runs unadapted.
         if get_lora().enable_lora and not self.is_draft_worker:
+            if (
+                self.model_config.hf_config.architectures[0]
+                == "KimiK31ForConditionalGeneration"
+            ):
+                from sglang.srt.lora.kimi_k31 import LAYERS, OutputAdapter
+
+                layers = self.model.language_model.model.layers
+                if not get_lora().lora_paths or len(layers) != LAYERS:
+                    raise ValueError("Kimi requires one output adapter and 93 layers")
+                self.output_adapter = OutputAdapter(
+                    get_lora().lora_paths[0],
+                    self.device,
+                    enable_metrics=get_observability().enable_metrics
+                    and get_parallel().tp_rank == 0,
+                )
+                for layer in layers:
+                    if (
+                        layer._sp_moe
+                        or layer.all_reduce_fusion
+                        or layer._ffn_writes_stream
+                    ):
+                        raise ValueError(
+                            "Kimi output adapter requires plain TP and separate residual addition"
+                        )
+                    layer.output_adapter = self.output_adapter
+                return
             self.init_lora_manager()
 
     def maybe_enable_batch_invariant_mode(self):
@@ -2101,6 +2129,8 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        if self.output_adapter is not None:
+            self.output_adapter.prepare(forward_batch)
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)
@@ -2197,6 +2227,8 @@ class ModelRunner:
                     ret = self.prefill_cuda_graph_runner.execute(
                         forward_batch, **kwargs
                     )
+                if self.output_adapter is not None:
+                    self.output_adapter.record_replay(forward_batch, "prefill")
                 can_run_graph = True
             else:
                 # Eager: decode / extend / idle dispatched inside the runner.

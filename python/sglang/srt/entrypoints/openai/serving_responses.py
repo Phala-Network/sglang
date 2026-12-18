@@ -302,9 +302,14 @@ class OpenAIServingResponses(OpenAIServingChat):
         """
         if model is None:
             return None
-        base_model, _ = self._parse_model_parameter(model)
+        base_model, suffix = self._parse_model_parameter(model)
         known = self._known_model_names()
-        if model in known or base_model in known:
+        if model in known or (base_model in known and not self.kimi_output_enabled):
+            return None
+        if (
+            base_model == self.tokenizer_manager.served_model_name
+            and suffix in self.tokenizer_manager.lora_registry.get_all_adapters()
+        ):
             return None
         return self.create_error_response(
             message=f"The model '{model}' does not exist",
@@ -428,6 +433,14 @@ class OpenAIServingResponses(OpenAIServingChat):
             prev_response = None
 
         try:
+            lora_path = None
+            if self.kimi_output_enabled:
+                served = self.tokenizer_manager.served_model_name
+                if request.model is None:
+                    request.model = prev_response.model if prev_response else served
+                if request.model != served:
+                    _, suffix = self._parse_model_parameter(request.model)
+                    lora_path = suffix or request.model
             model_name = request.model
             tokenizer = self.tokenizer_manager.tokenizer
             processed_messages: Optional[MessageProcessingResult] = None
@@ -566,6 +579,7 @@ class OpenAIServingResponses(OpenAIServingChat):
 
                     adapted_request = GenerateReqInput(
                         **prompt_kwargs,
+                        lora_path=lora_path,
                         **logprob_kwargs,
                         image_data=(
                             processed_messages.image_data
@@ -3109,6 +3123,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             # Update the adapted request with new prompt
             adapted_request = GenerateReqInput(
                 input_ids=prompt_token_ids,
+                lora_path=adapted_request.lora_path,
                 sampling_params=sampling_params,
                 stream=adapted_request.stream,
                 rid=request_id,

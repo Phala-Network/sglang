@@ -44,9 +44,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Length of LoRARef.lora_id, a uuid4 or uuid5 hex string. Req adds the id to the
-# end of extra_key, so the last 32 characters of extra_key are the id.
+# Req appends a 32-character ID, optionally tagged with a reserved separator.
 _LORA_ID_LEN = 32
+
+
+def _adapter_name(names, key):
+    return names.get(key[-_LORA_ID_LEN:]) or names.get(key[-(_LORA_ID_LEN + 1) :])
 
 
 class LoRANameTable:
@@ -76,7 +79,7 @@ class LoRANameTable:
     def resolve(self, extra_key: Optional[str]) -> Optional[str]:
         if not extra_key:
             return None
-        return self._names.get(extra_key[-_LORA_ID_LEN:])
+        return _adapter_name(self._names, extra_key)
 
 
 class KvEventLoraNames(LoRANameTable):
@@ -116,8 +119,8 @@ class KvEventLoraNames(LoRANameTable):
     def resolve(self, extra_key: Optional[str]) -> Optional[str]:
         if not extra_key:
             return None
-        return self._names.get(extra_key) or self._adapter_names.get(
-            extra_key[-_LORA_ID_LEN:]
+        return self._names.get(extra_key) or _adapter_name(
+            self._adapter_names, extra_key
         )
 
 

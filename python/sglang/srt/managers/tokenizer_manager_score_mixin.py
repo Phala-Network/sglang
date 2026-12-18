@@ -885,6 +885,7 @@ class TokenizerManagerScoreMixin:
         return_token_logprobs: bool = False,
         image_data: Optional[List[List[ImageData]]] = None,
         rid: Optional[str] = None,
+        lora_path: Optional[str] = None,
     ) -> ScoreResult:
         """
         Score the probability of specified token IDs appearing after the given (query + item) pair.
@@ -1199,6 +1200,7 @@ class TokenizerManagerScoreMixin:
                 rid=sub_rids,
             )
 
+        batch_request.lora_path = lora_path
         results = await self.generate_request(batch_request, request).__anext__()
 
         if use_multi_item_scoring and use_score_extraction:

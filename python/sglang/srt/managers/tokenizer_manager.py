@@ -85,7 +85,7 @@ from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
     parse_decision_layout,
 )
-from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
+from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry, kimi_output_enabled
 from sglang.srt.managers.async_dynamic_batch_tokenizer import AsyncDynamicbatchTokenizer
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.embed_types import (
@@ -1025,6 +1025,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
+        # Reject before batch slicing or acquiring any registry references.
+        if obj.lora_id is not None:
+            raise ValueError("lora_id is internal. Select an adapter with lora_path.")
         self.auto_create_handle_loop()
 
         # Normalize the request
@@ -4097,6 +4100,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _validate_and_resolve_lora(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ) -> None:
+        if (
+            isinstance(obj, GenerateReqInput)
+            and obj.extra_key
+            and kimi_output_enabled(self)
+        ):
+            keys = obj.extra_key if isinstance(obj.extra_key, list) else [obj.extra_key]
+            if any(key and "\0" in key for key in keys):
+                raise ValueError("extra_key contains a reserved NUL separator")
         if not obj.lora_path:
             return
 

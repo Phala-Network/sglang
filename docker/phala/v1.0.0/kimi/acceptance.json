@@ -1,7 +1,7 @@
 {
-  "source_commit": "f117b2d431e6bcef8876ada56c779445a1245db7",
-  "source_tree": "dc77f7e6cc5a65e2dea1df55845786f77ffc744b",
-  "manifest_sha256": "bae91460b28f772b645e24c470cdd1a3ea2fa145aa30152f93b1579fc387b996",
+  "source_commit": "fd361639142ec0a15ed7b64950fdde7964fc3f39",
+  "source_tree": "f2a6cd2b9c8872a761099d829c9d0458a88a0778",
+  "manifest_sha256": "83a9991bacbb8372b01d1d776a0e1f6a64ec8bd65a2da6050c860585b6768faa",
   "gpu": {
     "boots": 2,
     "stock_image": "ghcr.io/phala-network/sglang@sha256:0b1f360b10b177309c40abdd6fd611ef3d2fedfac827073dcc2f46dc92320925",
@@ -20,7 +20,7 @@
       "candidate1: missing target replay"
     ],
     "operator_passed": true,
-    "operator_note": "Operator approved r10 using the r9 two-boot results. The r9 parity comparison and behavioral recheck were deferred. The HiCache minimum-prefix change has no GPU qualification yet and will be checked on the production node.",
+    "operator_note": "Operator approved r11 using the r9 two-boot results, as for r10. The r9 parity comparison and behavioral recheck were deferred. The r11 change only selects the page_first_direct host layout for Mamba/KDA state when KV uses layer_first with direct I/O. On 8x B300 with GPU CC, the patched engine booted and served Kimi K3.1 Pro with HiCache layer_first; restore throughput is checked on the production node.",
     "qualification_source": "sglang-v1.0.0-phala-r9"
   }
 }

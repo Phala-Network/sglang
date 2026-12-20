@@ -2164,17 +2164,22 @@ class TestMtpMhaPhysicalConstruction(CustomTestCase):
 class TestMambaSwaStackMatchesOtherStacks(CustomTestCase):
     """Every stack builds its controller and state host the same way."""
 
-    def test_state_host_has_no_kv_split(self):
-        for layout, expected in (
-            ("page_first_kv_split", "page_first_direct"),
-            ("page_first", "page_first"),
+    def test_state_host_layout(self):
+        """Direct layer-first KV must still allocate page-first state slots."""
+        for layout, backend, expected in (
+            ("layer_first", "direct", "page_first_direct"),
+            ("layer_first", "kernel", "layer_first"),
+            ("page_first_kv_split", "kernel_ascend", "page_first_direct"),
+            ("page_first", "kernel", "page_first"),
         ):
             with (
-                self.subTest(layout=layout),
+                self.subTest(layout=layout, backend=backend),
                 patch.object(
                     hybrid_pool_assembler,
                     "get_memory",
-                    return_value=SimpleNamespace(hicache_mem_layout=layout),
+                    return_value=SimpleNamespace(
+                        hicache_mem_layout=layout, hicache_io_backend=backend
+                    ),
                 ),
             ):
                 self.assertEqual(hybrid_pool_assembler._state_host_layout(), expected)

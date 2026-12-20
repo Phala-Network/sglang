@@ -1,6 +1,7 @@
 """Unit tests for host-pool allocation and free-list bookkeeping."""
 
 import contextlib
+import random
 import sys
 import threading
 import unittest
@@ -608,6 +609,33 @@ class TestLazyHostPoolRelease(CustomTestCase):
         self.assertTrue(torch.equal(pool.alloc(4), torch.tensor([0, 1, 2, 3])))
         self.assertEqual(pool.num_release_slots, 0)
         self.assertEqual(pool.release_slots, [])
+
+    def test_reallocated_prefixes_form_one_run(self):
+        """Out-of-order frees fragmented restores even with all pages available."""
+        mla = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
+        mla.size = 8
+        mla.page_size = 2
+        mla.device = "cpu"
+        mla.lock = threading.RLock()
+        mla.clear()
+        for pool in (
+            mla,
+            self._make_logical_pool(),
+            self._make_mamba_pool(),
+            self._make_deepseek_v4_pool(),
+        ):
+            with self.subTest(pool=type(pool).__name__):
+                slots = pool.alloc(8)
+                prefixes = list(slots.split(2))
+                random.Random(42).shuffle(prefixes)
+                for prefix in prefixes:
+                    pool.free(prefix)
+                reused = pool.alloc(8)
+                self.assertTrue(torch.equal(reused, torch.arange(8)), reused)
+
+                # A single release can also contain out-of-order pages.
+                pool.free(torch.cat([reused[4:], reused[:4]]))
+                self.assertTrue(torch.equal(pool.alloc(8), torch.arange(8)))
 
     def test_mamba_pool_lazy_release(self):
         self._assert_lazy_release(self._make_mamba_pool())

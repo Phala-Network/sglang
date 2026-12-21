@@ -12,7 +12,8 @@ Use `ds-canary.env` as the container env file for every optimized origin with
 Both arms pass --boundary-reduction rs+rsv for the target and draft.
 The fallback uses `ds-fallback.env` and
 `--cuda-graph-backend-prefill disabled --lora-backend triton`.
-Omitting flags permits automatic dual graphs and enables both SM103 switches and
+Set SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS to 1 except in all-off,
+where it is 0. Omitting flags permits automatic dual graphs and enables both SM103 switches and
 asynchronous DSPARK readback by default. Keep the explicit zeroes for rollback.
 All four profiles keep rank consensus enabled, including eager recovery.
 Disable dual graphs with legacy LoRA. Disable only async D2H for readback recovery. Its worker performs process-group collectives

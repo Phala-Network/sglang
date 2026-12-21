@@ -144,7 +144,7 @@ ds_tests=(
     lora/test_mem_pool_ep_unit.py
     lora/test_lora_moe_runner_default.py
     managers/test_dspark_readback.py
-    managers/test_async_d2h_copy_worker.py::TestConfidentialComputeDetection
+    managers/test_async_d2h_copy_worker.py
     layers/test_engram_private.py
     layers/test_engram_group_shards.py
     layers/test_dsv41_prefill_request_rows.py
@@ -173,6 +173,10 @@ ds_tests=(
     function_call/test_deepseekv41_detector.py::TestDeepSeekV41ConstrainedDecoding
     function_call/test_deepseekv41_detector.py::TestDeepSeekV41ParameterGrammar::test_parallel_and_named_choice_limit_calls
     spec/test_dspark_accept_tail.py
+    spec/test_simulated_acc_len_ranks.py
+    test_environ.py::TestEnvField::test_remaining_nv_mega_children_follow_master
+    disaggregation/test_prefill_result_polling.py
+    spec/test_eagle_post_verify_graphs.py::TestPostVerifyGraphs
     parser/test_deepseek_recipe_renderer.py::TestPreNormalize
     lora/test_deepseek_v4_adapter_loading.py::test_checkpoint_aliases_and_indexer_namespace
     mem_cache/test_mem_pool_host.py::TestLazyHostPoolRelease::test_reallocated_prefixes_form_one_run

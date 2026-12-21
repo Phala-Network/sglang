@@ -211,6 +211,7 @@ with (
     assert _should_record_nolora_graph(runner) == lora_v2
     for switch, expected in (
         (envs.SGLANG_ENABLE_SM103_MHC_MIX, optimized),
+        (envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS, optimized),
         (envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST, optimized),
         (envs.SGLANG_ENABLE_LORA_DUAL_GRAPH, lora_v2),
         (

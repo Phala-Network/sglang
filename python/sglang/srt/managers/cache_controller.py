@@ -56,6 +56,7 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.pool_host.direct import initialize_direct_staging
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_memory, get_parallel
@@ -476,6 +477,15 @@ class HiCacheController:
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
+        if (
+            io_backend == "direct"
+            and device_module is torch.cuda
+            and torch.version.cuda
+            and self.mem_pool_host.layout == "layer_first"
+        ):
+            self.l2_transfer_engine.staging_enabled = initialize_direct_staging(
+                self.device, self.mem_pool_host, self.l2_transfer_engine
+            )
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.

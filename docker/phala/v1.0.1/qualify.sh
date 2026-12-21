@@ -121,6 +121,7 @@ ds_tests=(
     layers/test_engram_checkpoint_mapping.py
 )
 kimi_tests=(
+    mem_cache/test_hicache_direct.py
     lora/test_kimi_output.py
     lora/test_native_request_keys.py
     entrypoints/openai/test_serving_responses.py::test_responses_adapter_continuation

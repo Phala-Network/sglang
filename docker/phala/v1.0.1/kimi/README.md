@@ -1,5 +1,19 @@
 # Kimi K3.1 TP8 acceptance
 
+Before GPU qualification, run the offline argument check in the candidate
+container with the recipe and verified checkpoint directories mounted read-only.
+The base directory needs the config and its configuration module, the draft
+needs its config, and the output adapter needs its weights, config and SHA256SUMS.
+
+```sh
+HF_HUB_OFFLINE=1 LD_LIBRARY_PATH="/usr/local/cuda/compat:$LD_LIBRARY_PATH" \
+  python /recipe/check_kimi.py /base /draft /unc
+```
+
+The check simulates B300 hardware for argument resolution. On the GPU run,
+verify each rank reports `sglang:hicache_staged_transfer_enabled` as 1 and
+fragmented restores and backups increase `sglang:hicache_transfers_total{path="staged"}`.
+
 Use an isolated 8×B300 host, the pinned r7 launch and identical model, tokenizer,
 DFLASH block 4, static verify, graph, radix and KDA settings on all four boots.
 Set `SGLANG_RAGGED_VERIFY_MODE=static`, `SGLANG_K3_AR_FUSION=0` and

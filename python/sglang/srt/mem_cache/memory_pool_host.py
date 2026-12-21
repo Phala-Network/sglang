@@ -45,11 +45,12 @@ if _is_cuda or _is_hip:
         transfer_kv_all_layer_direct_lf_pf,
         transfer_kv_all_layer_mla,
         transfer_kv_all_layer_mla_lf_pf,
-        transfer_kv_direct,
         transfer_kv_per_layer_direct_pf_lf,
         transfer_kv_per_layer_mla,
         transfer_kv_per_layer_mla_pf_lf,
     )
+
+    from sglang.srt.mem_cache.pool_host.direct import transfer_kv_direct
 elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
         transfer_kv_all_layer_direct_lf_pf,
@@ -458,6 +459,10 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 f"host={host_indices.numel()}, device={device_indices.numel()}"
             )
         return host_indices.numel() > 0
+
+    def direct_transfer_samples(self):
+        if self.device_buffers:
+            yield self.data_refs[0], self.device_buffers[0], 1
 
     def get_size_per_token(self):
         return self.item_bytes
@@ -998,6 +1003,10 @@ class DeepSeekV4StateHostPool(HostKVCache):
                 f"got {self.layout!r}"
             )
         return layer_buffer.view(dtype).view(shape)
+
+    def direct_transfer_samples(self):
+        if self.device_page_views:
+            yield self.data_refs[0], self.device_page_views[0], 1
 
     def get_size_per_token(self):
         return self.state_page_bytes

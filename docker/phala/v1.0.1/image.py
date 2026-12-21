@@ -31,6 +31,7 @@ BUILD_FILES = {
             "image.py",
             "qualify.sh",
             "check_ds1214.py",
+            "check_kimi.py",
             "review.sh",
             "promote.py",
         )

@@ -16,6 +16,7 @@ from typing import Callable, Optional, Union
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.pool_host.direct import synchronize_direct_transfers
 from sglang.srt.mem_cache.storage.mmap import (
     alloc_mmap,
     hugetlb_pool_free_bytes,
@@ -315,6 +316,7 @@ def _cuda_host_unregister_ranges(
 
 
 def _cuda_host_unregister(buffer: torch.Tensor) -> None:
+    synchronize_direct_transfers()
     registered_ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
     if registered_ranges is None:
         # Compatibility for buffers registered before range metadata was added.

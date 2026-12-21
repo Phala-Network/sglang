@@ -1,12 +1,16 @@
 """CPU checks for layer-first direct transfer staging."""
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from sglang.srt.mem_cache.pool_host import direct
+from sglang.srt.mem_cache.pool_host import _direct_host, direct
+from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -41,7 +45,168 @@ def _reference(src, dst, src_ids, dst_ids, page_size):
         start = end
 
 
+class TestHostExtension(CustomTestCase):
+    def test_build_identity(self):
+        key = _direct_host._build_name
+        name = key("source", "2.14", "13.0")
+        self.assertEqual(name, key("source", "2.14", "13.0"))
+        self.assertNotEqual(name, key("changed", "2.14", "13.0"))
+        self.assertNotEqual(name, key("source", "2.15", "13.0"))
+        self.assertNotEqual(name, key("source", "2.14", "13.1"))
+
+    def test_rebuild_before_import(self):
+        def build(directory):
+            path = Path(directory) / "helper.so"
+            path.write_bytes(b"rebuilt")
+            return SimpleNamespace(__file__=str(path))
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "helper.so"
+            stamp = root / "helper.sha256"
+            for bad_digest in (
+                _direct_host._receipt("helper", b"original"),
+                _direct_host._receipt("other", b"changed"),
+            ):
+                binary.write_bytes(b"changed")
+                stamp.write_bytes(bad_digest)
+                _direct_host._load_verified("helper", root, build)
+                self.assertEqual(binary.read_bytes(), b"rebuilt")
+                self.assertEqual(
+                    stamp.read_bytes(), _direct_host._receipt("helper", b"rebuilt")
+                )
+
+
 class TestDirectStaging(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        staging = patch.object(direct, "_staging", direct._Staging())
+        staging.start()
+        cls.addClassCleanup(staging.stop)
+        direct.initialize_direct_staging("cpu")
+        cls.helper = direct._staging.helper
+
+    def test_boot_and_reuse(self):
+        work = direct._staging.workspaces[torch.device("cpu")]
+        self.assertEqual(set(work), {True, False})
+        self.assertIsNot(work[True], work[False])
+        for direction in work.values():
+            self.assertEqual(direction.host.nbytes, direct._STAGE_BYTES)
+            self.assertEqual(direction.device.nbytes, direct._STAGE_BYTES)
+        direct.initialize_direct_staging("cpu")
+        self.assertIs(work, direct._staging.workspaces[torch.device("cpu")])
+
+    def test_permanent_fallback(self):
+        host = torch.arange(32).view(16, 2)
+        ids = torch.arange(16)
+        for failure in ("compile", "allocation"):
+            with self.subTest(failure=failure), patch.object(
+                direct, "_staging", direct._Staging()
+            ):
+                if failure == "compile":
+                    fail = patch.object(
+                        direct, "host_copy", side_effect=ValueError("broken build")
+                    )
+                else:
+                    fail = patch.object(
+                        direct,
+                        "_Workspace",
+                        side_effect=[
+                            direct._Workspace(torch.device("cpu"), 64),
+                            torch.OutOfMemoryError(),
+                        ],
+                    )
+                with patch.object(
+                    direct, "host_copy", return_value=self.helper
+                ), self.assertLogs(direct.__name__, level="WARNING") as logs:
+                    with fail:
+                        direct.initialize_direct_staging("cpu")
+                    # The failure is gone, but neither reinitialization nor a
+                    # fragmented transfer may publish a partial workspace.
+                    direct.initialize_direct_staging("cpu")
+                    self.assertFalse(
+                        direct._try_stage(
+                            [host], [host.clone()], ids, ids.flip(0), 1, True
+                        )
+                    )
+                self.assertFalse(direct._staging.workspaces)
+                self.assertEqual(len(logs.output), 1)
+
+    def test_run_size_threshold(self):
+        # Sixteen two-row runs. The exact 1 MiB average remains direct.
+        ids = torch.arange(32)
+        dst = ids.view(-1, 2).flip(0).flatten()
+        with direct.direct_transfer_plans():
+            self.assertIsNone(direct._plan(ids, dst, 1, 524288))
+            self.assertIsNotNone(direct._plan(ids, dst, 1, 524287))
+
+    def test_wide_rows(self):
+        ids = torch.arange(16)
+        dst = ids.flip(0)
+        for width, dtype in (
+            (208, torch.int64),
+            (8448, torch.int64),
+            (212, torch.int32),
+            (210, torch.int16),
+            (209, torch.uint8),
+        ):
+            with self.subTest(width=width):
+                host = torch.randint(256, (16, width), dtype=torch.uint8)
+                device = torch.empty_like(host)
+                restored = torch.empty_like(host)
+                self.assertEqual(direct._wide_rows(device).dtype, dtype)
+                self.assertTrue(direct._try_stage([host], [device], ids, dst, 1, True))
+                self.assertTrue(torch.equal(device[dst], host))
+                self.assertTrue(
+                    direct._try_stage([restored], [device], ids, dst, 1, False)
+                )
+                self.assertTrue(torch.equal(restored, host))
+        # A byte offset or a padded stride can constrain an otherwise wide row.
+        sliced = torch.zeros(16, 209, dtype=torch.uint8)[:, 1:]
+        self.assertEqual(direct._wide_rows(sliced).dtype, torch.uint8)
+
+    def test_stream_switch_and_destroy(self):
+        order = []
+        pool = SimpleNamespace(kv_buffer=torch.empty(1), pin_memory=False)
+
+        class Event:
+            def wait(self, stream):
+                order.append(("wait", stream.cuda_stream))
+
+            def record(self, stream):
+                order.append(("record", stream.cuda_stream))
+
+            def synchronize(self):
+                order.append(("sync", pool.kv_buffer is not None))
+
+        work = direct._staging.workspaces[torch.device("cpu")]
+        with patch.object(work[True], "done", Event()), patch.object(
+            work[False], "done", Event()
+        ):
+            for stream in (3, 7):
+                with patch.object(
+                    torch.cuda,
+                    "current_stream",
+                    return_value=SimpleNamespace(cuda_stream=stream),
+                ), work[True].use() as active:
+                    order.append(("submit", active))
+            HostKVCache.destroy(pool)
+        self.assertIsNone(pool.kv_buffer)
+        self.assertEqual(
+            order,
+            [
+                ("wait", 3),
+                ("submit", 3),
+                ("record", 3),
+                ("wait", 7),
+                ("submit", 7),
+                ("record", 7),
+                ("sync", True),
+                ("sync", True),
+            ],
+        )
+
     def test_single_chunk_copy_count(self):
         # The host is sorted as in CacheController.move_indices. Vary only
         # the number of discontinuities on the device side.
@@ -109,8 +274,9 @@ class TestDirectStaging(CustomTestCase):
                         work = direct._Workspace(
                             torch.device("cpu"), 5 * (page * src[0][0].nbytes + 8)
                         )
-                        with patch.object(
-                            direct, "_workspace", return_value=work
+                        with patch.dict(
+                            direct._staging.workspaces,
+                            {torch.device("cpu"): {load: work}},
                         ), _CopyCounter() as copies, direct.direct_transfer_plans():
                             staged = direct._try_stage(hosts, devices, h, d, page, load)
                         self.assertEqual(staged, run != 24)

@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-import random
+import secrets
 import socket
 from typing import Any
 
@@ -577,7 +577,8 @@ def handle_missing_default_values(server_args: Any):
         declare_resolution(
             server_args,
             "_handle_missing_default_values",
-            random_seed=random.randint(0, 1 << 30),
+            # Every rank seeds NumPy via set_random_seed, which accepts uint32.
+            random_seed=secrets.randbits(32),
         )
     if cfg.mm_process_config is None:
         declare_resolution(

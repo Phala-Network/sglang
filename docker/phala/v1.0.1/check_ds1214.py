@@ -264,6 +264,7 @@ with (
             optimized and profile != "off-async_readback",
         ),
         (envs.SGLANG_ENABLE_RANK_CONSENSUS_CHECKER, True),
+        (envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION, False),
     ):
         assert switch.is_set() and switch.get() == expected
     assert envs.SGLANG_ENGRAM_DROP_PAGE_CACHE.get() == (

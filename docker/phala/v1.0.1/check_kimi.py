@@ -172,6 +172,7 @@ def check_kimi(base, draft, adapter):
         assert envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
         for switch, expected in (
             (envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING, False),
+            (envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION, False),
             (envs.SGLANG_DISABLE_DFLASH2_FUSED_SELECT, True),
             (envs.SGLANG_DISABLE_DFLASH_AUX_GRAPH, True),
             (envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16, False),
@@ -195,6 +196,7 @@ if __name__ == "__main__":
     # Apply before SGLang imports so import-time environment reads match startup.
     os.environ.update(
         SGLANG_ENABLE_DFLASH_DRAFT_KV_RING="0",
+        SGLANG_OPT_DSV41_BLOCKWISE_REJECTION="0",
         SGLANG_DISABLE_DFLASH2_FUSED_SELECT="1",
         SGLANG_DISABLE_DFLASH_AUX_GRAPH="1",
         SGLANG_ENABLE_FP8_SMALL_M_W8A16="0",

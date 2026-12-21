@@ -169,6 +169,7 @@ ds_tests=(
     model_executor/test_prefill_cuda_graph_runner_helpers.py
     observability/test_req_time_stats.py::TestSchedulerRequestDiagnostics
     server_args/test_server_args.py::TestAccessKeyRedaction
+    cli/test_serve_backends.py::TestCliGuide::test_terminal_hides_seed_but_launches_with_it
     entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_openrouter_reasoning_visibility_precedence
     entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_openrouter_reasoning_toggle_preserves_explicit_false
     entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_chat_completion_json_format

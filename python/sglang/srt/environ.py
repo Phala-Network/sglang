@@ -675,6 +675,8 @@ class Envs:
     # DSpark static verify: accept temperature-only sampled rows inside the verify graph
     # with block-wise rejection, so sampled and mixed batches fold like greedy ones.
     SGLANG_DSPARK_ENABLE_SAMPLED_ACCEPT_FOLD = EnvBool(False)
+    # DSpark: copy the verify graph's accept outputs out in one launch instead of six.
+    SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT = EnvBool(False)
     # DSpark: reuse host scratch buffers for match-expected simulated acceptance draws
     # instead of allocating per-step CPU tensors.
     SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN = EnvBool(

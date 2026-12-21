@@ -693,21 +693,19 @@ class DsparkVerifyEpilogue:
         self.draft_tokens_buf = torch.zeros(
             (self.max_bs * self.gamma,), dtype=torch.int64, device=device
         )
-        self.num_correct_drafts_buf = torch.zeros(
-            (self.max_bs,), dtype=torch.int64, device=device
+        # The accept outputs share one allocation, so one copy snapshots them all.
+        self._accept_storage = torch.zeros(
+            (self.max_bs * (self.stride + 4),), dtype=torch.int64, device=device
         )
-        self.bonus_buf = torch.zeros((self.max_bs,), dtype=torch.int64, device=device)
-        self.cap_trim_lens_buf = torch.zeros(
-            (self.max_bs,), dtype=torch.int32, device=device
-        )
-        self.accept_lens_buf = torch.zeros(
-            (self.max_bs,), dtype=torch.int32, device=device
-        )
-        self.new_seq_lens_buf = torch.zeros(
-            (self.max_bs,), dtype=torch.int64, device=device
-        )
-        self.out_tokens_buf = torch.zeros(
-            (self.max_bs, self.stride), dtype=torch.int64, device=device
+        outputs = self._accept_views(self._accept_storage, self.max_bs)
+        self.num_correct_drafts_buf = outputs.num_correct_drafts
+        self.bonus_buf = outputs.bonus_tokens
+        self.cap_trim_lens_buf = outputs.cap_trim_lens
+        self.accept_lens_buf = outputs.accept_lens
+        self.new_seq_lens_buf = outputs.new_seq_lens
+        self.out_tokens_buf = outputs.tokens
+        self._packs_accept_snapshot = (
+            envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT.get()
         )
         self.block_accept_lens_buf = (
             torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
@@ -918,17 +916,25 @@ class DsparkVerifyEpilogue:
 
     def read_accept(self, bs: int) -> BlockAccept:
         """Writable views used as the in-graph accept kernel's output."""
+        return self._accept_views(self._accept_storage, bs)
+
+    def _accept_views(self, storage: torch.Tensor, bs: int) -> BlockAccept:
+        sizes = [self.max_bs] * 3 + [self.max_bs * self.stride, self.max_bs]
+        correct, bonus, seq_lens, tokens, lens = storage.split(sizes)
+        cap_trim_lens, accept_lens = lens.view(torch.int32).split(self.max_bs)
         return BlockAccept(
-            num_correct_drafts=self.num_correct_drafts_buf[:bs],
-            bonus_tokens=self.bonus_buf[:bs],
-            cap_trim_lens=self.cap_trim_lens_buf[:bs],
-            accept_lens=self.accept_lens_buf[:bs],
-            new_seq_lens=self.new_seq_lens_buf[:bs],
-            tokens=self.out_tokens_buf[:bs],
+            num_correct_drafts=correct[:bs],
+            bonus_tokens=bonus[:bs],
+            cap_trim_lens=cap_trim_lens[:bs],
+            accept_lens=accept_lens[:bs],
+            new_seq_lens=seq_lens[:bs],
+            tokens=tokens.view(self.max_bs, self.stride)[:bs],
         )
 
     def snapshot_accept(self, bs: int) -> BlockAccept:
         """Clone on the forward stream before the next replay reuses the buffers."""
+        if self._packs_accept_snapshot:
+            return self._accept_views(self._accept_storage.clone(), bs)
         views = self.read_accept(bs)
         return BlockAccept(
             num_correct_drafts=views.num_correct_drafts.clone(),

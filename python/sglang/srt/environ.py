@@ -2365,6 +2365,8 @@ class Envs:
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_ENGRAM_PRIVATE_GATHER_THREADS = EnvInt(4)
     SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS = EnvInt(512)
+    # Hash and gather a prefill's cpu_private rows in C++; 0 restores the torch path.
+    SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING = EnvBool(True)
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)

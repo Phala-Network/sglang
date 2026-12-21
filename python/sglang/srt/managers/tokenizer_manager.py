@@ -271,10 +271,12 @@ from sglang.srt.utils.aio_rwlock import RWLock
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     collect_scheduler_processes,
-    pyspy_dump_schedulers,
     trigger_cuda_user_coredump,
 )
-from sglang.srt.utils.framework_log_privacy import safe_exception_type
+from sglang.srt.utils.framework_log_privacy import (
+    log_async_exception,
+    safe_exception_type,
+)
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
@@ -1411,10 +1413,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         async for response in responses:
                             yield response
                 else:
-                    async for response in self._handle_batch_request(
-                        obj, request, request_states
-                    ):
-                        yield response
+                    async with aclosing(
+                        self._handle_batch_request(obj, request, request_states)
+                    ) as responses:
+                        async for response in responses:
+                            yield response
         except BaseException:
             # _init_req_state created a rid_to_state entry per (sub-)request up
             # front. The normal remover is the scheduler-response path
@@ -1730,6 +1733,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             contains_mm_input or is_mossvl
         )
 
+        # Reject over-context text before downloading or decoding any media.
+        if (
+            should_run_mm_processor
+            and not self.allow_auto_truncate
+            and input_ids is not None
+        ):
+            self._validate_token_budget(obj, input_ids)
+
         if should_run_mm_processor:
             if obj.image_data is not None and not isinstance(obj.image_data, list):
                 obj.image_data = [obj.image_data]
@@ -1810,6 +1821,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 if mm_inputs and mm_inputs.mm_items:
                     self.mm_processor.finalize_cache_identities(mm_inputs)
+                    if isinstance(obj, GenerateReqInput) and obj.cache_salt:
+                        for item in mm_inputs.mm_items:
+                            item.embedding_cache_salt = obj.cache_salt
                 if mm_inputs and isinstance(obj, GenerateReqInput):
                     attach_mm_routing_labels(
                         mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
@@ -2030,6 +2044,70 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         return input_ids, token_type_ids, mm_inputs
 
+    def _validate_token_budget(
+        self, obj, input_ids, *, is_multimodal=False, token_type_ids=None
+    ):
+        input_len = len(input_ids) if input_ids is not None else 0
+        is_bidir = isinstance(obj, GenerateReqInput) and (
+            obj.bidir_prefix_len not in (None, -1)
+        )
+        error_msg = get_input_length_error(
+            input_len=input_len,
+            max_req_input_len=self.max_req_input_len,
+            is_multimodal=is_multimodal,
+            is_bidir=is_bidir,
+        )
+        if error_msg is not None:
+            if is_multimodal or is_bidir or not self.allow_auto_truncate:
+                raise ValueError(error_msg)
+            logger.warning(
+                f"The input ({input_len} tokens) is longer than the maximum "
+                f"allowed length ({self.max_req_input_len} tokens on this "
+                "server). Truncating the input."
+            )
+            truncated = truncate_input_ids(
+                input_ids,
+                max_len=self.max_req_input_len,
+                preserve_last_token_id=self._embedding_preserve_last_token_id,
+            )
+            if token_type_ids is not None:
+                # The model adds one type embedding per token. The last slot
+                # holds the trailing separator, so it takes that token's type id.
+                last_type_id = token_type_ids[-1]
+                del token_type_ids[len(truncated) :]
+                preserved_id = self._embedding_preserve_last_token_id
+                if truncated and input_ids[-1] == preserved_id:
+                    token_type_ids[-1] = last_type_id
+            input_ids[:] = truncated
+
+        input_token_num = len(input_ids) if input_ids is not None else 0
+        input_token_num += self.num_reserved_tokens
+        max_new_tokens = obj.sampling_params.get("max_new_tokens")
+        context_max_new_tokens = self.max_req_len - input_token_num
+        if (
+            self.validate_total_tokens
+            and max_new_tokens is not None
+            and max_new_tokens > context_max_new_tokens
+        ):
+            if self.allow_auto_truncate:
+                logger.warning(
+                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
+                    f"exceeds the model's context length ({self.max_req_len} tokens "
+                    "on this server). Truncating max_new_tokens."
+                )
+                obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
+            else:
+                total_tokens = max_new_tokens + input_token_num
+                error_msg = (
+                    "Requested token count exceeds the model's maximum context length. "
+                    f"{get_context_length_sentence(self.max_req_len)} "
+                    f"You requested a total of {total_tokens} "
+                    f"tokens: {input_token_num} tokens from the input messages and "
+                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
+                    f"of tokens in the input messages or the completion to fit within the limit."
+                )
+                raise ValueError(error_msg)
+
     def _validate_one_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -2101,66 +2179,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "Nemotron Decision supports single-token reads only; "
                     "use /v1/systemone or max_new_tokens <= 1."
                 )
-        input_len = len(input_ids) if input_ids is not None else 0
-        is_bidir = isinstance(obj, GenerateReqInput) and (
-            obj.bidir_prefix_len not in (None, -1)
+        self._validate_token_budget(
+            obj, input_ids, is_multimodal=is_multimodal, token_type_ids=token_type_ids
         )
-        error_msg = get_input_length_error(
-            input_len=input_len,
-            max_req_input_len=self.max_req_input_len,
-            is_multimodal=is_multimodal,
-            is_bidir=is_bidir,
-        )
-        if error_msg is not None:
-            if is_multimodal or is_bidir or not self.allow_auto_truncate:
-                raise ValueError(error_msg)
-            logger.warning(
-                f"The input ({input_len} tokens) is longer than the maximum "
-                f"allowed length ({self.max_req_input_len} tokens on this "
-                "server). Truncating the input."
-            )
-            truncated = truncate_input_ids(
-                input_ids,
-                max_len=self.max_req_input_len,
-                preserve_last_token_id=self._embedding_preserve_last_token_id,
-            )
-            if token_type_ids is not None:
-                # The model adds one type embedding per token. The last slot
-                # holds the trailing separator, so it takes that token's type id.
-                last_type_id = token_type_ids[-1]
-                del token_type_ids[len(truncated) :]
-                preserved_id = self._embedding_preserve_last_token_id
-                if truncated and input_ids[-1] == preserved_id:
-                    token_type_ids[-1] = last_type_id
-            input_ids[:] = truncated
-
-        input_token_num = len(input_ids) if input_ids is not None else 0
-        input_token_num += self.num_reserved_tokens
-        max_new_tokens = obj.sampling_params.get("max_new_tokens")
-        context_max_new_tokens = self.max_req_len - input_token_num
-        if (
-            self.validate_total_tokens
-            and max_new_tokens is not None
-            and max_new_tokens > context_max_new_tokens
-        ):
-            if self.allow_auto_truncate:
-                logger.warning(
-                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
-                    f"exceeds the model's context length ({self.max_req_len} tokens "
-                    "on this server). Truncating max_new_tokens."
-                )
-                obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
-            else:
-                total_tokens = max_new_tokens + input_token_num
-                error_msg = (
-                    "Requested token count exceeds the model's maximum context length. "
-                    f"{get_context_length_sentence(self.max_req_len)} "
-                    f"You requested a total of {total_tokens} "
-                    f"tokens: {input_token_num} tokens from the input messages and "
-                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
-                    f"of tokens in the input messages or the completion to fit within the limit."
-                )
-                raise ValueError(error_msg)
 
         # Validate embedding requests
         if isinstance(obj, EmbeddingReqInput) and self.is_generation:
@@ -3916,6 +3937,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Create and start the handle_loop task
         loop = get_or_create_event_loop()
+        loop.set_exception_handler(log_async_exception)
         self.asyncio_tasks.add(
             loop.create_task(print_exception_wrapper(self.handle_loop))
         )
@@ -4837,12 +4859,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def dump_requests_before_crash(
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())
     ):
-        should_dump_pyspy = envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.get()
         should_dump_cuda_coredump = (
             envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.get() and current_platform.is_cuda()
         )
-        should_dump_diagnostics = should_dump_pyspy or should_dump_cuda_coredump
-        if not self.crash_dump_folder and not should_dump_diagnostics:
+        if not self.crash_dump_folder and not should_dump_cuda_coredump:
             return
 
         if self.crash_dump_performed:
@@ -4903,32 +4923,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"Dumped {len(self.crash_dump_request_list)} finished and {len(unfinished_requests)} unfinished requests before crash to {filename}"
                 )
 
-        # Dump pyspy and cuda coredump
-        if should_dump_diagnostics:
+        # Trigger the explicitly enabled CUDA coredump
+        if should_dump_cuda_coredump:
             logger.info(
                 "Sleeping 5 seconds before crash diagnostics to let GPU activity settle."
             )
             time.sleep(5)
 
-            scheduler_procs = collect_scheduler_processes()
-            if scheduler_procs:
-                if should_dump_pyspy:
-                    pyspy_dump_schedulers(scheduler_only=True)
-
-                if should_dump_cuda_coredump:
-                    trigger_cuda_user_coredump(scheduler_only=True)
-                    cuda_coredump_wait_secs = (
-                        envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.get()
+            if collect_scheduler_processes():
+                trigger_cuda_user_coredump(scheduler_only=True)
+                cuda_coredump_wait_secs = (
+                    envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.get()
+                )
+                if cuda_coredump_wait_secs > 0:
+                    logger.info(
+                        "Waiting %.1f seconds for CUDA coredumps before exiting.",
+                        cuda_coredump_wait_secs,
                     )
-                    if cuda_coredump_wait_secs > 0:
-                        logger.info(
-                            "Waiting %.1f seconds for CUDA coredumps before exiting.",
-                            cuda_coredump_wait_secs,
-                        )
-                        time.sleep(cuda_coredump_wait_secs)
+                    time.sleep(cuda_coredump_wait_secs)
             else:
                 logger.error(
-                    "No live scheduler processes found; skipping py-spy and CUDA coredump."
+                    "No live scheduler processes found; skipping CUDA coredump."
                 )
 
     async def sigterm_watchdog(self):
@@ -4939,7 +4954,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         forced = False
         while True:
             remain_num_req = len(self.rid_to_state)
-            remaining_rids = list(self.rid_to_state.keys())
 
             if self.server_status == ServerStatus.UnHealthy:
                 # if health check failed, we should exit immediately
@@ -4961,7 +4975,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 break
 
             logger.info(
-                f"Gracefully exiting... Remaining number of requests {remain_num_req}. Remaining requests {remaining_rids=}."
+                "Gracefully exiting... Remaining number of requests %d", remain_num_req
             )
             if remain_num_req > 0:
                 await asyncio.sleep(5)
@@ -5461,7 +5475,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"LoRA adapter {lora_path} was loaded from tensors and is no "
                     "longer loaded; load it from tensors again before using it."
                 )
-            logger.info(f"Reloading evicted adapter: {lora_path}")
+            logger.info("Reloading evicted adapter")
             load_result = await self.load_lora_adapter(
                 LoadLoRAAdapterReqInput(
                     lora_name=new_lora_ref.lora_name,

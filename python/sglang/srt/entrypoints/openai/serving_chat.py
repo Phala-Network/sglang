@@ -1033,7 +1033,9 @@ class OpenAIServingChat(OpenAIServingBase):
 
     def _should_return_output_ids(self, request: ChatCompletionRequest) -> bool:
         """Whether sampled output token ids should be returned via sglext."""
-        return request.return_output_ids_in_sglext or get_serving().return_output_ids
+        return not request.reasoning_exclude and (
+            request.return_output_ids_in_sglext or get_serving().return_output_ids
+        )
 
     def _continuous_usage_cached_details(
         self, content: dict[str, Any]
@@ -1148,6 +1150,8 @@ class OpenAIServingChat(OpenAIServingBase):
         inline_think_splitters: dict[int, _InlineThinkSplitter | None] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Generate SSE chunks for streaming content."""
+        if request.reasoning_exclude:
+            choice_logprobs = None
         encoding_output = self._encoding_output()
         if encoding_output is not None:
             usage = None
@@ -1196,9 +1200,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 request,
                 finish_reason_type,
             )
-            if reasoning_text and request.reasoning_exclude:
-                remaining_logprobs = None
-            elif reasoning_text:
+            if reasoning_text and not request.reasoning_exclude:
                 usage = None
                 if continuous_usage_stats:
                     usage = UsageProcessor.calculate_token_usage(
@@ -1725,7 +1727,11 @@ class OpenAIServingChat(OpenAIServingBase):
             if raw_request.headers.get("x-sglext-return-input-ids") == "1":
                 request.return_input_ids_in_sglext = True
 
-        if raw_request is not None and not request.return_output_ids_in_sglext:
+        if (
+            raw_request is not None
+            and not request.reasoning_exclude
+            and not request.return_output_ids_in_sglext
+        ):
             if raw_request.headers.get("x-sglext-return-output-ids") == "1":
                 request.return_output_ids_in_sglext = True
 
@@ -3147,7 +3153,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 ):
                     final_finish_reason = "tool_calls"
 
-                matched_stop = finish_reason_data.get("matched")
+                matched_stop = (
+                    None
+                    if request.reasoning_exclude
+                    else finish_reason_data.get("matched")
+                )
                 yield build_sse_content(
                     omit_null_reasoning=wire.omit_null_delta,
                     chunk_id=wire.response_id(content["meta_info"]["id"]),
@@ -3808,7 +3818,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 ),
                 matched_stop=(
                     finish_reason["matched"]
-                    if finish_reason and "matched" in finish_reason
+                    if not request.reasoning_exclude
+                    and finish_reason
+                    and "matched" in finish_reason
                     else None
                 ),
                 hidden_states=hidden_states,

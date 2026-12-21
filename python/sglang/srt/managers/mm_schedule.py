@@ -231,8 +231,7 @@ def _discard_mismatched_cached_embedding(
     """Log and remove a cache entry that cannot serve the current item."""
     logger.warning(
         "Discarding cached multimodal embedding due to a token-count mismatch: "
-        "cache_key=%s, expected_tokens=%d, cached_tokens=%d. Recomputing embedding.",
-        cache_key,
+        "expected_tokens=%d, cached_tokens=%d. Recomputing embedding.",
         expected_token_count,
         cached_token_count,
     )

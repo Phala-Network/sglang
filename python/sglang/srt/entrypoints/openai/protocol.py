@@ -924,6 +924,42 @@ class ToolChoice(BaseModel):
     type: Literal["function"] = Field(default="function", examples=["function"])
 
 
+class AllowedToolChoiceFunction(BaseModel):
+    """A function reference inside an allowed-tools choice."""
+
+    name: str = Field(min_length=1)
+
+
+class AllowedToolChoiceTool(BaseModel):
+    """A typed tool reference inside an allowed-tools choice."""
+
+    type: Literal["function"] = Field(default="function", examples=["function"])
+    function: AllowedToolChoiceFunction
+
+
+class AllowedToolsConfig(BaseModel):
+    """The mode and subset selected by an allowed-tools choice."""
+
+    mode: Literal["auto", "required"]
+    tools: List[AllowedToolChoiceTool] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_unique_tool_names(self) -> AllowedToolsConfig:
+        names = [tool.function.name for tool in self.tools]
+        if len(names) != len(set(names)):
+            raise ValueError("allowed_tools contains duplicate function names")
+        return self
+
+
+class AllowedToolsChoice(BaseModel):
+    """Restrict auto or required tool choice to a named subset."""
+
+    type: Literal["allowed_tools"] = Field(
+        default="allowed_tools", examples=["allowed_tools"]
+    )
+    allowed_tools: AllowedToolsConfig
+
+
 # OpenAI-spec string tiers for reasoning effort (current Responses/Chat API):
 # none/minimal/low/medium/high/xhigh/max, plus DeepSeek's ultra. Used as-is by
 # /v1/responses.
@@ -1055,9 +1091,9 @@ class ChatCompletionRequest(PDRoutingFields):
     _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
     # Whether prompt construction left generation inside an open <think> block.
     _inline_reasoning_open: Optional[bool] = PrivateAttr(default=None)
-    tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = Field(
-        default="auto", examples=["none"]
-    )  # noqa
+    tool_choice: Union[
+        ToolChoice, AllowedToolsChoice, Literal["auto", "required", "none"]
+    ] = Field(default="auto", examples=["none"])  # noqa
     # Whether the client sent tool_choice, as opposed to the default filled in
     # by set_tool_choice_default.
     _tool_choice_explicit: bool = PrivateAttr(default=False)
@@ -1102,7 +1138,7 @@ class ChatCompletionRequest(PDRoutingFields):
     include_reasoning: Optional[StrictBool] = Field(
         default=None,
         description="Return reasoning content. False hides it without disabling thinking. "
-        "An explicit reasoning.exclude overrides this visibility setting.",
+        "Either exclusion option suppresses reasoning and per-token diagnostics.",
     )
     reasoning_exclude: bool = Field(default=False, exclude=True, repr=False)
     thinking: Optional[Any] = Field(
@@ -1210,7 +1246,34 @@ class ChatCompletionRequest(PDRoutingFields):
         request = handler(values)
         request._tool_choice_explicit = explicit
         request._message_tools_indices = message_tools_indices
+        if isinstance(choice := request.tool_choice, AllowedToolsChoice):
+            request._apply_allowed_tools(choice.allowed_tools)
         return request
+
+    def _apply_allowed_tools(self, choice: AllowedToolsConfig) -> None:
+        allowed = {tool.function.name for tool in choice.tools}
+        present = {tool.function.name for tool in self.tools or ()}
+        for message in self.messages:
+            if isinstance(
+                message, ChatCompletionMessageGenericParam
+            ) and message.role in (
+                "root",
+                "system",
+                "developer",
+            ):
+                present.update(tool.function.name for tool in message.tools or ())
+        if allowed - present:
+            raise ValueError("allowed_tools must refer to declared function names")
+
+        if self.tools is not None:
+            self.tools = [tool for tool in self.tools if tool.function.name in allowed]
+        for index, message in enumerate(self.messages):
+            if isinstance(message, ChatCompletionMessageGenericParam) and message.tools:
+                tools = [
+                    tool for tool in message.tools if tool.function.name in allowed
+                ]
+                self.messages[index] = message.model_copy(update={"tools": tools})
+        self.tool_choice = choice.mode
 
     @field_validator("reasoning_effort", mode="before")
     @classmethod
@@ -1242,7 +1305,7 @@ class ChatCompletionRequest(PDRoutingFields):
             if "exclude" in r:
                 if not isinstance(r["exclude"], bool):
                     raise ValueError("reasoning.exclude must be a boolean")
-                values["reasoning_exclude"] = r["exclude"]
+                values["reasoning_exclude"] |= r["exclude"]
             effort = r.get("effort")
             if effort is None:
                 effort = r.get("reasoning_effort")
@@ -1298,6 +1361,20 @@ class ChatCompletionRequest(PDRoutingFields):
 
         request = handler(values)
         request._enable_thinking_from_effort = enable_thinking_from_effort
+        if request.reasoning_exclude:
+            # Parser deltas and token boundaries need not coincide. Keep usage
+            # accounting, but never expose a per-token side channel on this turn.
+            request.logprobs = False
+            request.top_logprobs = None
+            request.return_token_ids = False
+            request.return_output_ids_in_sglext = False
+            request.return_meta_info = False
+            request.return_flat_raw_output_top_logprobs = False
+            request.return_sampling_mask = False
+            request.return_flat_raw_sampling_mask = False
+            request.return_hidden_states = False
+            request.return_routed_experts = False
+            request.return_spec_tokens_details = False
         return request
 
     @model_validator(mode="before")
@@ -1970,9 +2047,9 @@ class TokenizeRequest(BaseModel):
     prompt: Optional[Union[str, List[str]]] = None
     messages: Optional[List[ChatCompletionMessageParam]] = None
     tools: Optional[List[Tool]] = Field(default=None, examples=[None])
-    tool_choice: Optional[Union[ToolChoice, Literal["auto", "required", "none"]]] = (
-        Field(default=None, examples=["auto"])
-    )
+    tool_choice: Optional[
+        Union[ToolChoice, AllowedToolsChoice, Literal["auto", "required", "none"]]
+    ] = Field(default=None, examples=["auto"])
     reasoning_effort: ReasoningEffortType = None
     continue_final_message: bool = False
     chat_template_kwargs: Optional[Dict] = None

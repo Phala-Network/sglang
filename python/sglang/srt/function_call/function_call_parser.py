@@ -70,6 +70,7 @@ from sglang.srt.function_call.utils import (
 from sglang.srt.function_call.xing4_0_detector import Xing4_0Detector
 from sglang.srt.function_call.zyphra_xml_detector import ZyphraXmlDetector
 from sglang.srt.parser.response_template import ResponseTemplateToolDetector
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 logger = logging.getLogger(__name__)
 
@@ -499,5 +500,9 @@ class FunctionCallParser:
                 )
                 return ("json_schema", json_schema)
         except Exception as e:
-            logger.error(f"Error getting structure constraint: {e}")
+            logger.error(
+                "Error getting structure constraint (%s)", safe_exception_type(e)
+            )
+            if isinstance(self.detector, KimiK3Detector):
+                raise ValueError("Invalid Kimi tool schema or tool choice") from None
             return None

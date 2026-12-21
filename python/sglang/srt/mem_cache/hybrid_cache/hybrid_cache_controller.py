@@ -348,10 +348,7 @@ def _build_kv_event_metadata(operation: PrefetchOperation, hit_pages: int) -> No
         )
     except Exception:
         # Advertising is optional: the hit still restores, unadvertised.
-        logger.exception(
-            "HiCache KV event identity build failed for request %s",
-            operation.request_id,
-        )
+        logger.error("HiCache KV event identity build failed")
 
 
 def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
@@ -1577,7 +1574,7 @@ class HybridCacheController(BaseHiCacheController):
                 return False
             thread = self.pp_prefetch_command_thread
             if thread is not None and not thread.is_alive():
-                raise RuntimeError(f"PP HiCache ticket thread exited: req={rid}")
+                raise RuntimeError("PP HiCache ticket thread exited")
             return state.ready_event.is_set()
 
     def take_ready_pp_prefetch(self, rid: str) -> Optional[PPPrefetchState]:
@@ -1700,9 +1697,7 @@ class HybridCacheController(BaseHiCacheController):
                         ):
                             storage_hit_count = 0
                 except Exception:
-                    logger.exception(
-                        "PP HiCache query or allocation failed for req=%s.", rid
-                    )
+                    logger.error("PP HiCache query or allocation failed.")
                     operation.query_pool_hit_pages = {}
                     hash_value, storage_hit_count = [], 0
 
@@ -1730,7 +1725,7 @@ class HybridCacheController(BaseHiCacheController):
                     self._resolve_sidecar_kv_derived_pool_transfers(operation)
                 self.prefetch_buffer.put(operation)
             except Exception:
-                logger.exception("PP HiCache ticket processing failed.")
+                logger.error("PP HiCache ticket processing failed.")
                 # Query/allocation failures already follow the agreed ACK path.
                 # An unexpected failure cannot safely continue the collectives.
                 return
@@ -1887,7 +1882,7 @@ class HybridCacheController(BaseHiCacheController):
                 extra_info=self._storage_read_extra_info(operation),
             )
         except Exception:
-            logger.warning("HiCache storage lease query failed", exc_info=True)
+            logger.warning("HiCache storage lease query failed")
 
     def _move_pool_indices(
         self, host_pool, host_indices, device_indices, *, write_back_jit: bool
@@ -2069,10 +2064,7 @@ class HybridCacheController(BaseHiCacheController):
                     )
                 pool_hits = count_pool_hits(results)
             except Exception:
-                logger.exception(
-                    "HiCache sidecar prefetch failed for request %s",
-                    operation.request_id,
-                )
+                logger.error("HiCache sidecar prefetch failed")
         # Emit PrefetchAck to prefetch_sync_queue, even the operation has been canceled by the
         # scheduler thread.  The prefetch sync thread expects the same number of PrefetchAck objects
         # to perform all_reduce.

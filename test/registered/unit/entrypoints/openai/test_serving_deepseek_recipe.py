@@ -169,6 +169,126 @@ class TestHandlerRequestSemantics(CustomTestCase):
                         len(reasoning_ids),
                     )
 
+    def test_hidden_reasoning_auxiliary_channels(self):
+        from starlette.requests import Request
+
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        sentinel = "private-reasoning-z9c413"
+        top = "private-candidate-z9c414"
+        secret_ids = self.tokenizer.encode(sentinel, add_special_tokens=False)
+        raw = sentinel + "</think>Visible"
+        ids = self.tokenizer.encode(raw, add_special_tokens=False) + [
+            self._token("<｜end▁of▁sentence｜>")
+        ]
+        meta = dict(
+            id="chat",
+            weight_version="default",
+            prompt_tokens=3,
+            reasoning_tokens=len(secret_ids),
+            completion_tokens=len(ids),
+            finish_reason={"type": "stop", "matched": ids[-1]},
+            output_token_logprobs=[(-0.2, secret_ids[0], sentinel)],
+            output_token_logprobs_length=1,
+            output_top_logprobs=[[(-0.3, secret_ids[0], top)]],
+            hidden_states=[list(sentinel.encode())],
+            routed_experts=sentinel,
+        )
+        result = {"text": raw, "output_ids": ids, "meta_info": meta}
+        headers = Request(
+            {
+                "type": "http",
+                "headers": [
+                    (b"x-sglext-return-output-ids", b"1"),
+                    (b"x-sglext-ids-framed", b"1"),
+                ],
+            }
+        )
+
+        async def engine(*args):
+            # Split inside reasoning, then finish reasoning and answer together.
+            yield {
+                "text": "",
+                "output_ids": ids[:1],
+                "meta_info": {**meta, "completion_tokens": 1, "finish_reason": None},
+            }
+            yield result
+
+        chat = _serving(
+            self,
+            self.tokenizer,
+            engine=engine,
+            return_output_ids=True,
+            default_chat_template_kwargs={"thinking": True},
+        )
+
+        async def stream(adapted, req):
+            return [
+                chunk
+                async for chunk in chat._generate_chat_stream(adapted, req, headers)
+            ]
+
+        for visibility in (
+            {"include_reasoning": False},
+            {"reasoning": {"exclude": True}},
+        ):
+            for streaming in (False, True):
+                req = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    model="dummy",
+                    logprobs=True,
+                    top_logprobs=1,
+                    return_token_ids=True,
+                    return_output_ids_in_sglext=True,
+                    return_meta_info=True,
+                    return_flat_raw_output_top_logprobs=True,
+                    return_hidden_states=True,
+                    return_routed_experts=True,
+                    stream=streaming,
+                    stream_options={"include_usage": True} if streaming else None,
+                    **visibility,
+                )
+                adapted, req = chat._convert_to_internal_request(req, headers)
+                self.assertFalse(adapted.return_logprob)
+                if streaming:
+                    chunks = asyncio.run(stream(adapted, req))
+                    self.assertNotIn("event: sglext_ids", "".join(chunks))
+                    frames = [
+                        json.loads(c[6:]) for c in chunks if c.startswith("data: {")
+                    ]
+                else:
+                    frames = [
+                        chat._build_chat_response(req, [result], created=0).model_dump(
+                            exclude_none=True
+                        )
+                    ]
+                wire = json.dumps(frames)
+                self.assertIn("Visible", wire)
+                for leak in (
+                    sentinel,
+                    top,
+                    json.dumps(list(sentinel.encode())),
+                    json.dumps(ids),
+                ):
+                    self.assertNotIn(leak, wire)
+                for frame in frames:
+                    self.assertFalse((frame.get("sglext") or {}).get("output_ids"))
+                    for choice in frame["choices"]:
+                        for field in (
+                            "logprobs",
+                            "response_token_ids",
+                            "matched_stop",
+                            "meta_info",
+                            "hidden_states",
+                        ):
+                            self.assertIsNone(choice.get(field))
+                usage = next(f["usage"] for f in reversed(frames) if f.get("usage"))
+                self.assertEqual(usage["completion_tokens"], len(ids))
+                self.assertEqual(
+                    usage["completion_tokens_details"]["reasoning_tokens"],
+                    len(secret_ids),
+                )
+
     def test_hidden_reasoning_requires_separate_reasoning(self):
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 

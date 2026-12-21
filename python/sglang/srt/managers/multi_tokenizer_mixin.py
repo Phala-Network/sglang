@@ -450,7 +450,10 @@ class MultiTokenizerRouter:
             get_parallel().num_dp_ranks,
             num_rows=2 * get_serving().tokenizer_worker_num,
         )
+        from sglang.srt.utils.framework_log_privacy import log_async_exception
+
         self._loop = asyncio.new_event_loop()
+        self._loop.set_exception_handler(log_async_exception)
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
         self._task = asyncio.run_coroutine_threadsafe(

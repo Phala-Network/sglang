@@ -55,23 +55,69 @@ done
 vendor_ld_path=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$base" | sed -n 's/^LD_LIBRARY_PATH=//p')
 cpu_env=(-e SGLANG_RUST_BUILD_MODE=never -e "LD_LIBRARY_PATH=/usr/local/cuda/compat${vendor_ld_path:+:$vendor_ld_path}")
 git show "$rev:$recipe/check_ds1214.py" > "$tmp/check_ds1214.py"
-for args in 8192 "8192 bounded" 32768 0; do
-  read -r ceiling replay <<< "$args"
-  enabled=1 drop=auto threads=4
-  if (( ceiling == 0 )); then
-    enabled=0 drop=always threads=1
-  fi
-  "${run[@]}" "${cpu_env[@]}" -e SGLANG_HICACHE_CUDA_HOST_ALLOC=1 \
+# Capture both file descriptors of the isolated interpreter, including C++ warnings.
+if ! "${run[@]}" "${cpu_env[@]}" -i --entrypoint python "$image" - >"$tmp/native.log" 2>&1 <<'PYTHON'
+import importlib.util
+import json
+import xgrammar as xgr
+
+marker = "private_native_f98cc5"
+compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(list("abc" + marker), stop_token_ids=[2]))
+for regex in ("^a$|^b$", "^a$|^b$" + marker):
+    compiler.compile_regex(regex)
+regex = "a(?=" + marker + ")"
+try:
+    compiler.compile_regex(regex)
+except RuntimeError:
+    pass
+schema = json.dumps({"type": "string", "$ref": "https://example.invalid/" + marker})
+try:
+    compiler.compile_json_schema(schema)
+except (ValueError, RuntimeError):
+    pass
+if importlib.util.find_spec("llguidance"):
+    from llguidance import LLMatcher, grammar_from
+    grammar_from("regex", regex)
+    try:
+        LLMatcher.grammar_from_json_schema(schema)
+    except (ValueError, RuntimeError):
+        pass
+if importlib.util.find_spec("outlines_core"):
+    from outlines_core.fsm.json_schema import build_regex_from_schema
+    build_regex_from_schema(json.dumps({"type": "string", "pattern": regex}))
+PYTHON
+then
+  echo "Native grammar privacy probe failed" >&2
+  exit 1
+fi
+test ! -s "$tmp/native.log" || { echo "Unexpected native grammar diagnostics" >&2; exit 1; }
+for profile in normal-8k all-off off-lora_v2 off-async_readback bounded-replay; do
+  switches=(--env-file "$recipe/ds-canary.env")
+  case "$profile" in
+    all-off) switches=(--env-file "$recipe/ds-fallback.env") ;;
+    off-lora_v2) switches+=(-e SGLANG_ENABLE_LORA_DUAL_GRAPH=0) ;;
+    off-async_readback) switches+=(-e SGLANG_DSPARK_ENABLE_ASYNC_D2H=0) ;;
+  esac
+  "${run[@]}" "${cpu_env[@]}" \
     -e SGLANG_MAX_NEW_TOKENS_LIMIT=262144 -e SGLANG_NUMA_BIND_V2=0 -e SGLANG_AUTO_NUMA_BIND=0 -e SGLANG_JIT_DEEPGEMM_FAST_WARMUP=true \
-    -e SGLANG_ENABLE_SM103_MHC_MIX="$enabled" -e SGLANG_OPT_USE_EARLY_PDL_MHC_POST="$enabled" \
-    -e SGLANG_ENABLE_LORA_DUAL_GRAPH="$enabled" -e SGLANG_DSPARK_ENABLE_ASYNC_D2H="$enabled" \
-    -e SGLANG_ENABLE_RANK_CONSENSUS_CHECKER="$enabled" -e SGLANG_ENGRAM_DROP_PAGE_CACHE="$drop" \
-    -e SGLANG_ENGRAM_PREFAULT_THREADS="$threads" -v "$tmp/base:$snapshot:ro" -v "$tmp/unc:$adapter:ro" \
-    -i --entrypoint python "$image" - "$snapshot" "$adapter" "$ceiling" ${replay:+"$replay"} < "$tmp/check_ds1214.py" | tee -a "$summary"
+    "${switches[@]}" -v "$tmp/base:$snapshot:ro" -v "$tmp/unc:$adapter:ro" \
+    -i --entrypoint python "$image" - "$snapshot" "$adapter" "$profile" < "$tmp/check_ds1214.py" | tee -a "$summary"
 done
 # Mount only Git-exported tests. Runtime imports must come from the image.
 unit=test/registered/unit
 ds_tests=(
+    entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_allowed_tools_restricts_choices
+    entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_hidden_reasoning_auxiliary_channels
+    function_call/test_normalize_json_schema_types.py::TestNormalizeJsonSchemaTypes
+    managers/test_tokenizer_manager_rid_cleanup.py::TestGenerateRequestCleanupOnDispatchFailure::test_batch_close_releases_inner_generator
+    managers/test_tokenizer_manager_rid_cleanup.py::TestGenerateRequestCleanupOnDispatchFailure::test_context_check_precedes_media
+    observability/test_crash_dump.py::TestTokenizerManagerCrashDump::test_cuda_coredump_only_runs_on_cuda
+    observability/test_crash_dump.py::TestCrashDumpTriggers::test_watchdog_timeout_dumps_before_sigquit
+    managers/test_tokenizer_manager_rid_cleanup.py::TestRequestLogPrivacy
+    managers/test_deferred_output.py
+    managers/test_incremental_detokenize.py
+    managers/test_mm_cache_namespace.py
+    managers/scheduler_components/test_request_retirer.py::TestTakeOutWithoutRelease
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_stream_upstream_error_envelope_is_forwarded
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_stream_pre_first_chunk_value_error_emits_envelope
     entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_native_tool_debug_excludes_output

@@ -124,7 +124,7 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
     def test_cuda_coredump_only_runs_on_cuda(self):
         for is_cuda, enable_pyspy, expected_waits in (
             (False, False, []),
-            (False, True, [5]),
+            (False, True, []),
             (True, False, [5, 60]),
         ):
             tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
@@ -142,12 +142,10 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
                 patch.object(
                     tokenizer_module, "trigger_cuda_user_coredump"
                 ) as coredump,
-                patch.object(tokenizer_module, "pyspy_dump_schedulers") as pyspy,
                 patch.object(tokenizer_module.time, "sleep") as sleep,
             ):
                 TokenizerManager.dump_requests_before_crash(tm)
                 self.assertEqual(coredump.call_count, int(is_cuda))
-                self.assertEqual(pyspy.call_count, int(enable_pyspy))
                 self.assertEqual(
                     [call.args[0] for call in sleep.call_args_list], expected_waits
                 )
@@ -482,7 +480,6 @@ class TestCrashDumpTriggers(CustomTestCase):
         )
         active = [True]
         with (
-            patch("sglang.srt.utils.watchdog.pyspy_dump_schedulers"),
             patch("sglang.srt.utils.watchdog.psutil.Process") as process,
             patch("sglang.srt.utils.watchdog.time.sleep", lambda s: real_sleep(0.001)),
         ):

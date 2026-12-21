@@ -138,6 +138,7 @@ def check_kimi(base, draft, adapter):
         args.resolve_once()
         args.check_server_args()
         cfg = resolving_view(args)
+        assert not cfg.enable_request_time_stats_logging
         assert cfg.device == "cuda" and cfg.tp_size == 8 and cfg.dcp_size == 1
         assert cfg.context_length == 1048576 and cfg.max_running_requests == 16
         assert cfg.schedule_policy == "shortest-prefill-first"
@@ -161,6 +162,7 @@ def check_kimi(base, draft, adapter):
         assert not envs.SGLANG_K3_AR_FUSION.get()
         assert envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
         assert envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
+        assert not envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get()
         assert cfg.speculative_algorithm == "DFLASH"
         assert cfg.speculative_dflash_block_size == 4
         assert cfg.speculative_draft_attention_backend == "cutedsl_mla"
@@ -177,6 +179,7 @@ def check_kimi(base, draft, adapter):
 if __name__ == "__main__":
     # Apply before SGLang imports so import-time environment reads match startup.
     os.environ.update(
+        SGLANG_ENABLE_DFLASH_DRAFT_KV_RING="0",
         SGLANG_NUMA_BIND_V2="0",
         SGLANG_AUTO_NUMA_BIND="0",
         SGLANG_K3_AR_FUSION="0",

@@ -20,6 +20,7 @@ from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability, get_serving
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
@@ -196,14 +197,14 @@ class OpenAIServingBase(ABC):
                 status_code=400,
             )
         except DS32EncodingError as e:
-            logger.info(f"DS32EncodingError: {e}")
+            logger.info("DS32EncodingError")
             return self.create_error_response(
-                message=str(e),
+                message="Invalid message encoding",
                 err_type="BadRequest",
                 status_code=400,
             )
         except Exception as e:
-            logger.error("OpenAI request failed (type=%s)", type(e).__name__)
+            logger.error("OpenAI request failed (type=%s)", safe_exception_type(e))
             return self.create_error_response(
                 message="Internal server error",
                 err_type="InternalServerError",
@@ -316,7 +317,7 @@ class OpenAIServingBase(ABC):
                 else None
             )
         except json.JSONDecodeError as e:
-            logger.exception(f"Error in request: {e}")
+            logger.warning("Invalid custom labels (%s)", safe_exception_type(e))
             raw_labels = None
 
         if isinstance(raw_labels, dict):

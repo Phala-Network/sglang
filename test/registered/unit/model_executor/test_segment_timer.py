@@ -1,3 +1,4 @@
+import json
 import logging
 import unittest
 from types import SimpleNamespace
@@ -78,7 +79,7 @@ class TestSegmentTimer(CustomTestCase):
 
     def test_pass_is_logged_by_name_only_after_the_device_finished(self):
         device = FakeDevice()
-        timer = SegmentTimer(new_event=device.new_event)
+        timer = SegmentTimer(new_event=device.new_event, rank=1)
         graph = _graph()
         with self.assertNoLogs(LOGGER, level=logging.INFO):
             self._run_pass(timer, graph)
@@ -86,8 +87,24 @@ class TestSegmentTimer(CustomTestCase):
         device.done = True
         with self.assertLogs(LOGGER, level=logging.INFO) as logs:
             timer.begin()
-        self.assertEqual(len(logs.output), 2)
-        for line in logs.output:
+        self.assertEqual(len(logs.output), 4)
+        for line in logs.output[1::2]:
+            timed = json.loads(line.split("Prefill graph marks: ", 1)[1])
+            self.assertEqual((timed["rank"], timed["bucket"]), (1, 512))
+            # Device times run from the first mark, not from the previous one.
+            self.assertEqual(
+                [(name, device) for name, _, device in timed["marks"]],
+                [
+                    ("segment", 1.0),
+                    ("plain_break", 2.0),
+                    ("segment", 3.0),
+                    ("output_break", 4.0),
+                    ("segment", 5.0),
+                    ("plain_break", 6.0),
+                    ("segment", 7.0),
+                ],
+            )
+        for line in logs.output[::2]:
             self.assertIn("bucket=512", line)
             self.assertIn("device=7.00ms", line)
             self.assertRegex(line, r"segment x4 host=\S+ device=4\.00")
@@ -97,7 +114,7 @@ class TestSegmentTimer(CustomTestCase):
     def test_events_are_reused_and_stuck_passes_stay_bounded(self):
         device = FakeDevice()
         device.done = True
-        timer = SegmentTimer(new_event=device.new_event)
+        timer = SegmentTimer(new_event=device.new_event, rank=1)
         graph = _graph()
         for _ in range(5):
             self._run_pass(timer, graph)
@@ -110,7 +127,7 @@ class TestSegmentTimer(CustomTestCase):
     def test_an_aborted_pass_is_dropped(self):
         device = FakeDevice()
         device.done = True
-        timer = SegmentTimer(new_event=device.new_event)
+        timer = SegmentTimer(new_event=device.new_event, rank=1)
         timer.begin()
         timer.mark("load_batch")
         with self.assertNoLogs(LOGGER, level=logging.INFO):

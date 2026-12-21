@@ -80,3 +80,35 @@ Before expanding DeepSeek traffic, record the following for this digest.
   compare with fallback. Investigate any regression before continuing.
 - Run the [Kimi checks](kimi/README.md) on the single replica. Roll back to the
   approved r12/r13 image on failure. Keep metrics aggregate and prompts private.
+
+## Prefill graph timing
+
+One diagnostic server start separates launch cost, GPU idle time and rank waits in
+the breakable prefill graph. Use it on the usw27 bridge with no other traffic.
+
+1. Add `SGLANG_LOG_PREFILL_GRAPH_TIMING=1` to the fast-32k profile. At ceiling 8192
+   a 32768-token prompt runs eagerly and logs no pass. Repeat on normal-8k only for
+   the other cases. Keep request logging off.
+2. Inside the engine container, fetch the public prompt text named by `PROMPT_URL`
+   in `test/manual/perf/prefill_graph_timing.py` and run `send`, which checks its
+   SHA-256. It sends token windows of 1024, 8192 and 32768 tokens, cold and with a
+   cached prefix that leaves 512 or 768 fresh tokens, one at a time with one output
+   token. Three warmup rounds are dropped and 20 measured, interleaved.
+3. Collect the server log of every rank and `requests.jsonl`, then run `report`.
+   `--detail` lists each segment and break. Cold cases must show 0 cached tokens.
+4. Restart with the variable unset and run `send` again. The difference in time to
+   first token is the overhead of the timing.
+
+Unset the variable for speed comparisons. It adds one timed device event per segment
+and break, only to graph passes, so it biases a comparison with eager prefill.
+
+- Launch cost: host time of a segment that found the device idle. The confidential
+  computing share needs the same run on a machine with it off.
+- Idle time: exact to the marker latency for segments, an upper bound for breaks,
+  which hold several launches.
+- Rank wait: how much later the other rank started a segment. The spread of segment
+  ends between ranks bounds its error.
+
+The timing does not see eager passes, decode, work before the pass starts or after
+it ends, which kernel inside a segment or break is slow, or link time that both
+ranks spend equally in an all-reduce.

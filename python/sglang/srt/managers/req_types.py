@@ -149,6 +149,7 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     processor_fingerprint: Optional[str] = None
     # Caller routing label (routing metadata only; never part of identity).
     routing_label: Optional[str] = None
+    embedding_cache_salt: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.hash is not None and not 0 <= self.hash <= _MM_HASH_MASK:
@@ -203,6 +204,12 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     def cache_key(self) -> bytes:
         """The full identity, shared by embedding caching and batch dedup."""
         self.set_pad_value()
+        if self.embedding_cache_salt:
+            from sglang.srt.multimodal.cache.digest import structured_digest
+
+            return structured_digest(
+                ("embedding", self.embedding_cache_salt, self.identity)
+            )
         return self.identity
 
     def clear_identity(self) -> None:

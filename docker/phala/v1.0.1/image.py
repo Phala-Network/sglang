@@ -7,6 +7,7 @@ import math
 import os
 import re
 import subprocess
+import urllib.request
 from pathlib import Path
 
 UPSTREAM = "48602b700b00aab999a28a1925c8012bec4c604a"
@@ -18,6 +19,15 @@ RECIPE = "docker/phala/v1.0.1"
 HELPER = f"{RECIPE}/dsv41-models"
 ACCEPTANCE = f"{RECIPE}/kimi/acceptance.json"
 ROOT = "/sgl-workspace/sglang"
+XGRAMMAR_SOURCE = (
+    "https://files.pythonhosted.org/packages/3a/2f/"
+    "5bf8e8fa6619cff534932f79b0abc81a417d354bc5093252c1a6081d0a93/xgrammar-0.2.9.tar.gz"
+)
+XGRAMMAR_SOURCE_SHA = "87b466bca2475e29bb0323abc62c6c33cbcbcff47e5fb800a3e2099ac9620b90"
+XGRAMMAR_LIB = (
+    "/opt/sglang/lib/python3.12/site-packages/xgrammar/libxgrammar_bindings.so"
+)
+XGRAMMAR_SHA = "b8962be409934820a7e1f5244694f76ae04de0453c0183dcc5d6f5e684237eb7"
 CUDA_HEADERS = {
     "python/sglang/kernels/jit/csrc/deepseek_v4/c128_v2.cuh",
     "python/sglang/kernels/jit/csrc/deepseek_v4/c4_v2.cuh",
@@ -32,6 +42,7 @@ BUILD_FILES = {
         f"{RECIPE}/{p}"
         for p in (
             "image.py",
+            "build_xgrammar.sh",
             "README.md",
             "ds-canary.env",
             "ds-fallback.env",
@@ -120,7 +131,23 @@ def context(revision, tag, directory, files, caches):
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(data)
         out.chmod(0o644)
-    dockerfile = [f"FROM {BASE}", "RUN rm -rf " + " ".join(caches), "COPY rootfs/ /"]
+    with urllib.request.urlopen(XGRAMMAR_SOURCE, timeout=60) as response:
+        archive = response.read()
+    if hashlib.sha256(archive).hexdigest() != XGRAMMAR_SOURCE_SHA:
+        raise ValueError("Unexpected xgrammar source archive")
+    (directory / "xgrammar.tar.gz").write_bytes(archive)
+    (directory / "build_xgrammar.sh").write_bytes(
+        git("show", f"{revision}:{RECIPE}/build_xgrammar.sh")
+    )
+    dockerfile = [
+        f"FROM {BASE} AS grammar",
+        "COPY xgrammar.tar.gz build_xgrammar.sh /tmp/",
+        "RUN bash /tmp/build_xgrammar.sh",
+        f"FROM {BASE}",
+        "RUN rm -rf " + " ".join(caches),
+        f"COPY --from=grammar /tmp/xgrammar/python/xgrammar/libxgrammar_bindings.so {XGRAMMAR_LIB}",
+        "COPY rootfs/ /",
+    ]
     dockerfile.extend(
         f"LABEL {k}={json.dumps(v)}" for k, v in labels(revision, tag).items()
     )
@@ -131,7 +158,7 @@ def context(revision, tag, directory, files, caches):
 
 
 def installed_manifest(files):
-    return "".join(
+    return f"{XGRAMMAR_SHA}  {XGRAMMAR_LIB}\n" + "".join(
         f"{hashlib.sha256(data).hexdigest()}  {target}\n"
         for target, data in sorted(files.items())
     )
@@ -263,7 +290,7 @@ def verify(revision, tag, image, files, receipt=None):
                 "upstream_commit": UPSTREAM,
                 "local_image_id": result["Id"],
                 "labels": result["Config"]["Labels"],
-                "verified_installed_files": sorted(files),
+                "verified_installed_files": sorted([*files, XGRAMMAR_LIB]),
             },
             indent=2,
         )

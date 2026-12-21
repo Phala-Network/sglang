@@ -11,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, Dict, List, Optional
 
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
+
 logger = logging.getLogger(__name__)
 
 
@@ -157,10 +159,10 @@ class AsyncDynamicbatchTokenizer:
                     if not fut.done():
                         fut.set_result(res)
         except Exception as e:
-            logger.error(f"Error in dynamic batch processing: {e}")
+            logger.error("Dynamic tokenization failed (%s)", safe_exception_type(e))
             for fut in result_futures:
                 if not fut.done():
-                    fut.set_exception(e)
+                    fut.set_exception(ValueError("Tokenization failed"))
 
     def __del__(self):
         """Clean up background tasks."""

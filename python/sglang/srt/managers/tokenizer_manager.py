@@ -1821,6 +1821,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 if mm_inputs and mm_inputs.mm_items:
                     self.mm_processor.finalize_cache_identities(mm_inputs)
+                    if isinstance(obj, GenerateReqInput) and obj.cache_salt:
+                        for item in mm_inputs.mm_items:
+                            item.embedding_cache_salt = obj.cache_salt
                 if mm_inputs and isinstance(obj, GenerateReqInput):
                     attach_mm_routing_labels(
                         mm_inputs.mm_items, obj.mm_routing_labels_by_modality()

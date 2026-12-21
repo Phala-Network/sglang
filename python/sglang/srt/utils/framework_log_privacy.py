@@ -1,8 +1,10 @@
 """Privacy-safe framework diagnostics without changing request processing."""
 
+import asyncio
 import logging
 import sys
 import threading
+import warnings
 from copy import deepcopy
 
 _METHODS = frozenset(
@@ -68,6 +70,12 @@ def safe_exception_type(error):
     """Return only known exception names; messages and custom names are private."""
     name = type(error).__name__
     return name if name in _EXCEPTIONS else "Exception"
+
+
+def _show_warning(message, category, filename, lineno, file=None, line=None):
+    logging.getLogger(__name__).warning(
+        "Python warning (%s)", safe_exception_type(message)
+    )
 
 
 def _uncaught_exception(exc_type, exc, traceback):
@@ -244,6 +252,13 @@ class FrameworkPrivacyFilter(logging.Filter):
 
 
 def configure_framework_log_privacy(config=None):
+    warnings.showwarning = _show_warning
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        pass  # Worker startup can precede loop creation.
+    else:
+        loop.set_exception_handler(log_async_exception)
     sys.excepthook = _uncaught_exception
     threading.excepthook = _thread_exception
     if config is None:

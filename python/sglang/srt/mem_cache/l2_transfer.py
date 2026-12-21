@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.pool_host.base import shared_host_layout_domains
+from sglang.srt.mem_cache.pool_host.direct import direct_transfer_plans
 from sglang.srt.utils import get_device_module
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,8 @@ class L2TransferEngine:
 
     def __init__(self, io_backend: str):
         self.io_backend = io_backend
+        self.staging_enabled = False
+        self.direct_metrics = None
         if (
             io_backend == "direct"
             and device_module is torch.cuda
@@ -185,7 +188,10 @@ class L2TransferEngine:
                 prepared = self._prepare_transfers(transfers)
                 prepared_event = device_module.Event()
                 prepared_event.record()
-            with device_module.stream(stream):
+            with (
+                direct_transfer_plans(self.direct_metrics),
+                device_module.stream(stream),
+            ):
                 prepared_event.wait(stream)
                 ack_start.record()
                 yield prepared, completion

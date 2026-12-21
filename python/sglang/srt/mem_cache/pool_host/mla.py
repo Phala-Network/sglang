@@ -55,11 +55,12 @@ if _is_cuda or _is_hip:
         transfer_kv_all_layer_direct_lf_pf,
         transfer_kv_all_layer_mla,
         transfer_kv_all_layer_mla_lf_pf,
-        transfer_kv_direct,
         transfer_kv_per_layer_direct_pf_lf,
         transfer_kv_per_layer_mla,
         transfer_kv_per_layer_mla_pf_lf,
     )
+
+    from sglang.srt.mem_cache.pool_host.direct import transfer_kv_direct
 elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
         transfer_kv_all_layer_direct_lf_pf,
@@ -345,6 +346,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             data_lens = [self.kv_buffer[i].nbytes for i in range(self.layer_num)]
         item_lens = [self.token_stride_size * self.page_size] * self.layer_num
         return data_ptrs, data_lens, item_lens
+
+    def direct_transfer_samples(self):
+        if not self._is_dummy and self.device_kv_buffers:
+            yield self.data_refs[0], self.device_kv_buffers[0], self.page_size
 
     def get_size_per_token(self):
         return self._size_per_token

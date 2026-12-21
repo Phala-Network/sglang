@@ -69,7 +69,6 @@ if _is_cuda or _is_hip:
         transfer_kv_all_layer_lf_pf,
         transfer_kv_all_layer_lf_ph,
         transfer_kv_all_layer_mla_lf_pf,
-        transfer_kv_direct,
         transfer_kv_per_layer,
         transfer_kv_per_layer_direct_pf_lf,
         transfer_kv_per_layer_mla,
@@ -77,6 +76,8 @@ if _is_cuda or _is_hip:
         transfer_kv_per_layer_pf_lf,
         transfer_kv_per_layer_ph_lf,
     )
+
+    from sglang.srt.mem_cache.pool_host.direct import transfer_kv_direct
 elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
         transfer_kv_all_layer,
@@ -295,6 +296,12 @@ class MHATokenToKVPoolHost(HostKVCache):
         )
         self.host_kv_data_refs = self.k_data_refs + self.v_data_refs
         self._init_write_back_staging_buffers(buffer_info, write_back_staging)
+
+    def direct_transfer_samples(self):
+        if self.device_k_buffers:
+            yield self.k_data_refs[0], self.device_k_buffers[0], self.page_size
+        if self.device_v_buffers:
+            yield self.v_data_refs[0], self.device_v_buffers[0], self.page_size
 
     def get_size_per_token(self):
         return (
@@ -1047,11 +1054,15 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
     def destroy(self):
         if self._destroyed:
             return
+        super().destroy()
         if self.pin_memory and (_is_cuda or _is_hip):
             _cuda_host_unregister(self.k_buffer)
         self.k_buffer = None
         self.k_data_refs = []
-        super().destroy()
+
+    def direct_transfer_samples(self):
+        if self.device_k_buffers:
+            yield self.k_data_refs[0], self.device_k_buffers[0], self.page_size
 
     def get_size_per_token(self):
         return self.head_dim * self.head_num * self.layer_num * self.dtype.itemsize

@@ -1,0 +1,34 @@
+{
+  "source_commit": "3c9cf4aac1ade41316656ba48dce887d04cc80db",
+  "source_tree": "092efa59c3d0db46d2c5ef67484e3b836ef4a6fd",
+  "manifest_sha256": "5be376db399a8a0f06daba82ade0f519e7cff540d8a966cdc92b018f6d16bc71",
+  "canary_approval": {
+    "tag": "sglang-v1.0.1-phala-r1",
+    "operator": "user",
+    "approved_on": "2026-12-21",
+    "gpu_qualification": "pending production canaries",
+    "deepseek": "usw27 bridge",
+    "kimi": "one replica",
+    "rollback": "r12/r13"
+  },
+  "cpu": {
+    "deepseek": {
+      "passed": 262,
+      "subtests_passed": 211,
+      "cuda_skipped": 2
+    },
+    "kimi": {
+      "passed": 48,
+      "subtests_passed": 64
+    },
+    "model_preparation_passed": 4,
+    "installed_files_verified": 118,
+    "swa_checkpoint_passed": 24,
+    "offline_argument_checks_passed": [
+      "DeepSeek Flash-1214 TP2 EP2 breakable 8192",
+      "DeepSeek Flash-1214 TP2 EP2 breakable 32768",
+      "DeepSeek Flash-1214 TP2 EP2 fallback",
+      "Kimi K3.1 TP8 HiCache output LoRA DFLASH ReplaySSM"
+    ]
+  }
+}

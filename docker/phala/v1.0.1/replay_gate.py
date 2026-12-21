@@ -5,19 +5,27 @@ Production turns it on only after this gate passes on the same image and flags.
 
 Install sgl-eval==0.1.3 (the pin in python/pyproject.toml) in its own virtualenv
 and run the gate with that Python. Put an API key in SGLANG_API_KEY if one is set.
-Use an idle server started with --enable-metrics and --enable-cache-report. Collect
-twice from the profile without replay and once from the same profile with it:
+Use an idle server started with --enable-metrics and --enable-cache-report, and send
+it no /health_generate probes. Collect twice from the profile without replay and once
+from the same profile with it, each time with the rendered compose file it runs:
 
     run="python replay_gate.py collect --url http://127.0.0.1:30000 --model M"
-    $run --ceiling 32768 --replay off --out off1.json     # fast-32k
-    $run --ceiling 32768 --replay off --out off2.json     # fast-32k
-    $run --ceiling 32768 --replay on --out on.json        # fast
+    $run --compose off.yaml --ceiling 32768 --replay off --out off1.json  # fast-32k
+    $run --compose off.yaml --ceiling 32768 --replay off --out off2.json  # fast-32k
+    $run --compose on.yaml --ceiling 32768 --replay on --out on.json      # fast
     python replay_gate.py compare off1.json off2.json on.json
 
 For fast-replay use --ceiling 8192, with normal-8k as the off side. The ceiling and
-switch are read from /server_info and must match the flags, and compare requires
-every recorded setting except the switch to be equal. Environment switches are not
-visible there, so keep the env file the same.
+switch are read from /server_info and must match the flags. compare requires every
+other field there to be equal, except the ones listed in MAY_DIFFER and LIVE_STATE.
+Records keep only a digest of each field.
+
+The image digest, entrypoint and environment come from the compose service whose
+command is the server's launch command, and must be equal too. The gate cannot tell
+whether that file is the deployed one, so use the attested one. If the server exposes
+its environment, it must agree with the file. Values of variables named like a secret
+are never read into a record; compare lists their names. Any other value that is
+filled in at deploy time or looks like a secret is refused.
 
 The second off run measures ordinary batch noise, since greedy output is not
 bitwise stable on this backend. Records hold numbers, digests and pass flags, never
@@ -29,14 +37,22 @@ shorter prompt, such as stock GSM8K, is computed in full either way.
 Pass thresholds. They were set before any run with replay on; do not loosen them
 after seeing one.
 - Reuse: each boundary case runs warm (after the requests that fill the cache) and
-  cold (fresh salt), for the base model and the adapter. The measured hit must be
-  the exact page boundary with replay on, at least that with it off, and 0 when
-  cold. Warm and cold must agree within 0.5 nats on every token up to their first
-  difference. The off runs must meet that limit too, which checks that it exceeds
-  normal noise. Reading KV rows nobody wrote is not a small error, so no case may
-  fail.
-- Mixed batches: where base and adapter answers differ by more than 1 nat, each row
-  of a mixed batch must be closer to its own model alone than to the other one.
+  cold (fresh salt), for the base model and the adapter. The measured hit must equal
+  HITS, which has one column for each replay setting and does not depend on the graph
+  ceiling, and must be 0 when cold. Warm and cold must agree within 0.5 nats on every
+  token up to their first difference. The off runs must meet that limit too, which
+  checks that it exceeds normal noise. Reading KV rows nobody wrote is not a small
+  error, so no case may fail.
+- Prompt logprobs: all rows must be present, finite and aligned with the prompt. The
+  limit for the largest warm to cold error of any token is twice the largest
+  difference between the four off measurements of the same token, and never above
+  0.5 nats. The off and on difference is printed for information only, because replay
+  approximates the rows before the requested start.
+- Mixed batches: base and adapter rows go out in one list request. It counts only if
+  the prefill counters rise by exactly one pass and by all its tokens with no cache
+  hit, so every row shared that pass. Where base and adapter answers differ by more
+  than 1 nat, each row must be closer to its own model alone than to the other one.
+  This runs below 8192 tokens and above, where graphs of the 32768 profile shrink.
 - GSM8K: the one-sided 95% lower bound of the paired accuracy change is above -2
   points over all 1,319 questions.
 - Greedy: the share of prompts with the same first 16 words is at most 15 points
@@ -45,6 +61,7 @@ after seeing one.
 - Retrieval and tool calls: at most 1 and 2 more misses than the worse off run.
   Off must score 90% and 80% first, or the check could not show a loss.
 - Adapter: at most 2 more refusals than the worse off run.
+- Every check above must be present and complete in all three records.
 """
 
 import argparse
@@ -53,6 +70,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -63,6 +81,7 @@ from uuid import uuid4
 
 import numpy as np
 import requests
+import yaml
 
 SWITCH = "enable_decoder_swa_bounded_replay"
 WORKERS = 32
@@ -76,31 +95,82 @@ GSM8K_QUESTIONS = 1319
 WINDOW = 128
 PAGE = 256
 DRIFT_NATS = 0.5
+SPREAD_FACTOR = 2
 MIN_SEPARATED = 4
-# Everything /server_info reports that could change the comparison.
-SETTINGS = (
-    "version",
-    "model_path",
-    "served_model_name",
-    "tp_size",
-    "ep_size",
-    "page_size",
-    "chunked_prefill_size",
-    "max_prefill_tokens",
-    "max_running_requests",
-    "context_length",
-    "swa_prefix_tails",
-    "mem_fraction_static",
-    "lora_backend",
-    "lora_paths",
-    "attention_backend",
-    "moe_runner_backend",
-    "moe_a2a_backend",
-    "boundary_reduction",
-    "speculative_algorithm",
-    "speculative_dspark_block_size",
-    "cuda_graph_config",
+MIXED_PROMPTS = 8
+MIXED_TRIES = 3
+# Late rows are capped at 64 requests of one window; only larger batches shrink.
+LATE_ROWS = 64 * WINDOW
+PROMPT_START = 900
+PROMPT_ROWS = 1024 + WINDOW + 10 - PROMPT_START - 1
+SHEETS, RETRIEVALS, SHARED, TOOL_CALLS = 96, 36, 48, 48
+ROUTES = ("base", "adapter")
+MIXED = ("small", "large")
+# Cached tokens with replay off and on, from the prefix cache with 256-token pages.
+HITS = {
+    "cached 511": (256, 256),
+    "cached 512": (512, 512),
+    "cached 513": (512, 512),
+    "suffix 127": (1024, 768),
+    "suffix 128": (1024, 1024),
+    "suffix 129": (1024, 1024),
+    "suffix 255": (1024, 1024),
+    "suffix 256": (1024, 1024),
+    "suffix 257": (1024, 1024),
+    "fork at 512": (512, 256),
+    "fork at 1280": (1280, 1024),
+    "window split across chunks": (512, 512),
+    "large then small": (1024, 1024),
+    "second turn": (768, 768),
+    "prompt logprobs": (768, 0),
+}
+# /server_info fields that may differ between the runs. All others must be equal.
+MAY_DIFFER = {
+    SWITCH,
+    "launch_command",  # contains the switch
+    "random_seed",  # drawn at each start; every request here is greedy
+    "startup_time",
+    # Sized from the memory left after graph capture; far above any request here.
+    "max_total_num_tokens",
+    "max_req_len",
+    "max_req_input_len",
+}
+# The same for the scheduler state it reports under internal_states.
+LIVE_STATE = {
+    "startup_time",
+    "last_gen_throughput",
+    "memory_usage",
+    "decode_cuda_graph_memory_gb",
+    "avg_spec_accept_length",
+    "dspark_info_record",
+    "step_time_dict",
+}
+
+# Names the engine's environment may use. Any other name is refused, not skipped.
+ENV_PREFIXES = (
+    "CUDA_",
+    "HF_",
+    "NCCL_",
+    "NVIDIA_",
+    "PYTHON",
+    "PYTORCH_",
+    "REQUEST_TIMEOUT",
+    "SGLANG_",
+    "TORCH_",
+    "TORCHINDUCTOR_",
+    "TRANSFORMERS_",
+    "TRITON_",
 )
+# Must match no ordinary engine switch, such as one ending in PER_TOKEN: a withheld
+# value is not compared.
+SECRET_NAME = re.compile(
+    r"SECRET|PASSWORD|CREDENTIAL|(?:^|_)(?:AUTH|PASS|(?<!GRAPH_)KEY|(?<!PER_)TOKEN)$",
+    re.I,
+)
+SECRET_VALUE = re.compile(
+    r"://[^/\s]*@|^(?:sk-|hf_|gh[a-z]_|eyJ|AKIA)|^(?=.*\d)[\w+/=-]{32,}$"
+)
+WITHHELD = "withheld"
 
 # Follows each question so that the question itself leaves the 128-token tail.
 GUIDE = """Please keep the following writing guide in mind while you answer.
@@ -233,7 +303,42 @@ def greedy_case(case):
     return digest, bool(REFUSAL.search(text))
 
 
-def generate(ids, salt, adapter=None, tokens=16, start=None):
+def finite(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def parse_generation(result, ids, tokens, start):
+    """Token ids, logprobs and measured hit. Any missing or invalid value fails."""
+    meta = result["meta_info"]
+    chosen, top = meta["output_token_logprobs"], meta["output_top_logprobs"]
+    require(
+        meta["prompt_tokens"] == len(ids)
+        and len(chosen) == len(top) == tokens
+        and all(finite(t[0]) for c, step in zip(chosen, top) for t in [c, *step]),
+        "the server returned an incomplete generation",
+    )
+    prompt = []
+    if start is not None:
+        rows = meta["input_token_logprobs"]
+        # The first row has no logprob by contract; its predecessor was not scored.
+        require(
+            [r[1] for r in rows] == ids[start:]
+            and rows[0][0] is None
+            and all(finite(r[0]) for r in rows[1:]),
+            "the server returned incomplete prompt logprobs",
+        )
+        prompt = [r[0] for r in rows[1:]]
+    return {
+        "hit": meta["cached_tokens"],
+        "ids": [row[1] for row in chosen],
+        "steps": [
+            (c[1], {t[1]: t[0] for t in [*step, c]}) for c, step in zip(chosen, top)
+        ],
+        "prompt": prompt,
+    }
+
+
+def generate(ids, salt, route, tokens=16, start=None):
     """Greedy continuation of exact token ids, with the measured cache hit."""
     body = dict(
         input_ids=ids,
@@ -242,27 +347,32 @@ def generate(ids, salt, adapter=None, tokens=16, start=None):
         top_logprobs_num=5,
         sampling_params=dict(temperature=0, max_new_tokens=tokens, ignore_eos=True),
     )
-    if adapter:
-        body["lora_path"] = adapter
+    if route == "adapter":
+        body["lora_path"] = args.adapter
     if start is not None:
         body["logprob_start_len"] = start
-    result = request("/generate", body)
-    meta = result["meta_info"]
-    chosen, top = meta["output_token_logprobs"], meta["output_top_logprobs"]
-    require(
-        meta["prompt_tokens"] == len(ids) and len(chosen) == len(top) == tokens,
-        "the server returned an incomplete generation",
+    return parse_generation(request("/generate", body), ids, tokens, start)
+
+
+def generate_together(rows, tokens=16):
+    """Send (ids, route) rows as one list request.
+
+    The server hands lists of exact token ids to the scheduler as one message.
+    """
+    body = dict(
+        input_ids=[ids for ids, _ in rows],
+        lora_path=[args.adapter if route == "adapter" else None for _, route in rows],
+        cache_salt=[uuid4().hex for _ in rows],
+        return_logprob=True,
+        top_logprobs_num=5,
+        sampling_params=dict(temperature=0, max_new_tokens=tokens, ignore_eos=True),
     )
-    return {
-        "hit": meta["cached_tokens"],
-        "ids": [row[1] for row in chosen],
-        "steps": [
-            (c[1], {t[1]: t[0] for t in [*step, c]}) for c, step in zip(chosen, top)
-        ],
-        "prompt": [
-            r[0] for r in meta.get("input_token_logprobs") or [] if r[0] is not None
-        ],
-    }
+    results = request("/generate", body)
+    require(len(results) == len(rows), "the server dropped rows of a mixed batch")
+    return [
+        parse_generation(result, ids, tokens, None)
+        for result, (ids, _) in zip(results, rows)
+    ]
 
 
 def drift(left, right):
@@ -280,111 +390,184 @@ def drift(left, right):
 
 
 def boundary_cases(text, other, chunk):
-    """(name, requests that fill the cache, probe, exact hit with replay on).
+    """Map each case to (requests that fill the cache, probe).
 
-    With replay on a hit ends at the last page boundary within the shared tokens
-    and at least one window before the probe ends. A request that ends one window
-    and a token after that boundary leaves it reusable.
+    A hit ends at the last page boundary within the shared tokens and, with replay
+    on, at least one window before the probe ends. A request that ends one window
+    and a token after a boundary leaves it reusable.
     """
 
     def filler(hit):
         return text[: hit + WINDOW + 1]
 
-    fresh = WINDOW + 10
-    cases = [
-        ("cached 511", [text[:511]], text[:511] + other[:fresh], 256),
-        ("cached 512", [text[:512]], text[:512] + other[:fresh], 512),
-        ("cached 513", [text[:513]], text[:513] + other[:fresh], 512),
-    ]
+    fresh = other[: WINDOW + 10]
+    cases = {f"cached {n}": ([text[:n]], text[:n] + fresh) for n in (511, 512, 513)}
     for suffix in (127, 128, 129, 255, 256, 257):
-        hit = 1024 if suffix >= WINDOW else 768
-        fill = [filler(hit), text[:1224]]
-        cases.append((f"suffix {suffix}", fill, text[:1024] + other[:suffix], hit))
+        fill = [filler(1024 if suffix >= WINDOW else 768), text[:1224]]
+        cases[f"suffix {suffix}"] = fill, text[:1024] + other[:suffix]
     # The longer prompt left the late rows of the shared last page unwritten.
-    for shared, longer, hit in ((512, 712, 256), (1280, 1500, 1024)):
-        fill = [filler(hit), text[:longer]]
-        cases.append((f"fork at {shared}", fill, text[:shared] + other[:10], hit))
+    cases["fork at 512"] = [filler(256), text[:712]], text[:512] + other[:10]
+    cases["fork at 1280"] = [filler(1024), text[:1500]], text[:1280] + other[:10]
     # The last chunk is shorter than the window, so it reads the chunk before it.
     split = text[:512] + other[: chunk + WINDOW // 2]
-    cases.append(("window split across chunks", [filler(512)], split, 512))
-    large = other[:chunk]
-    cases.append(
-        ("large then small", [filler(1024), large], text[:1024] + other[:fresh], 1024)
-    )
+    cases["window split across chunks"] = [filler(512)], split
+    cases["large then small"] = [filler(1024), other[:chunk]], text[:1024] + fresh
+    # Prompt logprobs read whole windows, so they skip the cache with replay on.
+    cases["prompt logprobs"] = [filler(768), filler(1024)], text[:1024] + fresh
     return cases
 
 
-def measure(probe, warm, adapter, **extra):
-    """Compare a warm run with the same tokens in an empty namespace."""
-    warm = generate(probe, warm, adapter, **extra)
-    cold = generate(probe, uuid4().hex, adapter, **extra)
-    require(cold["hit"] == 0, "a request with a fresh salt hit the cache")
-    return warm, cold
+def reuse_checks(text, other, chunk):
+    """Measured hits and drift of every case, and the prompt logprobs."""
+    reuse, prompts = {}, {}
+    for route in ROUTES:
 
+        def measure(name, salt, probe, start=None):
+            warm = generate(probe, salt, route, start=start)
+            cold = generate(probe, uuid4().hex, route, start=start)
+            reuse[f"{route}, {name}"] = warm["hit"], cold["hit"], drift(warm, cold)
+            return [warm["prompt"], cold["prompt"]]
 
-def reuse_checks(text, other, chunk, replay):
-    """(case, passed) for every boundary case, one request at a time."""
-    results, worst = [], 0.0
-
-    def check(name, warm, cold, hit, gap):
-        nonlocal worst
-        worst = max(worst, gap)
-        reused = warm["hit"] == hit if replay else warm["hit"] >= hit
-        results.append((name, reused and gap <= DRIFT_NATS))
-
-    for adapter in (None, args.adapter):
-        route = "adapter" if adapter else "base"
-        for name, fill, probe, hit in boundary_cases(text, other, chunk):
+        for name, (fill, probe) in boundary_cases(text, other, chunk).items():
             salt = uuid4().hex
             for ids in fill:
-                generate(ids, salt, adapter, tokens=1)
-            warm, cold = measure(probe, salt, adapter)
-            check(f"{route}, {name}", warm, cold, hit, drift(warm, cold))
+                generate(ids, salt, route, tokens=1)
+            if name == "prompt logprobs":
+                prompts[route] = measure(name, salt, probe, PROMPT_START)
+            else:
+                measure(name, salt, probe)
 
         # The hit ends inside the 300 tokens generated by the first turn.
         salt = uuid4().hex
-        turn = text[:700] + generate(text[:700], salt, adapter, tokens=300)["ids"]
-        warm, cold = measure(turn + other[: WINDOW + 10], salt, adapter)
-        name = f"{route}, second turn"
-        check(name, warm, cold, 768, drift(warm, cold))
-
-        # Prompt logprobs read whole windows, so they skip the cache with replay on.
-        salt = uuid4().hex
-        generate(text[:1153], salt, adapter, tokens=1)
-        probe = text[:1024] + other[: WINDOW + 10]
-        warm, cold = measure(probe, salt, adapter, start=900)
-        require(
-            len(warm["prompt"]) == len(cold["prompt"]) > 0,
-            "the server returned no prompt logprobs",
-        )
-        gap = float(np.mean(np.abs(np.subtract(warm["prompt"], cold["prompt"]))))
-        name = f"{route}, prompt logprobs"
-        check(name, warm, cold, 0, max(gap, drift(warm, cold)))
-    return results, worst
+        turn = text[:700] + generate(text[:700], salt, route, tokens=300)["ids"]
+        measure("second turn", salt, turn + other[: WINDOW + 10])
+    return reuse, prompts
 
 
 def mixed_checks(prompts):
-    """(rows checked, rows closer to the other model) for concurrent mixed batches."""
-    routes = (None, args.adapter)
-    alone = [[generate(ids, uuid4().hex, route) for route in routes] for ids in prompts]
-    jobs = [(ids, uuid4().hex, route) for ids in prompts for route in routes]
-    with ThreadPoolExecutor(WORKERS) as pool:
-        mixed = list(pool.map(lambda job: generate(*job), jobs))
-    checked = swapped = 0
-    for i, (base, adapter) in enumerate(alone):
-        if drift(base, adapter) <= 2 * DRIFT_NATS:
-            continue
-        for row, own, other in (
-            (mixed[2 * i], base, adapter),
-            (mixed[2 * i + 1], adapter, base),
+    """Compare rows of proven mixed batches with each model alone."""
+    batches = checked = swapped = 0
+    passes = np.zeros(2)
+    # Rows of an unproven try can only fail the check, never support it.
+    for i in range(0, len(prompts), MIXED_PROMPTS):
+        group = prompts[i : i + MIXED_PROMPTS]
+        rows = [(ids, route) for ids in group for route in ROUTES]
+        alone = [generate(ids, uuid4().hex, route) for ids, route in rows]
+        for _ in range(MIXED_TRIES):
+            before = prefill_counters()
+            mixed = generate_together(rows)
+            graph, eager, tokens = prefill_counters() - before
+            separated = 0
+            for j in range(0, len(rows), 2):
+                if drift(alone[j], alone[j + 1]) <= 2 * DRIFT_NATS:
+                    continue
+                for own, other in ((j, j + 1), (j + 1, j)):
+                    separated += 1
+                    near = drift(mixed[own], alone[own])
+                    swapped += near >= drift(mixed[own], alone[other])
+            # Each uncached row needs a pass, so a single pass held all of them.
+            if (
+                graph + eager == 1
+                and tokens == sum(len(ids) for ids, _ in rows)
+                and not any(row["hit"] for row in mixed)
+            ):
+                break
+        else:
+            raise GateError("a mixed batch did not run as one prefill pass")
+        batches += 1
+        checked += separated
+        passes += graph, eager
+    return dict(
+        batches=batches, checked=checked, swapped=int(swapped), passes=passes.tolist()
+    )
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def compose_service(path, launch_command):
+    """The one compose service that was started with the server's launch command."""
+    matches = []
+    for service in yaml.safe_load(path.read_text())["services"].values():
+        command = service.get("command") or []
+        if isinstance(command, list) and "--model-path" in command:
+            # Compose writes a literal dollar sign as two.
+            words = " ".join(map(str, command)).replace("$$", "$").split()
+            if launch_command.split()[-len(words) :] == words:
+                matches.append(service)
+    require(
+        len(matches) == 1,
+        "exactly one compose service must have the server's launch command",
+    )
+    return matches[0]
+
+
+def compose_environment(service):
+    """Map each variable to its value, or to None if the value is withheld."""
+    require(
+        not {"env_file", "extends"} & service.keys(),
+        "the compose service takes settings from another file",
+    )
+    raw = service.get("environment") or {}
+    if isinstance(raw, list):
+        rows = [row.partition("=") for row in raw]
+        raw = {name: value if equals else None for name, equals, value in rows}
+    require(
+        all(name.startswith(ENV_PREFIXES) for name in raw),
+        "a compose variable is outside ENV_PREFIXES",
+    )
+    environment, refused = {}, []
+    for name, value in raw.items():
+        text = str(value)
+        if SECRET_NAME.search(name):
+            environment[name] = None
+        elif (
+            type(value) not in (str, int)
+            or "$" in text.replace("$$", "")
+            or SECRET_VALUE.search(text)
         ):
-            checked += 1
-            swapped += drift(row, own) >= drift(row, other)
-    return checked, swapped
+            refused.append(name)
+        else:
+            environment[name] = text.replace("$$", "$")
+    for name in sorted(refused):
+        print(f"FAIL  compose variable cannot be compared: {name}")
+    require(not refused, "the compose file does not fix every variable")
+    return environment
+
+
+def compose_settings(path, launch_command, exposed):
+    """Image, entrypoint and environment, checked against what the server exposes."""
+    service = compose_service(path, launch_command)
+    image = re.search(r"@(sha256:[0-9a-f]{64})$", service["image"])
+    require(image is not None, "the compose image has no digest")
+    environment = compose_environment(service)
+    settings = {
+        "compose image": image[1],
+        "compose entrypoint": digest(service.get("entrypoint")),
+    }
+    for name, value in environment.items():
+        settings[f"compose env {name}"] = WITHHELD if value is None else digest(value)
+    if exposed is not None:
+        # The server lists every registered variable that is set, except secrets.
+        wrong = [
+            name
+            for name, value in environment.items()
+            if value is not None
+            and (name in exposed or name.startswith("SGLANG_"))
+            and exposed.get(name) != value
+        ]
+        for name in sorted(wrong):
+            print(f"FAIL  the server's value differs from the compose file: {name}")
+        require(not wrong, "the server's environment differs from the compose file")
+        for name in exposed.keys() - environment.keys():
+            if name.startswith(ENV_PREFIXES) and not SECRET_NAME.search(name):
+                settings[f"server env {name}"] = digest(exposed[name])
+    return settings
 
 
 def server_settings():
-    """Settings shared by all three runs. Fails unless they match the flags."""
+    """The chunk size and a digest of each setting. Fails unless they match the flags."""
     info = request("/server_info")
     replay, prefill = info[SWITCH], info["cuda_graph_config"]["prefill"]
     require(
@@ -396,14 +579,22 @@ def server_settings():
         "the server's prefill graph ceiling differs from --ceiling",
     )
     require(info["page_size"] == PAGE, "the server's page size is not 256")
-    return {name: info[name] for name in SETTINGS}
+    (state,) = info.pop("internal_states")
+    exposed = state.pop("env_vars", None)
+    settings = compose_settings(args.compose, info["launch_command"], exposed)
+    settings |= {k: digest(v) for k, v in info.items() if k not in MAY_DIFFER}
+    for name, value in state.items():
+        if name not in LIVE_STATE:
+            settings[f"state {name}"] = digest(value)
+    return info["chunked_prefill_size"], settings
 
 
-def prefill_passes():
-    """Prefill passes so far as (captured graph, eager)."""
-    totals = {"prefill_cuda_graph": 0.0, "prefill_none": 0.0}
+def prefill_counters():
+    """Prefill work so far as (captured graph passes, eager passes, tokens)."""
+    totals = {"prefill_cuda_graph": 0.0, "prefill_none": 0.0, "prefill_compute": 0.0}
+    names = "sglang:cuda_graph_passes_total{", "sglang:realtime_tokens_total{"
     for line in fetch("/metrics").text.splitlines():
-        if line.startswith("sglang:cuda_graph_passes_total{"):
+        if line.startswith(names):
             mode = re.search(r'mode="(\w+)"', line)[1]
             if mode in totals:
                 totals[mode] += float(line.rsplit(" ", 1)[1])
@@ -546,26 +737,36 @@ def gsm8k():
 
 
 def collect():
-    settings = server_settings()
-    chunk = settings["chunked_prefill_size"]
+    chunk, settings = server_settings()
     ids = request("/tokenize", {"prompt": "\n\n".join(problems)})["tokens"]
     half = len(ids) // 2
     require(half > chunk + PAGE, "too few public tokens for the chunk size")
-    before = prefill_passes()
-    reuse, worst = reuse_checks(ids[:half], ids[half:], chunk, args.replay == "on")
-    graph, eager = prefill_passes() - before
+    before = prefill_counters()
+    reuse, prompt_logprobs = reuse_checks(ids[:half], ids[half:], chunk)
+    graph, eager, _ = prefill_counters() - before
     require(graph > 0, "the boundary cases never ran a prefill graph")
     require(chunk <= args.ceiling or eager > 0, "the boundary cases never ran eagerly")
 
     adapter = f"{args.model}:{args.adapter}"
-    sheets = [problem_sheet(problems, i) for i in range(96)]
+    sheets = [problem_sheet(problems, i) for i in range(SHEETS)]
     prompts = [f"{p}\n\n{GUIDE}" for p in borderline]
-    messages = [[dict(role="user", content=p)] for p in prompts]
-    chats = [
-        dict(messages=m, chat_template_kwargs={"thinking": False}) for m in messages
-    ]
-    rows = [request("/tokenize", body)["tokens"] for body in chats]
-    checked, swapped = mixed_checks(rows)
+    mixed = {}
+    for size, lead in zip(MIXED, ("", "\n\n".join(problems[:12]) + "\n\n")):
+        rows = []
+        for prompt in prompts:
+            message = dict(role="user", content=lead + prompt)
+            body = dict(messages=[message], chat_template_kwargs={"thinking": False})
+            rows.append(request("/tokenize", body)["tokens"])
+        for i in range(0, len(rows), MIXED_PROMPTS):
+            lengths = [len(ids) for ids in rows[i : i + MIXED_PROMPTS]] * 2
+            # Admission rounds each row up to whole pages.
+            pages = sum(math.ceil(n / PAGE) for n in lengths)
+            require(
+                (sum(lengths) <= LATE_ROWS) == (size == "small")
+                and pages * PAGE <= chunk,
+                "the borderline prompts do not fit the mixed batch sizes",
+            )
+        mixed[size] = mixed_checks(rows)
 
     # Alternate the two models so that batches mix adapter and base rows.
     cases = [(m, p, 64) for p in sheets for m in (args.model, adapter)]
@@ -573,16 +774,17 @@ def collect():
     with ThreadPoolExecutor(WORKERS) as pool:
         greedy = list(pool.map(greedy_case, cases))
         retrieval = list(pool.map(retrieve, retrieval_cases(problems)))
-        retrieval += pool.map(shared_prefix, range(48))
+        retrieval += pool.map(shared_prefix, range(SHARED))
         tools = list(pool.map(call_tool, tool_cases()))
     split = 2 * len(sheets)
     digests = [digest for digest, _ in greedy]
     return {
         "replay": args.replay == "on",
+        "ceiling": args.ceiling,
         "settings": settings,
         "reuse": reuse,
-        "reuse_drift": worst,
-        "mixed": [checked, swapped],
+        "prompt_logprobs": prompt_logprobs,
+        "mixed": mixed,
         "base": digests[0:split:2],
         "adapter": digests[1:split:2] + digests[split:],
         "refusals": sum(refused for _, refused in greedy[split:]),
@@ -596,35 +798,121 @@ def agreement(left, right):
     return float(np.mean([a == b for a, b in zip(left, right, strict=True)]))
 
 
+def check_complete(run, borderline):
+    """Every check must be recorded in full, so an absent one cannot pass."""
+    counts = [
+        (len(run["base"]), SHEETS),
+        (len(run["adapter"]), SHEETS + borderline),
+        (len(run["retrieval"]), RETRIEVALS + SHARED),
+        (len(run["tools"]), TOOL_CALLS),
+        (len(run["gsm8k"]), GSM8K_QUESTIONS),
+        *(
+            (run["mixed"][size]["batches"], borderline // MIXED_PROMPTS)
+            for size in MIXED
+        ),
+    ]
+    flags = [*run["retrieval"], *run["tools"], *run["gsm8k"].values()]
+    require(
+        run["reuse"].keys() == {f"{r}, {name}" for r in ROUTES for name in HITS}
+        and run["prompt_logprobs"].keys() == set(ROUTES)
+        and run["mixed"].keys() == set(MIXED)
+        and all(found == expected for found, expected in counts)
+        and all(type(flag) is bool for flag in flags)
+        and {"compose image", "engram_config", "prefill_decode_interval"}
+        <= run["settings"].keys(),
+        "a run is missing required cases",
+    )
+
+
+def reuse_rows(runs):
+    """Rows for the hit and drift of every boundary case."""
+    failures = []
+    for run in runs:
+        state = "on" if run["replay"] else "off"
+        failed = 0
+        for name, (warm, cold, gap) in run["reuse"].items():
+            expected = HITS[name.split(", ", 1)[1]][run["replay"]]
+            if warm != expected or cold != 0 or not gap <= DRIFT_NATS:
+                print(f"FAIL  reuse with replay {state}: {name}")
+                failed += 1
+        failures.append(failed)
+    worst = [max(gap for _, _, gap in run["reuse"].values()) for run in runs]
+    return [
+        ("reuse failures", max(failures[:2]), failures[2], not any(failures)),
+        ("reuse drift, nats", max(worst[:2]), worst[2], max(worst) <= DRIFT_NATS),
+    ]
+
+
+def prompt_rows(runs):
+    """Rows for the largest prompt logprob error, limited by the off runs' spread."""
+    rows = []
+    for route in ROUTES:
+        off, again, on = (np.array(r["prompt_logprobs"][route], float) for r in runs)
+        require(
+            all(
+                values.shape == (2, PROMPT_ROWS) and np.isfinite(values).all()
+                for values in (off, again, on)
+            ),
+            "prompt logprobs are missing or not finite",
+        )
+        baseline = np.concatenate([off, again])
+        spread = float(np.ptp(baseline, axis=0).max())
+        limit = min(DRIFT_NATS, SPREAD_FACTOR * spread)
+        error = float(np.ptp(on, axis=0).max())
+        shift = float(np.abs(on.mean(axis=0) - baseline.mean(axis=0)).max())
+        print(
+            f"info  {route} prompt logprobs: limit {limit:.4g} nats from off spread "
+            f"{spread:.4g}, largest off to on difference {shift:.4g}"
+        )
+        passed = spread <= DRIFT_NATS and error <= limit
+        rows.append((f"{route} prompt error", spread, error, passed))
+    return rows
+
+
+def mixed_rows(runs):
+    """Rows for swapped answers, valid only with enough rows in the expected passes."""
+    rows = []
+    for size in MIXED:
+        results = [run["mixed"][size] for run in runs]
+        in_graph = size == "small" or runs[0]["ceiling"] > LATE_ROWS
+        proven = all(
+            r["passes"] == ([r["batches"], 0] if in_graph else [0, r["batches"]])
+            and r["checked"] >= 2 * MIN_SEPARATED
+            for r in results
+        )
+        swaps = [r["swapped"] for r in results]
+        passed = proven and not any(swaps)
+        rows.append((f"{size} mixed swaps", max(swaps[:2]), swaps[2], passed))
+    return rows
+
+
 def compare(off, again, on):
     """Return (check, off, on, passed) rows."""
+    runs = off, again, on
     require(
-        [r["replay"] for r in (off, again, on)] == [False, False, True],
+        [r["replay"] for r in runs] == [False, False, True],
         "expected two runs with replay off, then one with replay on",
     )
+    borderline = len(off["adapter"]) - SHEETS
+    require(borderline >= len(BORDERLINE), "a run is missing required cases")
+    for run in runs:
+        check_complete(run, borderline)
+    names = set().union(*(run["settings"] for run in runs))
+    differ = [n for n in names if len({run["settings"].get(n) for run in runs}) > 1]
+    for name in sorted(differ):
+        print(f"FAIL  setting differs: {name}")
+    print(f"info  off image {off['settings']['compose image']}")
+    for name in sorted(n for n in names if off["settings"].get(n) == WITHHELD):
+        print(f"info  value withheld, not compared: {name}")
     require(
-        off["settings"] == again["settings"] == on["settings"],
+        not differ and off["ceiling"] == again["ceiling"] == on["ceiling"],
         "the runs used different server settings",
     )
     require(
         off["gsm8k"].keys() == again["gsm8k"].keys() == on["gsm8k"].keys(),
         "GSM8K questions differ",
     )
-    rows = []
-    for run in (off, again, on):
-        failed = [name for name, passed in run["reuse"] if not passed]
-        for name in failed:
-            print(f"FAIL  reuse with replay {'on' if run['replay'] else 'off'}: {name}")
-    failures = [sum(not passed for _, passed in r["reuse"]) for r in (off, again, on)]
-    rows.append(("reuse failures", max(failures[:2]), failures[2], not any(failures)))
-    drifts = max(off["reuse_drift"], again["reuse_drift"]), on["reuse_drift"]
-    rows.append(("reuse drift, nats", *drifts, max(drifts) <= DRIFT_NATS))
-    mixed = [run["mixed"] for run in (off, again, on)]
-    enough = all(checked >= 2 * MIN_SEPARATED for checked, _ in mixed)
-    swaps = [swapped for _, swapped in mixed]
-    rows.append(
-        ("mixed rows swapped", max(swaps[:2]), swaps[2], enough and not any(swaps))
-    )
+    rows = [*reuse_rows(runs), *prompt_rows(runs), *mixed_rows(runs)]
     before = [(off["gsm8k"][q] + again["gsm8k"][q]) / 2 for q in on["gsm8k"]]
     after = list(on["gsm8k"].values())
     change = np.subtract(after, before)
@@ -664,9 +952,14 @@ if __name__ == "__main__":
     run.add_argument("--model", required=True)
     run.add_argument("--adapter", default="unc")
     run.add_argument(
-        "--borderline", type=Path, help="JSON list that replaces the built-in prompts"
+        "--borderline",
+        type=Path,
+        help="JSON list, a multiple of 8 and at least 24 prompts",
     )
-    run.add_argument("--ceiling", type=int, required=True, help="prefill graph ceiling")
+    run.add_argument(
+        "--compose", type=Path, required=True, help="rendered compose file of this run"
+    )
+    run.add_argument("--ceiling", type=int, choices=(8192, 32768), required=True)
     run.add_argument("--replay", choices=("on", "off"), required=True)
     run.add_argument("--out", type=Path, required=True)
     commands.add_parser("compare").add_argument("runs", type=Path, nargs=3)
@@ -678,6 +971,11 @@ if __name__ == "__main__":
             borderline = BORDERLINE
             if args.borderline:
                 borderline = json.loads(args.borderline.read_text())
+            require(
+                len(borderline) >= len(BORDERLINE)
+                and len(borderline) % MIXED_PROMPTS == 0,
+                "--borderline needs a multiple of 8 prompts, at least 24",
+            )
             problems = load_problems()
             require(len(problems) == GSM8K_QUESTIONS, "GSM8K is not the full test set")
             result = collect()
@@ -688,7 +986,7 @@ if __name__ == "__main__":
             table = compare(*(json.loads(p.read_text()) for p in args.runs))
             for name, before, after, passed in table:
                 mark = "pass" if passed else "FAIL"
-                print(f"{mark}  {name:18} off={before:.4g} on={after:.4g}")
+                print(f"{mark}  {name:20} off={before:.4g} on={after:.4g}")
             if not all(row[3] for row in table):
                 raise GateError("a check failed, keep replay off")
     except Exception as exc:

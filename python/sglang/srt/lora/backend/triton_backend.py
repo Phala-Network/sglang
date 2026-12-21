@@ -217,7 +217,6 @@ class TritonLoRABackend(BaseLoRABackend):
         **kwargs,
     ):
         super().__init__(max_device_loras, device)
-        # XPU and UNO inherit batch preparation but use different execution paths.
         # Merged-segment variant of batch_info; set alongside it in
         # prepare_lora_batch and cleared together in reset_batch_state.
         self.sgemm_batch_info: Optional[LoRABatchInfo] = None
@@ -561,6 +560,7 @@ class TritonLoRABackend(BaseLoRABackend):
                 )
             batch_info.bs = bs
             batch_info.num_segments = bs
+            # XPU and UNO inherit batch preparation but use different execution paths.
             if (
                 self.name == "triton"
                 and (mode.is_decode() or mode.is_target_verify())

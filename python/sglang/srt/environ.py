@@ -478,7 +478,6 @@ class Envs:
     # else /tmp); see debug_utils/cuda_coredump.py.
     SGLANG_CUDA_COREDUMP_DIR = EnvStr(None)
     SGLANG_FORCE_SHUTDOWN = EnvBool(False)
-    SGLANG_PYSPY_DUMP_BEFORE_CRASH = EnvBool(True)
     SGLANG_CUDA_COREDUMP_BEFORE_CRASH = EnvBool(True)
     SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS = EnvFloat(60.0)
 
@@ -2383,8 +2382,6 @@ class Envs:
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
-    # Scheduler-side staging of shared host-table rows on GPUs without ATS
-    # (engram_staging.py); pays off for large prefill batches.
     SGLANG_ENGRAM_PRIVATE_GATHER_THREADS = EnvInt(4)
     SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS = EnvInt(512)
     # Hash and gather a prefill's cpu_private rows in C++; 0 restores the torch path.
@@ -2392,6 +2389,8 @@ class Envs:
     # Stage them on a worker thread, layer by layer, copying each part to the GPU
     # while the next is gathered; needs the native path.
     SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING = EnvBool(False)
+    # Scheduler-side staging of shared host-table rows on GPUs without ATS
+    # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)

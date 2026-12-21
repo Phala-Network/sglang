@@ -122,17 +122,12 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
         self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
 
     def test_cuda_coredump_only_runs_on_cuda(self):
-        for is_cuda, enable_pyspy, expected_waits in (
-            (False, False, []),
-            (False, True, []),
-            (True, False, [5, 60]),
-        ):
+        for is_cuda, expected_waits in ((False, []), (True, [5, 60])):
             tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
             with (
-                self.subTest(is_cuda=is_cuda, enable_pyspy=enable_pyspy),
+                self.subTest(is_cuda=is_cuda),
                 envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(True),
                 envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.override(60),
-                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(enable_pyspy),
                 patch.object(
                     tokenizer_module.current_platform, "is_cuda", return_value=is_cuda
                 ),
@@ -179,7 +174,6 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
                 tempfile.TemporaryDirectory() as folder,
                 use_context(context),
                 patch.object(sys, "argv", list(_SECRET_ARGV)),
-                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(False),
                 envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(False),
             ):
                 tm.crash_dump_folder = folder

@@ -57,6 +57,12 @@ replica, with rollback to r12/r13. The release workflow validates the approval
 against the source tree and installed manifest before publication. Commit the
 acceptance record as the only change after verifying that source.
 
+For r1, bind `source_commit`, `source_tree` and `manifest_sha256` to the tested
+revision and its installed file manifest. Use the exact `canary_approval` and
+`pending_deepseek_canary` objects required by `image.py`. Record positive integer
+pass counts in `cpu.deepseek.passed` and `cpu.kimi.passed`. Omit the `gpu` key.
+Run `python3 "$recipe/image.py" check-acceptance` on the committed record.
+
 ## Full GPU qualification
 
 Require ≥95% paired median throughput per route at 16 streams and all numeric gates.
@@ -69,7 +75,9 @@ same greedy tokens. Hold draft KV ring and fused selection disabled throughout.
 
 Confirm KDA reuse, draft acceptance and rejection, padding, cancellation during chunked
 prefill, retraction, slot reuse and media parity against matched r7 repeats and restarts.
-Record aggregate TTFT, peak memory and acceptance rates. After behavioral and capability
-checks pass, set `gpu.operator_passed` true and commit the record as `kimi/acceptance.json`
-under the recipe. Keep the tested commit reachable and the record as the sole change.
-Run `python3 "$recipe/image.py" check-acceptance`.
+Record aggregate TTFT, peak memory and acceptance rates.
+
+For a later tag that requires completed GPU qualification, set
+`gpu.operator_passed` to true only after the behavioral and capability checks
+pass. Commit the resulting `kimi/acceptance.json` as the sole change above the
+tested commit and run `python3 "$recipe/image.py" check-acceptance` for that tag.

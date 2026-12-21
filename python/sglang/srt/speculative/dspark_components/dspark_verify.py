@@ -686,9 +686,7 @@ class DsparkVerifyEpilogue:
             (self.max_bs * (self.stride + 4),), dtype=torch.int64, device=device
         )
         outputs = self._accept_views(self._accept_storage, self.max_bs)
-        self.num_correct_drafts_buf = outputs.num_correct_drafts
         self.bonus_buf = outputs.bonus_tokens
-        self.cap_trim_lens_buf = outputs.cap_trim_lens
         self.accept_lens_buf = outputs.accept_lens
         self.new_seq_lens_buf = outputs.new_seq_lens
         self.out_tokens_buf = outputs.tokens

@@ -4709,6 +4709,11 @@ class DeepseekV4AttnBackend(
         """Attention over every row of the bucket with the paged decode kernel. The
         layer's KV is already stored."""
         metadata = self.forward_metadata
+        inputs = metadata.prefill_graph_inputs
+        if compress_ratio != 0:
+            inputs.empty_padding_indices_(
+                metadata.core_attn_metadata.sparse_page_indices(compress_ratio)
+            )
         pool = self.token_to_kv_pool
         ratios = pool.compression_ratios[pool.stage_layer_ids[0] : layer.layer_id]
         if compress_ratio not in ratios:
@@ -4725,7 +4730,7 @@ class DeepseekV4AttnBackend(
             attn_sink=attn_sink,
             save_kv_cache=False,
         )
-        return metadata.prefill_graph_inputs.zero_padding_(output)
+        return inputs.zero_padding_(output)
 
     def _forward_attention(
         self,

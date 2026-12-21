@@ -28,7 +28,7 @@ LIMIT = 16
 HEADS = 64
 
 
-def _core(rows: int, fill: int) -> DSV4AttnMetadata:
+def _core(rows: int, fill: int, low_ratios: tuple) -> DSV4AttnMetadata:
     core = DSV4AttnMetadata(
         page_size=256,
         page_table=torch.zeros(rows, 4, dtype=torch.int32),
@@ -40,12 +40,20 @@ def _core(rows: int, fill: int) -> DSV4AttnMetadata:
         swa_page_indices=torch.full((rows, 128), fill, dtype=torch.int32),
         swa_topk_lengths=torch.full((rows,), 100, dtype=torch.int32),
         index_topk=512,
-        present_ratios=(),
+        present_ratios=low_ratios,
         swa_out_cache_loc=torch.zeros(rows, dtype=torch.int32),
     )
     core.c4_sparse_topk_lengths = None
     core.c0_flashmla_metadata = object()
     core.c4_flashmla_metadata = core.c128_flashmla_metadata = None
+    for ratio in low_ratios:
+        core.set_sparse_topk(
+            ratio,
+            page_indices=torch.full((rows, 512), -1, dtype=torch.int32),
+            topk_lengths=torch.full((rows,), 512, dtype=torch.int32),
+            raw_indices=torch.full((rows, 512), -1, dtype=torch.int32),
+        )
+    core.c1_flashmla_metadata = core.c2_flashmla_metadata = object()
     return core
 
 
@@ -64,8 +72,8 @@ def _batch(rows: int, live: int, fill: int):
     )
 
 
-def _backend(limit: int = LIMIT) -> DeepseekV4AttnBackend:
-    ratios = [0, 0, 0]
+def _backend(limit: int = LIMIT, ratios=(0, 0, 0)) -> DeepseekV4AttnBackend:
+    ratios = list(ratios)
     pool = DeepSeekV4TokenToKVPool(
         max_num_reqs=2,
         swa_size=1024,
@@ -85,6 +93,7 @@ def _backend(limit: int = LIMIT) -> DeepseekV4AttnBackend:
         device="cpu",
         enable_memory_saver=False,
         compression_ratios=ratios,
+        kv_source_layers=[ratios.index(r) for r in (1, 2) if r in ratios],
         full_size=1024,
     )
     backend = DeepseekV4AttnBackend(
@@ -104,7 +113,10 @@ def _backend(limit: int = LIMIT) -> DeepseekV4AttnBackend:
                 v_head_dim=512,
                 context_len=1024,
                 hf_text_config=SimpleNamespace(
-                    model_type="deepseek_v41", index_n_heads=32, index_head_dim=8
+                    model_type="deepseek_v41",
+                    index_n_heads=32,
+                    index_head_dim=8,
+                    index_source_layer_ids=[],
                 ),
             ),
         )
@@ -113,7 +125,8 @@ def _backend(limit: int = LIMIT) -> DeepseekV4AttnBackend:
     backend._graph_attention_max_rows = limit
 
     def build(batch, *, max_seq_len_override, use_prefill_cuda_graph):
-        metadata = DSV4Metadata(_core(batch.rows, batch.fill), indexer_metadata=None)
+        core = _core(batch.rows, batch.fill, backend.low_ratios)
+        metadata = DSV4Metadata(core, indexer_metadata=None)
         metadata.low_ratio_req_indices = torch.zeros(batch.rows, dtype=torch.int64)
         metadata.low_ratio_pos_i64 = batch.positions
         return metadata
@@ -236,6 +249,94 @@ class TestPrefillGraphAttention(_PrefillGraphCase):
         self.assertEqual(len(set(map(id, first))), 1)
         self.assertEqual(len(set(map(id, second))), 1)
         self.assertIsNot(first[0], second[0])
+
+    def _record_pass(self, backend, rows, breaks, kernel_reads):
+        """Captures a full top-k layer (1), then a candidate source (2) and its
+        consumer (3), as two segments; the top-k breaks run before each segment."""
+        batch = _batch(rows, live=rows, fill=1)
+        core = backend.forward_metadata.core_attn_metadata
+        table = torch.zeros(rows, 512, dtype=torch.int32)
+
+        def attend(layer_id, ratio):
+            backend.forward_captured_prefill(
+                torch.zeros(rows, HEADS, 512),
+                SimpleNamespace(layer_id=layer_id, tp_q_head_num=HEADS, v_head_dim=512),
+                batch,
+                compress_ratio=ratio,
+                attn_sink=torch.zeros(HEADS),
+            )
+
+        def flash_mla(*, q, indices, extra_indices_in_kvcache, **_):
+            # Clones are recorded too: a replay shows what its kernels would read.
+            kernel_reads.append((indices.clone(), extra_indices_in_kvcache.clone()))
+            return (torch.ones(rows, 1, HEADS, 512),)
+
+        # The constructor binds the kernel on CUDA only.
+        backend._swa_interleaved = False
+        backend._flash_mla_with_kvcache = flash_mla
+        backend.prefill_candidates = SimpleNamespace(
+            # Scores every bucket row from the published table, as the selector does.
+            consume_prefill_captured=lambda inputs, _: inputs.out_page_indices.copy_(
+                table
+            )
+        )
+        with _Recorder() as first:
+            attend(1, 2)
+        with _Recorder() as second:
+            attend(2, 1)
+            backend._low_ratio_index_topk_captured(
+                SimpleNamespace(layer_id=3, compress_ratio=1, indexer=None), None, None
+            )
+            attend(3, 1)
+        breaks[rows] = (core, table, first, second)
+
+    def test_padding_rows_name_no_compressed_slot(self):
+        """A padding row must not read a request's compressed KV, whichever writer
+        filled its top-k and whatever bucket ran before."""
+        backend = _backend(ratios=(0, 2, 1, 1))
+        self.assertEqual(backend.low_ratios, (1, 2))
+        # DeepGEMM's index pool is not built on the CPU.
+        pool = backend.token_to_kv_pool
+        breaks, reads, metadata = {}, {LIMIT: [], 4: []}, {}
+        with (
+            patch.object(backend_module, "_maybe_precompute_flashmla_sched_meta"),
+            patch.object(backend_module, "_create_flashmla_metadata", object),
+            patch.object(pool, "get_index_k_page_size", return_value=64),
+        ):
+            for rows in (LIMIT, 4):
+                metadata[rows] = self._capture(backend, rows)
+                self._record_pass(backend, rows, breaks, reads[rows])
+        for step, (rows, per_request) in enumerate(
+            (
+                (LIMIT, [LIMIT]),  # fills every shared row
+                (4, [2]),  # one request, right after a bucket switch
+                (LIMIT, [3, 1, 5]),  # several, right after a switch back
+                (4, [1, 2]),
+                (4, [4]),
+                (LIMIT, [6]),
+            )
+        ):
+            with self.subTest(rows=rows, per_request=per_request):
+                live = sum(per_request)
+                self._replay(backend, metadata[rows], rows=rows, live=live, fill=50)
+                core, table, first, second = breaks[rows]
+                request = torch.repeat_interleave(torch.tensor(per_request))
+                slots = 10_000 * (step + 1) + 1000 * request[:, None]
+                slots = (slots + torch.arange(512)).to(torch.int32)
+                # A full top-k break writes the live rows only.
+                core.sparse_page_indices(2)[:live] = slots
+                first.replay()
+                core.sparse_page_indices(1)[:live] = slots + 1
+                # The candidate source pads its table with the last live row.
+                table[:] = slots[torch.arange(rows).clamp_max(live - 1)] + 2
+                second.replay()
+                self.assertEqual(len(reads[rows]), 3)
+                for layer, (swa, compressed) in enumerate(reads[rows]):
+                    swa, compressed = swa[:, 0], compressed[:, 0]
+                    self.assertTrue(torch.equal(compressed[:live], slots + layer))
+                    self.assertTrue((compressed[live:] == -1).all())
+                    self.assertTrue((swa[:live] == 50).all())
+                    self.assertTrue((swa[live:] == 0).all())
 
 
 class TestPrefillGraphProjections(_PrefillGraphCase):

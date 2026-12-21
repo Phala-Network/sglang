@@ -14,7 +14,9 @@ from sglang.srt.utils.device import async_h2d_tensor
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 if _is_cuda or _is_hip:
-    from sgl_kernel.kvcacheio import transfer_kv_direct, transfer_kv_per_layer_mla
+    from sgl_kernel.kvcacheio import transfer_kv_per_layer_mla
+
+    from sglang.srt.mem_cache.pool_host.direct import transfer_kv_direct
 
 
 def _capture_page_envelope(device_pool) -> PageEnvelopeBufferInfo:

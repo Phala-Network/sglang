@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.pool_host.base import shared_host_layout_domains
+from sglang.srt.mem_cache.pool_host.direct import direct_transfer_plans
 from sglang.srt.utils import get_device_module
 
 logger = logging.getLogger(__name__)
@@ -188,7 +189,8 @@ class L2TransferEngine:
             with device_module.stream(stream):
                 prepared_event.wait(stream)
                 ack_start.record()
-                yield prepared, completion
+                with direct_transfer_plans():
+                    yield prepared, completion
                 ack_finish.record()
                 finish_recorded = True
                 self._record_stream(transfers + prepared, stream)

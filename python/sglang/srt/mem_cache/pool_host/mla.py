@@ -55,11 +55,12 @@ if _is_cuda or _is_hip:
         transfer_kv_all_layer_direct_lf_pf,
         transfer_kv_all_layer_mla,
         transfer_kv_all_layer_mla_lf_pf,
-        transfer_kv_direct,
         transfer_kv_per_layer_direct_pf_lf,
         transfer_kv_per_layer_mla,
         transfer_kv_per_layer_mla_pf_lf,
     )
+
+    from sglang.srt.mem_cache.pool_host.direct import transfer_kv_direct
 elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
         transfer_kv_all_layer_direct_lf_pf,

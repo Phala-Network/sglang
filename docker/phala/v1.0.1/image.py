@@ -215,6 +215,7 @@ def check_qualification(tag, record):
             "greedy_batch_sizes": [1, 16, 64],
             "required_checks": [
                 "greedy logprobs with SM103 mix and early PDL independently off and on",
+                "greedy logprobs with SGLANG_ENABLE_FP8_SMALL_M_W8A16 off and on",
                 "identical repeated greedy outputs per batch size",
                 "DSPARK acceptance length against fallback",
                 "C4 and C128 compressor PDL ordering",

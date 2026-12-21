@@ -12,8 +12,8 @@ Use `ds-canary.env` as the container env file for the default normal-8k profile 
 All profiles pass --boundary-reduction rs+rsv for the target and draft.
 The fallback uses `ds-fallback.env` and
 `--cuda-graph-backend-prefill disabled --lora-backend triton`.
-Set SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS to 1 except in all-off,
-where it is 0. Omitting flags permits automatic dual graphs and enables both SM103 switches and
+Set `SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS` and
+`SGLANG_ENABLE_FP8_SMALL_M_W8A16` to 1 in optimized profiles and 0 in all-off. Omitting flags permits automatic dual graphs and enables both SM103 switches and
 asynchronous DSPARK readback by default. Keep the explicit zeroes for rollback.
 All profiles keep rank consensus enabled, including eager recovery.
 Disable dual graphs with legacy LoRA. Disable only async D2H for readback recovery. Its worker performs process-group collectives
@@ -33,9 +33,14 @@ replay headroom for long prefixes. Only pools with ratio 4 incur C4 scratch.
 Startup logs peak reserved growth and free memory after capture, then checks
 replay headroom again after decode graph initialization.
 
-Set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0` and pass
-`--dsa-prefill-backend flashmla_kv --dsa-decode-backend flashmla_kv`
-for Kimi to retain r13 draft cache behavior and KV numerics.
+## Kimi profile
+
+Use the `kimi-k3-1-pro/2026-12-21` profile with 16 running requests, prefill
+interval 4, static fraction 0.90, Mamba ratio 0.20 and no aging flag. Pin
+`--dsa-prefill-backend flashmla_kv --dsa-decode-backend flashmla_kv`,
+`SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0`, `SGLANG_DISABLE_DFLASH2_FUSED_SELECT=1`
+and `SGLANG_ENABLE_FP8_SMALL_M_W8A16=0` for comparison with r13. Keep fused
+selection and small-M FP8 disabled until the Kimi canary matches r13.
 
 ## Production canary acceptance
 
@@ -53,7 +58,7 @@ Before expanding DeepSeek traffic, record the following for this digest.
 - Run the compressor PDL ordering regression and both TP2 adapter loading cases
   on B300. Exercise mixed base and unc requests, including a base-only reference.
 - Compare greedy token logprobs on the same prompts and batch order with
-  `SGLANG_ENABLE_SM103_MHC_MIX` and `SGLANG_OPT_USE_EARLY_PDL_MHC_POST` toggled
+  `SGLANG_ENABLE_FP8_SMALL_M_W8A16`, `SGLANG_ENABLE_SM103_MHC_MIX` and `SGLANG_OPT_USE_EARLY_PDL_MHC_POST` toggled
   independently. Review changes before rollout. SM103 mix drops the low BF16
   term. The post kernel assumes the residual was ready before the dependency wait.
 - Repeat greedy runs at batch sizes 1, 16 and 64. Require identical generated

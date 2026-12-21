@@ -138,6 +138,7 @@ def check_kimi(base, draft, adapter):
         args.resolve_once()
         args.check_server_args()
         cfg = resolving_view(args)
+        assert not cfg.enable_request_time_stats_logging
         assert cfg.device == "cuda" and cfg.tp_size == 8 and cfg.dcp_size == 1
         assert cfg.context_length == 1048576 and cfg.max_running_requests == 16
         assert cfg.schedule_policy == "shortest-prefill-first"

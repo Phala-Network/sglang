@@ -55,7 +55,7 @@ done
 vendor_ld_path=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$base" | sed -n 's/^LD_LIBRARY_PATH=//p')
 cpu_env=(-e SGLANG_RUST_BUILD_MODE=never -e "LD_LIBRARY_PATH=/usr/local/cuda/compat${vendor_ld_path:+:$vendor_ld_path}")
 git show "$rev:$recipe/check_ds1214.py" > "$tmp/check_ds1214.py"
-for ceiling in 8192 32768 0; do
+for ceiling in 8192 0; do
   enabled=1 drop=auto threads=4
   if (( ceiling == 0 )); then
     enabled=0 drop=always threads=1

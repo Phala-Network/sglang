@@ -1,4 +1,4 @@
-"""Numerical coverage for the Triton grouped wo_a path and its live graph routes."""
+"""Numerical coverage for the Triton v2 grouped wo_a path and its live graph routes."""
 
 import sys
 from types import SimpleNamespace
@@ -7,10 +7,15 @@ import pytest
 import torch
 
 from sglang.srt.layers.linear import ColumnParallelLinear
-from sglang.srt.lora.backend.triton_backend import TritonLoRABackend
+from sglang.srt.lora.backend.triton_v2_backend import TritonV2LoRABackend
+from sglang.srt.lora.dense.mla_correction import (
+    apply_correction,
+    prepare_grouped_correction,
+)
 from sglang.srt.lora.layers import ColumnParallelLinearWithLoRA
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import published_topology
 
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
@@ -21,6 +26,11 @@ register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 )
 @pytest.mark.parametrize("mode", ["eager", "prefill_graph", "decode_graph"])
 def test_grouped_lora_matches_token_and_group_reference(mode):
+    with published_topology():
+        _check_grouped_correction(mode)
+
+
+def _check_grouped_correction(mode):
     # TP-local views can have gaps between tokens, even with a single local group.
     groups, capacity, width, out = 1 if mode == "eager" else 4, 41, 33, 23
     max_rank = 45 if mode == "eager" else 64
@@ -37,7 +47,7 @@ def test_grouped_lora_matches_token_and_group_reference(mode):
         # A padded rank tail or an inactive adapter must never contribute.
         a[slot, rank:] = float("nan")
         b[slot, :, :, rank:] = float("nan")
-    backend = TritonLoRABackend(slots, torch.device("cuda"))
+    backend = TritonV2LoRABackend(slots, torch.device("cuda"))
     base_layer = ColumnParallelLinear(
         width, groups * out, bias=False, parallel_group="replicated"
     ).cuda()
@@ -51,22 +61,17 @@ def test_grouped_lora_matches_token_and_group_reference(mode):
     lengths = [2, 17, 1, 5]
     adapters = [2, 1, 0, 1]
     if mode == "decode_graph":
-        # Build adapter-sorted segments with a non-identity permutation.
-        adapters = [2, 0, 1, 2, 1] * 5
+        # Exercise mixed slots in non-monotonic order.
+        adapters = [2, 0, 1, 2, 1] * 5 + [0] * (capacity - 25)
         lengths = [1] * len(adapters)
         backend.init_decode_cuda_graph_batch_info(capacity, num_tokens_per_req=1)
     elif mode == "prefill_graph":
-        backend.init_prefill_cuda_graph_batch_info(capacity, max_num_requests=4)
+        backend.init_prefill_cuda_graph_batch_info(capacity, max_num_requests=5)
 
     def prepare(lengths, adapters, ranks, scales):
-        if mode == "eager":
-            backend.prepare_lora_token_segments(
-                segment_lens=lengths,
-                weight_indices=adapters,
-                lora_ranks=ranks,
-                scalings=scales,
-            )
-            return
+        if mode != "decode_graph" and sum(lengths) < capacity:
+            lengths = lengths + [capacity - sum(lengths)]
+            adapters = adapters + [0]
         decode = mode == "decode_graph"
         backend.prepare_lora_batch(
             SimpleNamespace(
@@ -80,8 +85,8 @@ def test_grouped_lora_matches_token_and_group_reference(mode):
             weight_indices=adapters,
             lora_ranks=ranks,
             scalings=scales,
-            use_cuda_graph=decode,
-            use_prefill_cuda_graph=not decode,
+            use_decode_cuda_graph=decode,
+            use_prefill_cuda_graph=mode == "prefill_graph",
         )
 
     if mode != "eager":
@@ -91,15 +96,15 @@ def test_grouped_lora_matches_token_and_group_reference(mode):
         graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            layer.apply_grouped_lora(output, x)
+            apply_correction(prepare_grouped_correction(layer, x), output)
         with torch.cuda.graph(graph, stream=stream):
-            layer.apply_grouped_lora(output, x)
+            apply_correction(prepare_grouped_correction(layer, x), output)
         torch.cuda.current_stream().wait_stream(stream)
 
     prepare(lengths, adapters, ranks, scales)
     output.copy_(base)
     if mode == "eager":
-        output = layer.apply_grouped_lora(output, x)
+        apply_correction(prepare_grouped_correction(layer, x), output)
     else:
         graph.replay()
 

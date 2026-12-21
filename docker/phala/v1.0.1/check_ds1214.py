@@ -95,7 +95,6 @@ argv = [
     "--tokenizer-worker-num",
     "4",
     "--enable-dynamic-batch-tokenizer",
-    "--enable-request-time-stats-logging",
     "--reasoning-parser",
     "auto",
     "--tool-call-parser",
@@ -125,6 +124,7 @@ argv = [
     "/ready",
 ]
 ceiling = int(sys.argv[3])
+assert ceiling in (0, 8192)
 if ceiling:
     argv[argv.index("disabled")] = "breakable"
     argv[argv.index("triton")] = "triton_v2"
@@ -153,6 +153,7 @@ with (
     model_config = model_config_of(args)
     hf = model_config.hf_config
     assert hf.model_type == "deepseek_v41" and checkpoint_bundles_dspark_draft(hf)
+    assert not cfg.enable_request_time_stats_logging
     assert cfg.device == "cuda" and cfg.tp_size == cfg.ep_size == 2
     assert cfg.attention_backend == "dsv4" and cfg.dsv4_attn_backend == "flashmla"
     assert cfg.page_size == 256 and not cfg.enable_hierarchical_cache
@@ -179,6 +180,18 @@ with (
     assert graph.prefill.backend == ("breakable" if ceiling else "disabled")
     if ceiling:
         assert graph.prefill.max_bs == max(graph.prefill.bs) == ceiling
+        from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+            _check_c4_capture_budget,
+        )
+
+        assert cfg.context_length == 1048576
+        _check_c4_capture_budget(cfg.context_length, ceiling, 8, 14 << 30)
+        try:
+            _check_c4_capture_budget(cfg.context_length, ceiling, 7.9, 14 << 30)
+        except RuntimeError as exc:
+            assert "C4 indexer scratch" in str(exc)
+        else:
+            raise AssertionError("insufficient post-capture headroom was accepted")
     (adapter,) = cfg.lora_paths
     assert adapter.lora_name == "unc" and adapter.lora_path == sys.argv[2]
     config = LoRAConfig(adapter.lora_path)

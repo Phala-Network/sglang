@@ -15,7 +15,6 @@
 
 import logging
 import signal
-import traceback
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -70,6 +69,7 @@ from sglang.srt.utils import (
     kill_itself_when_parent_died,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.network import get_zmq_socket
 from sglang.srt.utils.patch_tokenizer import decode_without_hf_kwargs
 from sglang.srt.utils.watchdog import Watchdog
@@ -288,7 +288,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 )
             elif (s := self.detokenize_state_table.get(rid)) is None:
                 logger.warning(
-                    f"Dropped the text of an output for {rid=}, which has no detokenize "
+                    "Dropped the text of an output which has no detokenize "
                     "state: it was evicted, or already released when the request "
                     "ended outside the output stream. The detokenizer keeps at most "
                     f"SGLANG_DETOKENIZER_MAX_STATES={DETOKENIZER_MAX_STATES} states. "
@@ -503,8 +503,10 @@ def run_detokenizer_process(
             manager.event_loop()
         else:
             manager.multi_http_worker_event_loop()
-    except Exception:
-        logger.error(f"DetokenizerManager hit an exception: {traceback.format_exc()}")
+    except Exception as exc:
+        logger.error(
+            "DetokenizerManager hit an exception (%s)", safe_exception_type(exc)
+        )
         if manager is not None:
             manager.maybe_clear_socket_mapping()
         parent_process.send_signal(signal.SIGQUIT)

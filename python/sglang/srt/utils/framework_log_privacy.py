@@ -1,6 +1,8 @@
 """Privacy-safe framework diagnostics without changing request processing."""
 
 import logging
+import sys
+import threading
 from copy import deepcopy
 
 _METHODS = frozenset(
@@ -66,6 +68,27 @@ def safe_exception_type(error):
     """Return only known exception names; messages and custom names are private."""
     name = type(error).__name__
     return name if name in _EXCEPTIONS else "Exception"
+
+
+def _uncaught_exception(exc_type, exc, traceback):
+    logging.getLogger(__name__).error(
+        "Uncaught exception (%s)", safe_exception_type(exc)
+    )
+
+
+def _thread_exception(args):
+    if args.exc_type is not SystemExit:
+        logging.getLogger(__name__).error(
+            "Worker thread %s failed (%s)",
+            getattr(args.thread, "name", "unknown"),
+            safe_exception_type(args.exc_value),
+        )
+
+
+def log_async_exception(loop, context):
+    logging.getLogger(__name__).error(
+        "Async task failed (%s)", safe_exception_type(context.get("exception"))
+    )
 
 
 class FrameworkPrivacyFilter(logging.Filter):
@@ -221,6 +244,8 @@ class FrameworkPrivacyFilter(logging.Filter):
 
 
 def configure_framework_log_privacy(config=None):
+    sys.excepthook = _uncaught_exception
+    threading.excepthook = _thread_exception
     if config is None:
         from uvicorn.config import LOGGING_CONFIG
 

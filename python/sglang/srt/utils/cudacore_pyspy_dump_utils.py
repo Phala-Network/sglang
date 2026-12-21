@@ -11,16 +11,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""CUDA core dump and py-spy dump utilities."""
+"""CUDA core dump utilities."""
 
 from __future__ import annotations
 
-import ctypes
 import logging
 import os
 import platform
-import subprocess
-import sys
 import time
 from errno import ENXIO
 from pathlib import Path
@@ -32,8 +29,6 @@ from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 logger = logging.getLogger(__name__)
 
-PYSPY_DUMP_TIMEOUT_SECONDS = 10
-
 
 def _best_effort_error(message, *args):
     try:
@@ -41,25 +36,6 @@ def _best_effort_error(message, *args):
     except Exception:
         # Diagnostic output failure must not abort later recovery or targets.
         pass
-
-
-# Yama's prctl option and "any process" value, from <linux/prctl.h>.
-_PR_SET_PTRACER = 0x59616D61
-_PR_SET_PTRACER_ANY = ctypes.c_ulong(-1)
-
-
-def allow_pyspy_attach() -> None:
-    """Let any same-user process ptrace this one under Yama ptrace_scope=1."""
-    if sys.platform != "linux":
-        return
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        if libc.prctl(_PR_SET_PTRACER, _PR_SET_PTRACER_ANY, 0, 0, 0) != 0:
-            logger.debug(
-                "prctl(PR_SET_PTRACER_ANY) failed: %s", os.strerror(ctypes.get_errno())
-            )
-    except (OSError, AttributeError) as e:
-        logger.debug("prctl(PR_SET_PTRACER_ANY) unavailable: %s", e)
 
 
 def _resolve_cuda_coredump_pipe_path(proc: psutil.Process) -> Path:
@@ -98,63 +74,6 @@ def collect_scheduler_processes() -> List[psutil.Process]:
         for proc in current.children(recursive=True)
         if _is_sglang_scheduler_process(proc)
     ]
-
-
-def pyspy_dump_schedulers(scheduler_only=False):
-    """py-spy dump on all scheduler in a local node."""
-    if scheduler_only:
-        procs = collect_scheduler_processes()
-        if not procs:
-            _best_effort_error("No sglang scheduler processes found for py-spy dump.")
-            return
-        pids = [proc.pid for proc in procs]
-    else:
-        pids = [psutil.Process().pid]
-    for pid in pids:
-        for attempt, native in enumerate((True, False)):
-            try:
-                cmd = ["py-spy", "dump"]
-                if native:
-                    cmd.append("--native")
-                cmd.extend(("--pid", str(pid)))
-                subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    timeout=PYSPY_DUMP_TIMEOUT_SECONDS,
-                )
-                # py-spy stdout/stderr may contain argv and customer data.
-                # Capture them so the child cannot inherit the service sinks,
-                # but never render or persist either stream in diagnostics.
-                _best_effort_error(
-                    "Py-spy dump completed (pid=%s, native=%s, output redacted)",
-                    pid,
-                    native,
-                )
-                break
-            except subprocess.TimeoutExpired:
-                _best_effort_error(
-                    "Py-spy timed out (timeout_seconds=%s, pid=%s)",
-                    PYSPY_DUMP_TIMEOUT_SECONDS,
-                    pid,
-                )
-                if attempt == 1:
-                    _best_effort_error("All py-spy dump attempts failed (pid=%s)", pid)
-            except subprocess.CalledProcessError:
-                _best_effort_error(
-                    "Py-spy command failed (pid=%s, type=CalledProcessError)", pid
-                )
-                if attempt == 1:
-                    _best_effort_error("All py-spy dump attempts failed (pid=%s)", pid)
-            except OSError as e:
-                _best_effort_error(
-                    "Py-spy could not start (pid=%s, type=%s)",
-                    pid,
-                    safe_exception_type(e),
-                )
-                if attempt == 1:
-                    _best_effort_error("All py-spy dump attempts failed (pid=%s)", pid)
 
 
 def trigger_cuda_user_coredump(scheduler_only=False):

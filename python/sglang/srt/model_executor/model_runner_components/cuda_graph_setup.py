@@ -518,6 +518,24 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
         model_runner.canary_manager.mark_init_finished()
 
 
+def _check_c4_capture_budget(
+    context_length: int, capture_rows: int, free_gib: float, budget_bytes: int
+):
+    from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_row_bytes
+
+    # One fp32 logit per query and compressed key, rounded to a DeepGEMM row.
+    # Leave room for one eager chunk outside the pinned capture pool.
+    scratch = min(
+        capture_rows * mqa_logits_row_bytes((context_length + 3) // 4), budget_bytes
+    )
+    if free_gib * (1 << 30) < scratch:
+        raise RuntimeError(
+            f"DeepSeek V4.1 prefill capture left {free_gib:.2f} GiB free, below "
+            f"the C4 indexer scratch reserve of {scratch / (1 << 30):.2f} GiB. "
+            "Reduce --cuda-graph-max-bs-prefill or disable prefill capture."
+        )
+
+
 def capture_prefill_graph(
     *,
     model_runner: ModelRunner,
@@ -769,7 +787,14 @@ def capture_prefill_graph(
         f"avail mem={before_mem:.2f} GB"
     )
 
-    prefill_runner = PrefillCudaGraphRunner(model_runner)
+    try:
+        prefill_runner = PrefillCudaGraphRunner(model_runner)
+    except torch.cuda.OutOfMemoryError as exc:
+        raise torch.cuda.OutOfMemoryError(
+            f"{capture_name} graph capture exceeded available memory "
+            f"({before_mem:.2f} GiB before capture, max bucket {max(capture_num_tokens)}). "
+            "Reduce --cuda-graph-max-bs-prefill or disable prefill capture."
+        ) from exc
 
     after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     mem_usage = before_mem - after_mem
@@ -779,6 +804,24 @@ def capture_prefill_graph(
         f"elapsed={capture_time:.2f} s, "
         f"mem usage={mem_usage:.2f} GB, avail mem={after_mem:.2f} GB."
     )
+    if (
+        prefill_backend == Backend.BREAKABLE
+        and model_runner.device == "cuda"
+        and getattr(
+            getattr(model_runner.model_config, "hf_config", None), "model_type", None
+        )
+        == "deepseek_v41"
+    ):
+        from sglang.srt.layers.attention.mqa_logits_utils import (
+            mqa_logits_static_budget_bytes,
+        )
+
+        _check_c4_capture_budget(
+            context_length,
+            max(capture_num_tokens),
+            after_mem,
+            mqa_logits_static_budget_bytes(device_index=model_runner.gpu_id),
+        )
     return result(prefill_runner, mem_usage, capture_time)
 
 

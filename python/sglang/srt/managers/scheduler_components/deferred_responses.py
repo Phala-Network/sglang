@@ -14,6 +14,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ReqList,
     move,
 )
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 if TYPE_CHECKING:
     from sglang.srt.managers.deferred_output import ResponseCompletion
@@ -80,9 +81,10 @@ class DeferredResponses:
             try:
                 completion.result()
             except Exception as exc:
-                logger.exception("Deferred response failed for %s", req.rid)
+                logger.error("Deferred response failed (%s)", safe_exception_type(exc))
                 self._abort_response(
-                    req, FINISH_ABORT(str(exc), status_code=500).to_json()
+                    req,
+                    FINISH_ABORT("Deferred response failed", status_code=500).to_json(),
                 )
             else:
                 ready.append(req)
@@ -108,5 +110,5 @@ class DeferredResponses:
                 try:
                     completion.cancel()
                 except Exception:
-                    logger.exception("Failed to cancel deferred work for %s", req.rid)
+                    logger.error("Failed to cancel deferred work")
                 self._abort_response(req, recv_req.finished_reason)

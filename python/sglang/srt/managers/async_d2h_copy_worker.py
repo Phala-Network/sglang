@@ -92,7 +92,7 @@ class AsyncD2HCopyWorker:
                     copy_fn()
                 self.d2h_copy_stream.synchronize()
             except Exception as e:
-                logger.exception("AsyncD2HCopyWorker copy failed")
+                logger.error("AsyncD2HCopyWorker copy failed")
                 error = e
             finally:
                 # Signal on failure too, so the caller never hangs.

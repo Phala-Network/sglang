@@ -91,9 +91,10 @@ then
   exit 1
 fi
 test ! -s "$tmp/native.log" || { echo "Unexpected native grammar diagnostics" >&2; exit 1; }
-for profile in normal-8k fast fast-32k fast-replay all-off off-lora_v2 off-async_readback; do
+for profile in normal-8k decode fast fast-32k fast-replay all-off off-lora_v2 off-async_readback; do
   switches=(--env-file "$recipe/ds-canary.env")
   case "$profile" in
+    decode) switches+=(--env-file "$recipe/ds-decode.env") ;;
     all-off) switches=(--env-file "$recipe/ds-fallback.env") ;;
     off-lora_v2) switches+=(-e SGLANG_ENABLE_LORA_DUAL_GRAPH=0) ;;
     off-async_readback) switches+=(-e SGLANG_DSPARK_ENABLE_ASYNC_D2H=0) ;;
@@ -177,7 +178,14 @@ ds_tests=(
     entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_reasoning_controls_override_deployment_default
     function_call/test_deepseekv41_detector.py::TestDeepSeekV41ConstrainedDecoding
     function_call/test_deepseekv41_detector.py::TestDeepSeekV41ParameterGrammar::test_parallel_and_named_choice_limit_calls
+    managers/scheduler_components/test_shm_tag_exchange.py
+    model_executor/test_cuda_graph_buffer_registry.py
+    spec/test_draft_model_calls_scoped.py
     spec/test_dspark_accept_tail.py
+    spec/test_dspark_blockwise_rejection.py
+    spec/test_dspark_draft_block.py
+    spec/test_dspark_step_inputs_once.py
+    speculative/test_dspark_engram_commit_in_graph.py
     spec/test_simulated_acc_len_ranks.py
     test_environ.py::TestEnvField::test_remaining_nv_mega_children_follow_master
     disaggregation/test_prefill_result_polling.py

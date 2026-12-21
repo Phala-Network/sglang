@@ -46,6 +46,7 @@ BUILD_FILES = {
             "README.md",
             "PATCHES.md",
             "ds-canary.env",
+            "ds-decode.env",
             "ds-fallback.env",
             "test_image.py",
             "qualify.sh",

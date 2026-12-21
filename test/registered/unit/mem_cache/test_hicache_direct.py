@@ -94,8 +94,9 @@ def _cpu_boot(samples, reference, synchronize):
             for sample in samples
         ]
     )
-    with patch.object(torch.cuda, "stream", return_value=nullcontext()), patch.object(
-        direct, "_per_run", reference
+    with (
+        patch.object(torch.cuda, "stream", return_value=nullcontext()),
+        patch.object(direct, "_per_run", reference),
     ):
         return direct.initialize_direct_staging("cpu", group, engine)
 
@@ -127,8 +128,9 @@ class TestDirectStaging(CustomTestCase):
         host = torch.arange(32).view(16, 2)
         ids = torch.arange(16)
         for failure in ("compile", "allocation"):
-            with self.subTest(failure=failure), patch.object(
-                direct, "_staging", direct._Staging()
+            with (
+                self.subTest(failure=failure),
+                patch.object(direct, "_staging", direct._Staging()),
             ):
                 if failure == "compile":
                     fail = patch.object(
@@ -143,9 +145,10 @@ class TestDirectStaging(CustomTestCase):
                             torch.OutOfMemoryError(),
                         ],
                     )
-                with patch.object(
-                    direct, "host_copy", return_value=self.helper
-                ), self.assertLogs(direct.__name__, level="WARNING") as logs:
+                with (
+                    patch.object(direct, "host_copy", return_value=self.helper),
+                    self.assertLogs(direct.__name__, level="WARNING") as logs,
+                ):
                     with fail:
                         direct.initialize_direct_staging("cpu", None, None)
                     # The failure is gone, but neither reinitialization nor a
@@ -173,9 +176,11 @@ class TestDirectStaging(CustomTestCase):
             ),
         ]
         synced = []
-        with patch.object(direct, "_staging", direct._Staging()), patch.object(
-            direct, "host_copy", return_value=self.helper
-        ), self.assertLogs(direct.__name__, level="INFO") as logs:
+        with (
+            patch.object(direct, "_staging", direct._Staging()),
+            patch.object(direct, "host_copy", return_value=self.helper),
+            self.assertLogs(direct.__name__, level="INFO") as logs,
+        ):
             self.assertTrue(_cpu_boot(samples, _reference, lambda: synced.append(True)))
             self.assertTrue(_cpu_boot(samples, _reference, lambda: synced.append(True)))
         self.assertEqual(len(synced), 4)
@@ -202,13 +207,12 @@ class TestDirectStaging(CustomTestCase):
                 ):
                     dst[0].view(torch.uint8)[1, 0] ^= 1
 
-            with self.subTest(failure=failure), patch.object(
-                direct, "_staging", direct._Staging()
-            ), patch.object(
-                direct, "host_copy", return_value=self.helper
-            ), self.assertLogs(
-                direct.__name__, level="WARNING"
-            ) as logs:
+            with (
+                self.subTest(failure=failure),
+                patch.object(direct, "_staging", direct._Staging()),
+                patch.object(direct, "host_copy", return_value=self.helper),
+                self.assertLogs(direct.__name__, level="WARNING") as logs,
+            ):
                 self.assertFalse(_cpu_boot(samples, reference, synchronize))
                 self.assertFalse(_cpu_boot(samples, _reference, lambda: None))
                 self.assertFalse(direct._staging.workspaces)
@@ -239,14 +243,12 @@ class TestDirectStaging(CustomTestCase):
         src = torch.arange(128).view(16, 8)
         dst = torch.empty_like(src)
         ids = torch.arange(16)
-        with patch.object(direct, "_per_run", _reference), patch.object(
-            torch.version, "cuda", "test"
-        ), patch.object(
-            torch.cuda, "is_current_stream_capturing", return_value=False
-        ), patch.object(
-            torch.Tensor, "is_cuda", property(lambda t: t is dst)
-        ), direct.direct_transfer_plans(
-            metrics
+        with (
+            patch.object(direct, "_per_run", _reference),
+            patch.object(torch.version, "cuda", "test"),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(torch.Tensor, "is_cuda", property(lambda t: t is dst)),
+            direct.direct_transfer_plans(metrics),
         ):
             direct.transfer_kv_direct([src], [dst], ids, ids, 1)
             direct.transfer_kv_direct([src], [dst], ids, ids.flip(0), 1)
@@ -307,15 +309,19 @@ class TestDirectStaging(CustomTestCase):
                 order.append(("sync", pool.kv_buffer is not None))
 
         work = direct._staging.workspaces[torch.device("cpu")]
-        with patch.object(work[True], "done", Event()), patch.object(
-            work[False], "done", Event()
+        with (
+            patch.object(work[True], "done", Event()),
+            patch.object(work[False], "done", Event()),
         ):
             for stream in (3, 7):
-                with patch.object(
-                    torch.cuda,
-                    "current_stream",
-                    return_value=SimpleNamespace(cuda_stream=stream),
-                ), work[True].use() as active:
+                with (
+                    patch.object(
+                        torch.cuda,
+                        "current_stream",
+                        return_value=SimpleNamespace(cuda_stream=stream),
+                    ),
+                    work[True].use() as active,
+                ):
                     order.append(("submit", active))
             HostKVCache.destroy(pool)
         self.assertIsNone(pool.kv_buffer)
@@ -400,10 +406,14 @@ class TestDirectStaging(CustomTestCase):
                         work = direct._Workspace(
                             torch.device("cpu"), 5 * (page * src[0][0].nbytes + 8)
                         )
-                        with patch.dict(
-                            direct._staging.workspaces,
-                            {torch.device("cpu"): {load: work}},
-                        ), _CopyCounter() as copies, direct.direct_transfer_plans():
+                        with (
+                            patch.dict(
+                                direct._staging.workspaces,
+                                {torch.device("cpu"): {load: work}},
+                            ),
+                            _CopyCounter() as copies,
+                            direct.direct_transfer_plans(),
+                        ):
                             staged = direct._try_stage(hosts, devices, h, d, page, load)
                         self.assertEqual(staged, run != 24)
                         if not staged:

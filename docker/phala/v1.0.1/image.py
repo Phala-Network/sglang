@@ -18,7 +18,10 @@ RECIPE = "docker/phala/v1.0.1"
 HELPER = f"{RECIPE}/dsv41-models"
 ACCEPTANCE = f"{RECIPE}/kimi/acceptance.json"
 ROOT = "/sgl-workspace/sglang"
-SM103_HEADERS = {
+CUDA_HEADERS = {
+    "python/sglang/kernels/jit/csrc/deepseek_v4/c128_v2.cuh",
+    "python/sglang/kernels/jit/csrc/deepseek_v4/c4_v2.cuh",
+    "python/sglang/kernels/jit/csrc/deepseek_v4/fused_norm_rope_v2.cuh",
     "python/sglang/kernels/jit/csrc/deepseek_v4/mhc_mix_sinkhorn_sm103.cuh",
     "python/sglang/kernels/jit/csrc/deepseek_v4/mhc_post_combine_norm_sm103.cuh",
 }
@@ -85,7 +88,7 @@ def sources(revision, tag):
         old_mode, mode, _, blob, status = change.removeprefix(":").split()
         if not (
             (
-                path in SM103_HEADERS
+                path in CUDA_HEADERS
                 or re.fullmatch(r"python/sglang/(?:[\w]+/)*[\w]+\.py", path)
             )
             and status in {"A", "M"}

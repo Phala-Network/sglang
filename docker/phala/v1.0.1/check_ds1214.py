@@ -125,6 +125,13 @@ argv = [
     "/ready",
 ]
 ceiling = int(sys.argv[3])
+# The production compose keeps decoder bounded replay off; "bounded" checks that the
+# same command also resolves with it on.
+bounded = sys.argv[4:] == ["bounded"]
+if bounded:
+    argv[argv.index("--no-enable-decoder-swa-bounded-replay")] = (
+        "--enable-decoder-swa-bounded-replay"
+    )
 if ceiling:
     argv[argv.index("disabled")] = "breakable"
     argv[argv.index("triton")] = "triton_v2"
@@ -172,7 +179,8 @@ with (
         and cfg.prefill_decode_interval == 4
     )
     assert cfg.chunked_prefill_size == cfg.max_prefill_tokens == 32768
-    assert cfg.swa_prefix_tails == 2048 and not cfg.enable_decoder_swa_bounded_replay
+    assert cfg.swa_prefix_tails == 2048
+    assert cfg.enable_decoder_swa_bounded_replay is bounded
     graph = cfg.cuda_graph_config
     assert graph.decode.backend == "full" and graph.decode.max_bs == 64
     assert graph.decode.bs == [1, 4, 8, 16, 32, 64]
@@ -209,5 +217,6 @@ with (
     assert envs.SGLANG_ENGRAM_DROP_PAGE_CACHE.get() == ("auto" if ceiling else "always")
     assert envs.SGLANG_ENGRAM_PREFAULT_THREADS.get() == (4 if ceiling else 1)
     print(
-        f"Flash-1214 TP2 EP2 resolved {cfg.lora_backend}, prefill={graph.prefill.backend}, ceiling={ceiling}"
+        f"Flash-1214 TP2 EP2 resolved {cfg.lora_backend}, prefill={graph.prefill.backend}, "
+        f"ceiling={ceiling}, bounded_replay={bounded}, moe_a2a={cfg.moe_a2a_backend}"
     )

@@ -33,6 +33,7 @@ BUILD_FILES = {
             "qualify.sh",
             "check_ds1214.py",
             "check_kimi.py",
+            "replay_gate.py",
             "review.sh",
             "promote.py",
         )

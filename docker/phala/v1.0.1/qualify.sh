@@ -55,7 +55,8 @@ done
 vendor_ld_path=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$base" | sed -n 's/^LD_LIBRARY_PATH=//p')
 cpu_env=(-e SGLANG_RUST_BUILD_MODE=never -e "LD_LIBRARY_PATH=/usr/local/cuda/compat${vendor_ld_path:+:$vendor_ld_path}")
 git show "$rev:$recipe/check_ds1214.py" > "$tmp/check_ds1214.py"
-for ceiling in 8192 32768 0; do
+for args in 8192 "8192 bounded" 32768 0; do
+  read -r ceiling replay <<< "$args"
   enabled=1 drop=auto threads=4
   if (( ceiling == 0 )); then
     enabled=0 drop=always threads=1
@@ -66,7 +67,7 @@ for ceiling in 8192 32768 0; do
     -e SGLANG_ENABLE_LORA_DUAL_GRAPH="$enabled" -e SGLANG_DSPARK_ENABLE_ASYNC_D2H="$enabled" \
     -e SGLANG_ENABLE_RANK_CONSENSUS_CHECKER="$enabled" -e SGLANG_ENGRAM_DROP_PAGE_CACHE="$drop" \
     -e SGLANG_ENGRAM_PREFAULT_THREADS="$threads" -v "$tmp/base:$snapshot:ro" -v "$tmp/unc:$adapter:ro" \
-    -i --entrypoint python "$image" - "$snapshot" "$adapter" "$ceiling" < "$tmp/check_ds1214.py" | tee -a "$summary"
+    -i --entrypoint python "$image" - "$snapshot" "$adapter" "$ceiling" ${replay:+"$replay"} < "$tmp/check_ds1214.py" | tee -a "$summary"
 done
 # Mount only Git-exported tests. Runtime imports must come from the image.
 unit=test/registered/unit
@@ -99,6 +100,9 @@ ds_tests=(
     layers/test_engram_private.py
     layers/test_engram_group_shards.py
     layers/test_dsv41_prefill_request_rows.py
+    layers/test_dsv41_late_layer_tail_readers.py
+    model_executor/test_num_token_non_padded_localization.py
+    mem_cache/test_swa_replay_retention.py
     models/test_deepseek_v4_lora_targets.py
     models/test_deepseek_v41_cp_bounded_replay.py
     lora/test_triton_decode_metadata_reuse.py
@@ -160,7 +164,7 @@ printf 'Two B300s are required for live serve validation, CUDA-private Engram, D
 # the vendor platform, where importing the encoder needs no CPU-only kernels.
 "${run[@]}" "${cpu_env[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" \
   -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider \
-  mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k swa_branch_checkpoint_keeps
+  mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k "swa_branch_checkpoint_keeps or DecoderReplayKeepsOwnWindow"
 "${run[@]}" "${cpu_env[@]}" -e TRITON_INTERPRET=1 -v "$tmp/$unit:/checks:ro" \
   -v "$tmp/$recipe/kimi:/kimi:ro" -w /checks --entrypoint python "$image" \
   -m pytest -q -rs -p no:cacheprovider "${kimi_tests[@]}" /kimi/test_accept.py

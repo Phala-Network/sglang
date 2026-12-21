@@ -19,7 +19,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.common import available_and_evictable_str, release_kv_cache
+from sglang.srt.mem_cache.common import (
+    available_and_evictable_str,
+    checkpoint_kv_cache,
+    release_kv_cache,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -1895,6 +1899,135 @@ class TestHybridPromptWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
             hit = match_prefix(cache, history + [3000])
             self.assertEqual(hit.device_prefix_len, len(history))
         cache.sanity_check()
+
+
+class TestDecoderReplayKeepsOwnWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
+    """Decoder SWA bounded replay writes the late layers' rows only for an extend's
+    last window, so a running request must keep reading the slots it wrote itself."""
+
+    cfg = CacheConfig(
+        page_size=256,
+        components=(ComponentType.FULL, ComponentType.SWA),
+        sliding_window_size=128,
+        decoder_swa_bounded_replay=True,
+        kv_size=4096,
+        max_context_len=2048,
+    )
+
+    def _prefill(self, cache, allocator, pool, prompt, chunk_ends):
+        """Run a prompt as the scheduler does; returns the request and the Full
+        and SWA slots its live window was written to."""
+        window = self.cfg.sliding_window_size
+        req, slots = self._make_inflight_req(
+            cache, allocator, pool, prompt, allocated=True
+        )
+        for end in chunk_ends:
+            live = slice(end - window, end)
+            written = slots[live].clone()
+            written_swa = allocator.full_to_swa_index_mapping[written].clone()
+            req.extend_end = req.kv.kv_committed_len = end
+            checkpoint_kv_cache(req, cache)
+            row = pool.req_to_token[req.kv.req_pool_idx, live].to(written.dtype)
+            torch.testing.assert_close(row, written)
+            torch.testing.assert_close(
+                allocator.full_to_swa_index_mapping[row], written_swa
+            )
+            cache.sanity_check()
+        return req
+
+    def _finish(self, cache, req):
+        req.finished_reason = FINISH_LENGTH(length=0)
+        release_kv_cache(req, cache, checkpoint=True)
+        cache.sanity_check()
+
+    def test_shared_page_of_a_longer_prompt_does_not_replace_the_window(self):
+        """Another prompt whose own window starts past the last shared page left
+        that page's late-layer rows unwritten; decode must not adopt it."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        full_total = allocator.full_available_size()
+        swa_total = allocator.swa_available_size()
+        shared = list(range(512))
+        longer = self._prefill(
+            cache, allocator, pool, shared + list(range(3000, 3200)), [712]
+        )
+        self._finish(cache, longer)
+        for chunk_ends in ([522], [512, 522]):
+            with self.subTest(chunk_ends=chunk_ends):
+                shorter = self._prefill(
+                    cache, allocator, pool, shared + list(range(4000, 4010)), chunk_ends
+                )
+                self._finish(cache, shorter)
+        self.assertEqual(
+            allocator.full_available_size() + cache.full_evictable_size(), full_total
+        )
+        self.assertEqual(
+            allocator.swa_available_size() + window_evictable(cache), swa_total
+        )
+
+    def test_boundary_prompts_hit_only_written_windows(self):
+        """A hit leaves at least one window to recompute, whatever the page offset
+        of the cached prompts, and the probe never reads their late-layer rows."""
+        text, other = list(range(2000)), list(range(5000, 7000))
+        cases = [
+            (f"cached {end}", [end], text[:end] + other[:138], hit)
+            for end, hit in ((511, 256), (512, 512), (513, 512))
+        ]
+        for suffix in (127, 128, 129, 255, 256, 257):
+            hit = 1024 if suffix >= 128 else 768
+            fill = [hit + 129, 1224]
+            cases.append((f"suffix {suffix}", fill, text[:1024] + other[:suffix], hit))
+        for shared, longer, hit in ((512, 712, 256), (1280, 1500, 1024)):
+            fill = [hit + 129, longer]
+            cases.append((f"fork {shared}", fill, text[:shared] + other[:10], hit))
+        # The first turn's last 299 tokens were generated.
+        cases.append(("second turn", [999], text[:999] + other[:139], 768))
+        for name, fill, probe, hit in cases:
+            with self.subTest(name):
+                cache, allocator, pool = build_fixture(self.cfg)
+                for end in fill:
+                    req = self._prefill(cache, allocator, pool, text[:end], [end])
+                    retire_window(req, end, cache)
+                    self._finish(cache, req)
+                # match_kv_cache caps every request's key the same way.
+                key = probe[: len(probe) - cache.window_reprefill_tail_tokens()]
+                self.assertEqual(match_prefix(cache, key).device_prefix_len, hit)
+                self._prefill(cache, allocator, pool, probe, [len(probe)])
+
+    def test_branching_prompt_stays_matchable_at_its_end(self):
+        """The branch checkpoint and the held-back window must both leave a hit
+        for the next turn once decode retires the request's own window."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        shared = list(range(512))
+        earlier = self._alloc(allocator, 1024)
+        allocator.free_swa_segment(earlier[:512], start_pos=0)
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", shared + list(range(3000, 3512)))),
+                value=earlier,
+                component_evicted_seqlens={ComponentType.SWA: 512},
+            )
+        )
+        prompt = shared + list(range(4000, 4600))
+        output = list(range(5000, 5300))
+        req, _ = self._make_inflight_req(
+            cache, allocator, pool, prompt, output, allocated=True
+        )
+        req.output_ids = array("q")
+        req.full_untruncated_fill_ids = array("q", prompt)
+        req.swa_branching_seqlen = 512
+        req.extend_end = req.kv.kv_committed_len = len(prompt)
+        checkpoint_kv_cache(req, cache)
+
+        owned = len(prompt) + len(output)
+        req.output_ids = array("q", output)
+        req.kv.kv_committed_len = owned
+        retire_window(req, owned - 1, cache)
+        # The part published while running, before the finish adds the rest.
+        hit = match_prefix(cache, prompt).device_prefix_len
+        self.assertEqual(hit, (len(prompt) - 128) // 256 * 256)
+        self._finish(cache, req)
+        hit = match_prefix(cache, prompt + output).device_prefix_len
+        self.assertEqual(hit, owned // 256 * 256)
 
 
 class TestUnifiedMambaLRUMatchRefresh(

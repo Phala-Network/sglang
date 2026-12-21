@@ -150,6 +150,9 @@ ds_tests=(
     layers/test_engram_private.py
     layers/test_engram_group_shards.py
     layers/test_dsv41_prefill_request_rows.py
+    layers/test_dsv41_late_layer_tail_readers.py
+    model_executor/test_num_token_non_padded_localization.py
+    mem_cache/test_swa_replay_retention.py
     models/test_deepseek_v4_lora_targets.py
     models/test_deepseek_v41_cp_bounded_replay.py
     lora/test_triton_decode_metadata_reuse.py
@@ -221,7 +224,7 @@ printf 'Two B300s are required for live serve validation, CUDA-private Engram, D
 # the vendor platform, where importing the encoder needs no CPU-only kernels.
 "${run[@]}" "${cpu_env[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" \
   -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider \
-  mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k 'swa_branch_checkpoint_keeps or cache_salt_and_extra_key_form_independent_namespaces'
+  mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k 'swa_branch_checkpoint_keeps or cache_salt_and_extra_key_form_independent_namespaces or DecoderReplayKeepsOwnWindow'
 "${run[@]}" "${cpu_env[@]}" -e TRITON_INTERPRET=1 -v "$tmp/$unit:/checks:ro" \
   -v "$tmp/$recipe/kimi:/kimi:ro" -w /checks --entrypoint python "$image" \
   -m pytest -q -rs -p no:cacheprovider "${kimi_tests[@]}" /kimi/test_accept.py

@@ -43,6 +43,16 @@ interval 4, static fraction 0.90, Mamba ratio 0.20 and no aging flag. Pin
 `SGLANG_DISABLE_DFLASH_AUX_GRAPH=1` and `SGLANG_ENABLE_FP8_SMALL_M_W8A16=0` for comparison with r13. Keep fused
 selection and small-M FP8 disabled until the Kimi canary matches r13.
 
+## Decoder bounded replay
+
+Replay is approximate, because the late layers compute only the last 128 prompt
+tokens. Leaving both flags out turns it on with `triton_v2`, so keep the explicit
+`--no-` form wherever it must stay off. Before `fast` or `fast-replay` takes more
+than canary traffic, run `replay_gate.py` against the matching profile without
+replay: `fast-32k` for `fast`, `normal-8k` for `fast-replay`. The script header
+lists the steps and pass thresholds. The late layers run on at most 8192 rows per
+graph (64 requests of 128 tokens), so graphs up to 8192 tokens get no shorter.
+
 ## Production canary acceptance
 
 The operator authorized GPU qualification on the DeepSeek usw27 bridge and one

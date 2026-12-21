@@ -4,6 +4,9 @@ Runs EngramPrivateStager.stage on one TP2 rank's shard without a GPU, so the cop
 the device is not included. Paths alternate on fresh random tokens, so rows are cold
 and load on the machine affects both. Every path's first rows are compared.
 
+--pipelined compares the native path with pipelined staging instead, while the main
+thread is idle or runs small torch operators, as it does when it launches a forward.
+
     python bench_engram_private_staging.py --table-gib 4
 """
 
@@ -58,7 +61,9 @@ def build_layout(table_gib: float) -> EngramLayout:
     )
 
 
-def build_stagers(layout: EngramLayout, paths: list[tuple[bool, int]]) -> dict:
+def build_stagers(
+    layout: EngramLayout, paths: list[tuple[bool, int]], *, pipelined: bool = False
+) -> dict:
     vocab = {str(i): i for i in range(VOCAB)}
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel(vocab)))
     hasher = EngramHasher(layout, tokenizer, 0, VOCAB)
@@ -85,7 +90,53 @@ def build_stagers(layout: EngramLayout, paths: list[tuple[bool, int]]) -> dict:
             name = f"{'native' if native else 'torch'}, {threads} threads"
             stagers[name] = EngramPrivateStager(hasher, embeds, torch.device("cpu"), 1)
             assert (stagers[name].native is not None) == native
+            if pipelined:
+                with envs.SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING.override(True):
+                    stagers[f"pipelined, {threads} threads"] = EngramPrivateStager(
+                        hasher, embeds, torch.device("cpu"), 1
+                    )
+                for stager in stagers.values():
+                    stager.device = torch.device("meta")  # Its copies do nothing.
     return stagers
+
+
+def pipeline_times(stager, batch, *, busy: bool) -> tuple[float, float, float]:
+    """Milliseconds until stage returns, layer 1 is ready and layer 14 is ready."""
+    start = time.perf_counter()
+    staged = stager.stage(batch)
+    times = [time.perf_counter() - start]
+    if isinstance(staged, list):
+        x = torch.zeros(64)
+        for layer in staged:
+            done = []
+            layer.add_done_callback(lambda _: done.append(time.perf_counter() - start))
+            while busy and not layer.done():
+                x = x + 1
+            layer.result()
+            while not done:
+                time.sleep(0)
+            times += done
+    else:
+        times *= 3
+    return tuple(t * 1e3 for t in times)
+
+
+def run_pipelined(stagers: dict, tokens: int, repeats: int) -> None:
+    for busy in (False, True):
+        times = {name: [] for name in stagers}
+        for _ in range(repeats):
+            for name, stager in stagers.items():
+                batch = random_batch(tokens)
+                times[name].append(pipeline_times(stager, batch, busy=busy))
+        for name, rows in times.items():
+            returns, first, last = (statistics.median(c) for c in zip(*rows))
+            low = [min(c) for c in zip(*rows)]
+            print(
+                f"{tokens:6d} tokens, main thread {'busy' if busy else 'idle'}, "
+                f"{name:20s}: returns {returns:5.1f} ({low[0]:.1f}), layer 1 "
+                f"{first:5.1f} ({low[1]:.1f}), layer 14 {last:5.1f} ({low[2]:.1f}) ms",
+                flush=True,
+            )
 
 
 def random_batch(tokens: int) -> SimpleNamespace:
@@ -112,17 +163,25 @@ def main():
     parser.add_argument("--threads", type=int, nargs="+", default=[4, 8])
     parser.add_argument("--repeats", type=int, default=41)
     parser.add_argument("--rank", type=int, default=0, choices=(0, 1))
+    parser.add_argument("--pipelined", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)  # As ModelRunner.load_model does.
     random.seed(args.rank)
 
-    paths = [(native, t) for t in args.threads for native in (False, True)]
+    natives = (True,) if args.pipelined else (False, True)
+    paths = [(native, t) for t in args.threads for native in natives]
     with (
         published_topology(tp_size=2, ranks={"world_rank": args.rank}),
         patch.object(torch.cuda, "stream", return_value=nullcontext()),
     ):
-        stagers = build_stagers(build_layout(args.table_gib), paths)
+        stagers = build_stagers(
+            build_layout(args.table_gib), paths, pipelined=args.pipelined
+        )
         print(f"huge pages: {huge_page_share():.0%} of resident memory")
+        if args.pipelined:
+            for tokens in args.tokens:
+                run_pipelined(stagers, tokens, args.repeats)
+            return
         for tokens in args.tokens:
             batch = random_batch(tokens)
             rows = [s.stage(batch)[0].clone() for s in stagers.values()]

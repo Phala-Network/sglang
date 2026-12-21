@@ -2373,6 +2373,9 @@ class Envs:
     SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS = EnvInt(512)
     # Hash and gather a prefill's cpu_private rows in C++; 0 restores the torch path.
     SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING = EnvBool(True)
+    # Stage them on a worker thread, layer by layer, copying each part to the GPU
+    # while the next is gathered; needs the native path.
+    SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING = EnvBool(False)
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)

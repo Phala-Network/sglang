@@ -17,6 +17,7 @@ import mmap
 import os
 import re
 import time
+from concurrent.futures import Future
 from typing import Optional, Protocol, Tuple
 
 import msgspec
@@ -1636,11 +1637,19 @@ class EngramEmbedding(nn.Module):
         self,
         hash_ids: torch.Tensor,
         layer: int,
-        staged: Optional[tuple[torch.Tensor, torch.cuda.Event]],
+        staged: Optional[
+            tuple[torch.Tensor, torch.cuda.Event]
+            | list[Future[tuple[torch.Tensor, torch.cuda.Event]]]
+        ],
     ) -> torch.Tensor:
         """Dequantize this forward's staged rows and combine the TP column shards."""
         if staged is not None:
-            records, copied = staged
+            if isinstance(staged, list):
+                # Pipelined staging: this layer's records alone, once copies are issued.
+                records, copied = staged[layer].result()
+                layer = 0
+            else:
+                records, copied = staged
             stream = torch.cuda.current_stream()
             stream.wait_event(copied)
             records.record_stream(stream)

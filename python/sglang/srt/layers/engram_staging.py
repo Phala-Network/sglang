@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
@@ -46,9 +46,14 @@ logger = logging.getLogger(__name__)
 # and the event of their copy.
 SharedStagedRows = list[tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]]
 PrivateStagedRows = tuple[torch.Tensor, torch.cuda.Event]
-StagedRows = SharedStagedRows | PrivateStagedRows
+# The pipelined form: one future per engram layer, each of that layer's records alone.
+PipelinedStagedRows = list[Future[PrivateStagedRows]]
+StagedRows = SharedStagedRows | PrivateStagedRows | PipelinedStagedRows
 
 _GATHER_THREADS = 16
+# Not tuned on a GPU: the most tokens of one layer gathered and copied as one part.
+# At 12 columns of 264 bytes that is 3 MiB; copies well below 1 MiB lose bandwidth.
+_PIPELINE_PART_TOKENS = 1024
 
 
 class EngramRowStager:
@@ -244,18 +249,29 @@ class EngramPrivateStager(EngramRowStager):
         # forward own separate buffers. Fence each H2D before reusing its source.
         self._host = {}
         self._copied = {}
-        self.native = (
-            self._native_stager()
-            if envs.SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING.get()
-            else None
-        )
+        self.native = None
+        # One native stager per layer, set only when staging is pipelined.
+        self.layer_natives: Optional[list[Any]] = None
+        if envs.SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING.get():
+            self._init_native()
+        if envs.SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING.get():
+            if self.layer_natives is None:
+                logger.warning(
+                    "Engram pipelined staging is off: it needs the native stager."
+                )
+            else:
+                logger.info(
+                    "Engram pipelined staging is on: %d gather threads, up to %d tokens "
+                    "a part.",
+                    self.threads,
+                    _PIPELINE_PART_TOKENS,
+                )
         for e in embeds:
             e.staged_by_scheduler = True
             e.private_records = e.private_static = self.static
 
-    def _native_stager(self) -> Optional[Any]:
-        """The GIL-free hash and gather, or None to keep the torch path."""
-        hasher = self.hasher
+    def _init_native(self) -> None:
+        """Set up the GIL-free hash and gather; a failed build keeps the torch path."""
         try:
             module = load_engram_native()
         except Exception as exc:
@@ -263,13 +279,25 @@ class EngramPrivateStager(EngramRowStager):
                 "Engram native staging build failed (%s). Using the torch path.",
                 safe_exception_type(exc),
             )
-            return None
-        params = (hasher.token_map, hasher.multipliers, hasher.primes, hasher.offsets)
+            return
+        layers = len(self.embeds)
+        self.native = self._native_stager(module, slice(0, layers))
+        if envs.SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING.get():
+            self.layer_natives = [
+                self._native_stager(module, slice(i, i + 1)) for i in range(layers)
+            ]
+            # One thread, so batches stage in order and it alone owns the buffers.
+            self.pipeline = ThreadPoolExecutor(1)
+
+    def _native_stager(self, module: Any, layers: slice) -> Any:
+        hasher = self.hasher
+        per_layer = (hasher.multipliers, hasher.primes, hasher.offsets)
         image = hasher.image_token_id
         return module.Stager(
-            *(p.cpu().contiguous().numpy() for p in params),
-            [e.records.numpy() for e in self.embeds],
-            [e.row_start for e in self.embeds],
+            hasher.token_map.cpu().contiguous().numpy(),
+            *(p[layers].cpu().contiguous().numpy() for p in per_layer),
+            [e.records.numpy() for e in self.embeds[layers]],
+            [e.row_start for e in self.embeds[layers]],
             self.col_lo,
             self.cols,
             hasher.pad_id,
@@ -277,8 +305,11 @@ class EngramPrivateStager(EngramRowStager):
             MM_PAD_SHIFT_VALUE,
         )
 
-    def _shape(self, count: int) -> tuple[int, int, int, int]:
-        return count, len(self.embeds), self.cols, self.record
+    def _shape(
+        self, count: int, layers: Optional[int] = None
+    ) -> tuple[int, int, int, int]:
+        layers = len(self.embeds) if layers is None else layers
+        return count, layers, self.cols, self.record
 
     def local_ids(self, ids: torch.Tensor) -> torch.Tensor:
         own = ids[:, :, self.col_lo : self.col_lo + self.cols]
@@ -325,13 +356,15 @@ class EngramPrivateStager(EngramRowStager):
         for chunk in chunks:
             chunk.result()
 
-    def _host_rows(self, purpose: str, n: int) -> torch.Tensor:
+    def _host_rows(
+        self, purpose: str, n: int, layers: Optional[int] = None
+    ) -> torch.Tensor:
         """The purpose's host buffer, once its previous copy no longer reads it."""
         if purpose in self._copied:
             self._copied[purpose].synchronize()
         host = self._host.get(purpose)
         if host is None or host.shape[0] < n:
-            host = torch.empty(self._shape(n), dtype=torch.uint8, device="cpu")
+            host = torch.empty(self._shape(n, layers), dtype=torch.uint8, device="cpu")
             self._host[purpose] = host
         return host[:n]
 
@@ -341,12 +374,79 @@ class EngramPrivateStager(EngramRowStager):
         self.gather(local, host)
         return host
 
-    def stage(self, batch: ScheduleBatch) -> Optional[PrivateStagedRows]:
+    def _stage_layers(
+        self,
+        tokens: np.ndarray,
+        blocked: np.ndarray,
+        rows: PipelinedStagedRows,
+    ) -> None:
+        """Gather and copy each layer's rows, the first layer first, and complete its
+        future; the device copies one part while the workers gather the next."""
+        gathers: list[Future] = []
+        try:
+            n = tokens.shape[0]
+            hosts = [
+                self._host_rows(f"extend layer {i}", n, layers=1)
+                for i in range(len(rows))
+            ]
+            step = min(max(64, -(-n // self.threads)), _PIPELINE_PART_TOKENS)
+            parts = [(lo, min(lo + step, n)) for lo in range(0, n, step)]
+            for native, host in zip(self.layer_natives, hosts, strict=True):
+                args = tokens, blocked, host.numpy()
+                for part in parts:
+                    gathers.append(self.pool.submit(native.stage, *args, *part))
+            for i, host in enumerate(hosts):
+                layer_gathers = gathers[i * len(parts) : (i + 1) * len(parts)]
+                rows[i].set_result(self._copy_layer(i, host, parts, layer_gathers))
+            logger.info_once("Engram pipelined staging staged its first prefill.")
+        except BaseException as error:
+            logger.error(
+                "Engram pipelined staging failed (%s); the forward that needs the rows "
+                "raises.",
+                safe_exception_type(error),
+            )
+            try:
+                # Neither a worker nor a copy may still use the host buffers.
+                for gather in gathers:
+                    gather.cancel()
+                wait(gathers)
+                self.copy_stream.synchronize()
+            finally:
+                # Even if the drain fails: the forward waits on these.
+                for future in rows:
+                    if not future.done():
+                        future.set_exception(error)
+
+    def _copy_layer(
+        self,
+        layer: int,
+        host: torch.Tensor,
+        parts: list[tuple[int, int]],
+        gathers: list[Future],
+    ) -> PrivateStagedRows:
+        with torch.cuda.stream(self.copy_stream):
+            records = torch.empty(host.shape, dtype=torch.uint8, device=self.device)
+            for (lo, hi), gather in zip(parts, gathers, strict=True):
+                gather.result()
+                records[lo:hi].copy_(host[lo:hi], non_blocking=True)
+            copied = self.copy_stream.record_event()
+        self._copied[f"extend layer {layer}"] = copied
+        return records, copied
+
+    def stage(
+        self, batch: ScheduleBatch
+    ) -> Optional[PrivateStagedRows | PipelinedStagedRows]:
         if not batch.forward_mode.is_extend_without_speculative():
             return None
+        # A snapshot: the requests may change once this returns.
         windows = self._windows(batch)
         if windows is None:
             return None
+        if self.layer_natives is not None:
+            tokens, blocked = (w.contiguous().numpy() for w in windows)
+            rows: PipelinedStagedRows = [Future() for _ in self.embeds]
+            self.pipeline.submit(self._stage_layers, tokens, blocked, rows)
+            return rows
         if self.native is not None:
             host = self._host_rows("extend", windows[0].shape[0])
             self._gather_native(*windows, host)

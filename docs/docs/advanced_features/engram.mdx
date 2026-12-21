@@ -223,6 +223,11 @@ container at startup, and the server keeps the slower torch path if the build fa
 same bytes. `SGLANG_ENGRAM_PRIVATE_GATHER_THREADS` (default 4 per rank) bounds the
 workers of either path.
 
+`SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING=1` (default off) moves the native path to a
+worker thread. The scheduler launches the forward at once, the rows of the first Engram
+layer are staged before those of the next, and the GPU copies one part while the CPU
+gathers the following one. Each Engram layer waits only for its own rows.
+
 ## Removed environment variables
 
 Earlier releases chose the placement with environment variables. SGLang 1.0 removed them: a server

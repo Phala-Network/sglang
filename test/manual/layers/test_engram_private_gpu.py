@@ -3,6 +3,7 @@
 torchrun --standalone --nproc-per-node=2 test/manual/layers/test_engram_private_gpu.py
 """
 
+import itertools
 import os
 import sys
 from pathlib import Path
@@ -19,6 +20,7 @@ from sglang.srt.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.engram_staging import EngramPrivateStager
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.test_utils import publish_build_topology
@@ -27,12 +29,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "registered/unit/la
 from test_engram_private import LAYOUT, load_tables, tiny_hasher
 
 
-def validate(mxfp4, device):
+def validate(mxfp4, device, pipelined):
     embeds, tables = load_tables(mxfp4)
     tables = [(w.to(device), s.to(device)) for w, s in tables]
     hasher = tiny_hasher(device)
     capacity = 18
-    stager = EngramPrivateStager(hasher, embeds, device, capacity)
+    with envs.SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING.override(pipelined):
+        stager = EngramPrivateStager(hasher, embeds, device, capacity)
 
     def reference(i, ids):
         weight, scale = tables[i]
@@ -59,6 +62,7 @@ def validate(mxfp4, device):
         encoder_swa_reset=None,
     )
     staged = stager.stage(extend)
+    assert isinstance(staged, list) == pipelined
     windows = stager._windows(extend)
     ids, _ = hasher.hash_windows(*windows)
     for i, e in enumerate(embeds):
@@ -120,8 +124,8 @@ def main():
     publish_build_topology(world_rank=rank, tp_size=2, ep_size=2)
     initialize_model_parallel(backend="nccl")
     try:
-        for mxfp4 in (False, True):
-            validate(mxfp4, device)
+        for mxfp4, pipelined in itertools.product((False, True), repeat=2):
+            validate(mxfp4, device, pipelined)
         torch.cuda.synchronize(device)
         if rank == 0:
             print(

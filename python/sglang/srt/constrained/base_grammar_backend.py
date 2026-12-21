@@ -224,7 +224,7 @@ class BaseGrammarBackend:
         self.cache_size_bytes = 0
 
     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
-        logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
+        logger.warning("Skip unsupported grammar")
         return InvalidGrammarObject()
 
     @property

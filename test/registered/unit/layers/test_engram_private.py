@@ -24,6 +24,7 @@ from sglang.srt.layers.engram import EngramEmbedding, EngramHasher, EngramLayout
 from sglang.srt.layers.engram_staging import EngramPrivateStager
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.deepseek_v4 import DeepseekV4Model
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -418,6 +419,67 @@ class TestEngramPrivate(CustomTestCase):
                     embed.private_lookup(torch.zeros(3, 6, dtype=torch.int64), i, rows)
             self.assertEqual(seen, [0, 1])
             self.assertEqual(waited, ["copied 0", "copied 1"])
+
+    def test_lookup_break_commits_the_live_batch_history(self):
+        """Decode hashes from this history: a hash that moves into the lookup break
+        must commit the replayed batch's rows, not the capture-time batch's."""
+        own, moved = tiny_hasher("cpu"), tiny_hasher("cpu")
+        ids = torch.tensor([3, 4, 5, 6, 7, 8, 0, 0])
+        rows = SimpleNamespace(
+            embed_rows=lambda ids, batch, cp: torch.zeros(ids.shape[0], 1)
+        )
+        for slots, lens, history in (
+            ([2, 5], [4, 2], [[0, 0, 0], [9, 9, 9]]),
+            ([5, 7], [1, 5], [[1, 2, 3], [3, 4, 5]]),
+        ):
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                req_pool_indices=torch.tensor(slots),
+                extend_seq_lens=torch.tensor(lens),
+                extend_seq_lens_cpu=lens,
+                extend_start_loc=torch.tensor([0, lens[0]]),
+                positions=torch.arange(8) + 3,
+                out_cache_loc=torch.tensor([1] * 6 + [0] * 2),
+                engram_history=torch.tensor(history, dtype=torch.int32),
+            )
+            own(ids, batch)
+            with patch.object(
+                engram,
+                "get_tc_piecewise_forward_context",
+                return_value=SimpleNamespace(forward_batch=batch),
+            ):
+                engram._bcg_engram_embed.run_eager(
+                    rows, torch.zeros(8, 6), False, torch.empty(8, 1), moved, ids
+                )
+            self.assertTrue(own.history[slots].any(-1).all())
+            self.assertTrue(torch.equal(moved.history, own.history))
+
+    def test_only_a_full_private_lookup_break_takes_the_hash(self):
+        """Anywhere else the hash would be lost, or its ids are read."""
+
+        def can_hash(*, records=object(), breaks=True, late=20, on=True):
+            layer = SimpleNamespace(
+                embed=SimpleNamespace(records=records), breaks_graph=lambda _: breaks
+            )
+            model = SimpleNamespace(
+                start_layer=0,
+                end_layer=3,
+                late_layer_start=late,
+                layers=[SimpleNamespace(engram=e) for e in (None, layer, layer)],
+            )
+            with envs.SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP.override(on):
+                return DeepseekV4Model._engram_lookup_can_hash(model, None)
+
+        self.assertTrue(can_hash())
+        self.assertTrue(can_hash(late=None))
+        for kwargs in (
+            {"on": False},
+            {"records": None},
+            {"breaks": False},
+            {"late": 1},
+        ):
+            with self.subTest(**kwargs):
+                self.assertFalse(can_hash(**kwargs))
 
     @unittest.skipUnless(hasattr(mmap, "MADV_HUGEPAGE"), "Linux anonymous mappings")
     def test_native_build_failure_keeps_the_torch_path(self):

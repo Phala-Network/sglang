@@ -228,6 +228,11 @@ worker thread. The scheduler launches the forward at once, the rows of the first
 layer are staged before those of the next, and the GPU copies one part while the CPU
 gathers the following one. Each Engram layer waits only for its own rows.
 
+A prefill still hashes its tokens on the GPU, but only to update the history that decode
+reads. `SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP=1` (default off) runs that update in the prefill
+graph's first Engram break instead of a break of its own.
+`SGLANG_OPT_ENGRAM_EXTEND_HASH=1` (default off) reduces it to two kernels.
+
 ## Removed environment variables
 
 Earlier releases chose the placement with environment variables. SGLang 1.0 removed them: a server

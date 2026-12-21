@@ -4295,6 +4295,26 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay tail misses prompt-logprob rows"
             )
 
+    def _engram_lookup_can_hash(self, forward_batch: ForwardBatch) -> bool:
+        """Whether the first Engram break can commit the hash history: private tables
+        read only the shape of the hash ids, and that break sees every token."""
+        if not envs.SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP.get():
+            return False
+        layer_id, engram = next(
+            (i, self.layers[i].engram)
+            for i in range(self.start_layer, self.end_layer)
+            if self.layers[i].engram is not None
+        )
+        can_hash = (
+            engram.embed.records is not None
+            and engram.breaks_graph(forward_batch)
+            and (self.late_layer_start is None or layer_id < self.late_layer_start)
+        )
+        logger.info_once(
+            "Engram hash in the first lookup break of the prefill graph: %s", can_hash
+        )
+        return can_hash
+
     def _hoist_engram_kv(
         self,
         hash_ids: Optional[torch.Tensor],
@@ -4357,6 +4377,8 @@ class DeepseekV4Model(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
+        # The hasher the first Engram break runs, when it has no break of its own.
+        commit_hasher = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
@@ -4384,7 +4406,12 @@ class DeepseekV4Model(nn.Module):
                 forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
             ):
                 hash_ids = self.engram_hasher.new_hash_ids(input_ids)
-                bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
+                if self._engram_lookup_can_hash(forward_batch):
+                    commit_hasher = self.engram_hasher
+                else:
+                    bcg_deepseek_v4_engram_hash_ids(
+                        self.engram_hasher, input_ids, hash_ids
+                    )
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
         tail = None
@@ -4596,7 +4623,9 @@ class DeepseekV4Model(nn.Module):
                         input_ids=input_ids,
                         cp_all_tokens=cp_extend,
                         gate_basis=gate_basis,
+                        commit_hasher=commit_hasher,
                     )
+                    commit_hasher = None
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)

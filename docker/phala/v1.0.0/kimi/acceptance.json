@@ -1,0 +1,26 @@
+{
+  "source_commit": "26ea43224a02397e473b683a5312716b885c4ea4",
+  "source_tree": "a82d773f6dc4857621da8d24f4a86e855ffb56da",
+  "manifest_sha256": "030c90c60546455e4d093f729217efe4e7abd3c294cd4323ec7a425e026f5957",
+  "gpu": {
+    "boots": 2,
+    "stock_image": "ghcr.io/phala-network/sglang@sha256:0b1f360b10b177309c40abdd6fd611ef3d2fedfac827073dcc2f46dc92320925",
+    "candidate_image_source": "c09b95d784a349d56850812421dee0c92261d864",
+    "adapter_sha256": "963fb48f9b8ac6cbef581963cef797c576812f23c20683c4b3958a4e6340f3bd",
+    "base_ratio": 0.9844,
+    "adapter_ratio": 0.9713,
+    "acceptance_length": {
+      "stock": 2.643,
+      "base": 2.646,
+      "adapter": 2.635
+    },
+    "automated_passed": false,
+    "automated_failures": [
+      "candidate1: missing long radix/KDA hit",
+      "candidate1: missing target replay"
+    ],
+    "operator_passed": true,
+    "operator_note": "Operator approved carrying the r12 Kimi acceptance forward to r13 using the original r9 two-boot results. The only installed file change is the DeepSeek V4 fused compressor fix from sgl-project/sglang#58525. Kimi never executes this path.",
+    "qualification_source": "sglang-v1.0.0-phala-r9"
+  }
+}

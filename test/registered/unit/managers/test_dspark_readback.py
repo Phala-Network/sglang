@@ -3,13 +3,16 @@
 import queue
 import threading
 import unittest
+import weakref
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers import overlap_utils
 from sglang.srt.managers.async_d2h_copy_worker import AsyncD2HCopyWorker, HostCopyDone
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
@@ -208,6 +211,59 @@ class TestDSparkReadback(CustomTestCase):
                     Mock(), result, batch, [True], [[7, 8][:length]]
                 )
         self.assertNotEqual(events.get_nowait(), events.get_nowait())
+
+
+class TestPrefillIdsSideStream(CustomTestCase):
+    def test_host_ids_outlive_their_copy(self):
+        """The copy may still read the host ids after the batch drops them, and the
+        forward must not read the device ids before the copy ends."""
+        steps, hosts = [], []
+
+        class HostIds:
+            def to(self, device, non_blocking):
+                n = len(hosts)
+                hosts.append(weakref.ref(self))
+                steps.append(f"copy {n}")
+                return SimpleNamespace(
+                    record_stream=lambda stream: steps.append(f"keep {n}")
+                )
+
+        def record_event():
+            n = len(hosts) - 1
+
+            def synchronize():
+                self.assertIsNotNone(hosts[n]())
+                steps.append(f"fence {n}")
+
+            return SimpleNamespace(name=f"wait {n}", synchronize=synchronize)
+
+        forward = SimpleNamespace(wait_event=lambda event: steps.append(event.name))
+        with (
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            patch.object(torch.cuda, "current_stream", return_value=forward),
+        ):
+            future_map = SimpleNamespace(
+                device=torch.device("cpu"),
+                prefill_ids_stream=SimpleNamespace(record_event=record_event),
+                _prefill_ids_copy=None,
+                takes_deferred_relay=lambda batch: True,
+            )
+            future_map.copy_prefill_ids = partial(
+                overlap_utils.FutureMap.copy_prefill_ids, future_map
+            )
+            for _ in range(2):
+                batch = SimpleNamespace(
+                    device=torch.device("cpu"),
+                    prefill_input_ids_cpu=HostIds(),
+                    mix_running_indices=None,
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                )
+                overlap_utils.resolve_forward_inputs(batch, future_map)
+        self.assertEqual(
+            steps,
+            ["copy 0", "wait 0", "keep 0", "fence 0", "copy 1", "wait 1", "keep 1"],
+        )
+        self.assertIsNone(hosts[0]())
 
 
 if __name__ == "__main__":

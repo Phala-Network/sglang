@@ -17,6 +17,7 @@ import mmap
 import os
 import re
 import time
+from concurrent.futures import Future
 from typing import Optional, Protocol, Tuple
 
 import msgspec
@@ -1636,11 +1637,19 @@ class EngramEmbedding(nn.Module):
         self,
         hash_ids: torch.Tensor,
         layer: int,
-        staged: Optional[tuple[torch.Tensor, torch.cuda.Event]],
+        staged: Optional[
+            tuple[torch.Tensor, torch.cuda.Event]
+            | list[Future[tuple[torch.Tensor, torch.cuda.Event]]]
+        ],
     ) -> torch.Tensor:
         """Dequantize this forward's staged rows and combine the TP column shards."""
         if staged is not None:
-            records, copied = staged
+            if isinstance(staged, list):
+                # Pipelined staging: this layer's records alone, once copies are issued.
+                records, copied = staged[layer].result()
+                layer = 0
+            else:
+                records, copied = staged
             stream = torch.cuda.current_stream()
             stream.wait_event(copied)
             records.record_stream(stream)
@@ -2121,21 +2130,20 @@ class Engram(nn.Module):
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
         gate_basis: torch.Tensor | None = None,
+        commit_hasher: Optional[EngramHasher] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
-        layer."""
+        layer. ``commit_hasher`` still has to commit this batch's history."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
-            self.embed.staged_by_scheduler
-            and forward_batch is not None
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and is_in_breakable_cuda_graph()
-        ):
+        if self.breaks_graph(forward_batch):
             # Every replay stages new rows, so the lookup runs between segments.
             emb = self.embed.new_rows(hash_ids)
-            _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
+            _bcg_engram_embed(
+                self, hash_ids, cp_all_tokens, emb, commit_hasher, input_ids
+            )
         else:
+            assert commit_hasher is None
             emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
         if x.shape[0] == 0:
             # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
@@ -2146,6 +2154,15 @@ class Engram(nn.Module):
             self.project(emb),
             input_ids=input_ids,
             gate_basis=gate_basis,
+        )
+
+    def breaks_graph(self, forward_batch: Optional[ForwardBatch]) -> bool:
+        """Whether this forward's lookup is a break of the prefill graph."""
+        return (
+            self.embed.staged_by_scheduler
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and is_in_breakable_cuda_graph()
         )
 
     def project(self, emb: torch.Tensor) -> torch.Tensor:
@@ -2219,8 +2236,15 @@ class Engram(nn.Module):
 
 @eager_on_graph
 def _bcg_engram_embed(
-    engram: Engram, hash_ids: torch.Tensor, cp_all_tokens: bool, out: torch.Tensor
+    engram: Engram,
+    hash_ids: torch.Tensor,
+    cp_all_tokens: bool,
+    out: torch.Tensor,
+    commit_hasher: Optional[EngramHasher],
+    input_ids: torch.Tensor,
 ) -> None:
     # A replay builds a fresh batch; the capture-time one stages no rows.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    if commit_hasher is not None:
+        commit_hasher(input_ids, forward_batch)
     out.copy_(engram.embed_rows(hash_ids, forward_batch, cp_all_tokens))

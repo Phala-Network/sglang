@@ -18,7 +18,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.utils import is_pin_memory_available
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, ints_by_kernel
 
 
 class PrefillPlacement(NamedTuple):
@@ -92,12 +92,18 @@ class TargetHiddenKvInjector:
 
         device = self.model_runner.device
         pin_memory = is_pin_memory_available(device)
-        ctx_lens = torch.tensor(
-            batch.extend_lens, dtype=torch.int32, pin_memory=pin_memory
-        ).to(device, non_blocking=True)
-        draft_seq_lens = torch.tensor(
-            batch.prefix_lens, dtype=torch.int32, pin_memory=pin_memory
-        ).to(device, non_blocking=True)
+        lens = ints_by_kernel(
+            [*batch.extend_lens, *batch.prefix_lens], dtype=torch.int32, device=device
+        )
+        if lens is not None:
+            ctx_lens, draft_seq_lens = lens.view(2, -1)
+        else:
+            ctx_lens = torch.tensor(
+                batch.extend_lens, dtype=torch.int32, pin_memory=pin_memory
+            ).to(device, non_blocking=True)
+            draft_seq_lens = torch.tensor(
+                batch.prefix_lens, dtype=torch.int32, pin_memory=pin_memory
+            ).to(device, non_blocking=True)
         positions, _ = compute_position(
             self.model_runner.prefill_attention_backend_str,
             draft_seq_lens,

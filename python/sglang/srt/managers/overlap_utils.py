@@ -147,7 +147,12 @@ def resolve_forward_inputs(
     if future_map is not None and not future_map.takes_deferred_relay(batch):
         future_map.flush_deferred_relay()
     if batch.prefill_input_ids_cpu is not None:
-        prefill_gpu = batch.prefill_input_ids_cpu.to(batch.device, non_blocking=True)
+        if future_map is not None and future_map.prefill_ids_stream is not None:
+            prefill_gpu = future_map.copy_prefill_ids(batch.prefill_input_ids_cpu)
+        else:
+            prefill_gpu = batch.prefill_input_ids_cpu.to(
+                batch.device, non_blocking=True
+            )
         if batch.mix_running_indices is not None:
             # Keep mix_running_indices (= the mixed-in running batch's req_pool_indices, freed
             # after merge_batch) alive on the forward stream until this gather completes.
@@ -375,6 +380,11 @@ class FutureMap:
         else:
             self.new_seq_lens_cpu_pinned = None
             self.fwd_prepare_d2h_stream = None
+        self.prefill_ids_stream = None
+        if _is_cuda and envs.SGLANG_OPT_PREFILL_IDS_SIDE_STREAM.get():
+            self.prefill_ids_stream = torch.cuda.Stream(self.device)
+        # The last side-stream copy's host ids and its event.
+        self._prefill_ids_copy: Optional[tuple[torch.Tensor, torch.cuda.Event]] = None
         self.need_topk = False
         self.need_hidden_states = False
         self.topk_p_buf = None
@@ -463,6 +473,22 @@ class FutureMap:
             self.defer_relay(future_indices, payload, draft_input)
             return
         self.stash(future_indices, payload)
+
+    def copy_prefill_ids(self, host: torch.Tensor) -> torch.Tensor:
+        """``host`` on the device, copied on ``prefill_ids_stream`` and ready for the
+        current stream."""
+        if self._prefill_ids_copy is not None:
+            # The previous host ids are released below; their copy must be over.
+            self._prefill_ids_copy[1].synchronize()
+        with torch.cuda.stream(self.prefill_ids_stream):
+            ids = host.to(self.device, non_blocking=True)
+            copied = self.prefill_ids_stream.record_event()
+        self._prefill_ids_copy = host, copied
+        logger.info_once("Prefill input ids: copied the first batch on a side stream.")
+        stream = torch.cuda.current_stream()
+        stream.wait_event(copied)
+        ids.record_stream(stream)
+        return ids
 
     def takes_deferred_relay(self, batch: ScheduleBatch) -> bool:
         """The batch is the deferred round's own, with its rows unchanged."""

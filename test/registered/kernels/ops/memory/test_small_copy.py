@@ -5,7 +5,11 @@ from unittest import mock
 import torch
 
 from sglang.kernels.ops.memory import small_field_copy as small_field_copy_module
-from sglang.kernels.ops.memory.small_copy import _small_copy_kernel, try_small_copy
+from sglang.kernels.ops.memory.small_copy import (
+    _small_copy_kernel,
+    host_ints_to_device,
+    try_small_copy,
+)
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -62,6 +66,14 @@ class TestSmallCopy(CustomTestCase):
                 self.assertTrue(try_small_copy(dsts, srcs))
                 for d, s in zip(dsts, expected):
                     self.assertTrue(torch.equal(_as_bytes(d), _as_bytes(s)))
+
+    def test_host_ints(self):
+        edges = [0, 1, -1, 16, -(1 << 27), (1 << 27) - 1]
+        for n, dtype in itertools.product((1, 3, 6, 256, 257), _DTYPES[4:6]):
+            with self.subTest(n=n, dtype=dtype):
+                values = list(itertools.islice(itertools.cycle(edges), n))
+                out = host_ints_to_device(values, dtype, "cuda")
+                self.assertEqual((out.dtype, out.tolist()), (dtype, values))
 
     def test_cast_and_mrope_graph(self):
         for n in (1, 4, 128, 2048):

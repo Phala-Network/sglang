@@ -828,6 +828,14 @@ class Envs:
     # forward; typically KV-cache transfers that use DMA instead of a 2-block SM
     # copy kernel, so as not to disturb persistent kernels.
     SGLANG_ENABLE_MLP_SYNC_METADATA_FILL = EnvBool(False)
+    # Write host integer lists (async_h2d, up to 256 values) and the metadata above
+    # with a kernel launch. Under Confidential Computing async_h2d otherwise copies
+    # from pageable memory and waits for all work queued on the stream.
+    SGLANG_OPT_H2D_INTS_BY_KERNEL = EnvBool(False)
+    # Copy a prefill's input ids on a stream of their own. A pageable copy
+    # (Confidential Computing) can wait for its stream, and the forward stream
+    # still runs the previous forward.
+    SGLANG_OPT_PREFILL_IDS_SIDE_STREAM = EnvBool(False)
     # PP: skip output send/recv when the entire batch consists of non-final chunked prefill requests,
     # since process_batch_result_prefill discards next_token_ids for those anyway.
     SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM = EnvBool(False)
@@ -2369,6 +2377,9 @@ class Envs:
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+    # cpu_private tables: update the hash history in the prefill graph's first Engram
+    # break instead of a break of its own; the staged rows need no device hash ids.
+    SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP = EnvBool(False)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
@@ -2378,6 +2389,9 @@ class Envs:
     SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS = EnvInt(512)
     # Hash and gather a prefill's cpu_private rows in C++; 0 restores the torch path.
     SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING = EnvBool(True)
+    # Stage them on a worker thread, layer by layer, copying each part to the GPU
+    # while the next is gathered; needs the native path.
+    SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING = EnvBool(False)
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)

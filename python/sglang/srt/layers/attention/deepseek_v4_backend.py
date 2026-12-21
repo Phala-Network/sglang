@@ -87,6 +87,7 @@ from sglang.srt.layers.attention.dsv4.online_c128_mtp import OnlineC128MTPContro
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
     SparsePrefillKVBuffer,
+    low_ratio_index_sources,
     use_dsv4_q8kv8_sparse_prefill,
 )
 from sglang.srt.layers.attention.dsv4.v41_indexer import (
@@ -1538,6 +1539,16 @@ class DeepseekV4AttnBackend(
 
         self.is_dspark_draft = model_runner.is_draft_worker and spec_alg.is_dspark()
         self.is_draft_runner = model_runner.is_draft_worker
+        # Layers whose combined prefill indices follow from an index-source layer.
+        self.shared_index_sources: Dict[int, int] = {}
+        if (
+            self.low_ratios
+            and not self.is_draft_runner
+            and envs.SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES.get()
+        ):
+            self.shared_index_sources = low_ratio_index_sources(
+                self.token_to_kv_pool.compression_ratios, cfg.index_source_layer_ids
+            )
         self._verify_mask = None
         self.cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
         # Once a draft runner glues this prep (glue_draft_metadata): the draft
@@ -4854,7 +4865,11 @@ class DeepseekV4AttnBackend(
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
-                compress_ratio, core_attn_metadata, extra_page_size
+                compress_ratio,
+                core_attn_metadata,
+                extra_page_size,
+                layer_id=layer_id,
+                index_source=self.shared_index_sources.get(layer_id),
             )
             if use_cutedsl_h16 and compress_ratio == 128:
                 combined_indices, combined_lens = cache.get_c128_combined(
@@ -5083,7 +5098,11 @@ class DeepseekV4AttnBackend(
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
-                compress_ratio, core_attn_metadata, extra_page_size
+                compress_ratio,
+                core_attn_metadata,
+                extra_page_size,
+                layer_id=layer_id,
+                index_source=self.shared_index_sources.get(layer_id),
             )
 
             n_compressed = flat_token_ids.shape[0]

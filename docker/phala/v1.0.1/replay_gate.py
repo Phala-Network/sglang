@@ -5,20 +5,27 @@ Production turns it on only after this gate passes on the same image and flags.
 
 Install sgl-eval==0.1.3 (the pin in python/pyproject.toml) in its own virtualenv
 and run the gate with that Python. Put an API key in SGLANG_API_KEY if one is set.
-Use an idle server started with --enable-metrics, --enable-cache-report and
-SGLANG_EXPOSE_OWN_ENV_VARS=1, and send it no /health_generate probes. Collect twice
-from the profile without replay and once from the same profile with it:
+Use an idle server started with --enable-metrics and --enable-cache-report, and send
+it no /health_generate probes. Collect twice from the profile without replay and once
+from the same profile with it, each time with the rendered compose file it runs:
 
     run="python replay_gate.py collect --url http://127.0.0.1:30000 --model M"
-    $run --ceiling 32768 --replay off --out off1.json     # fast-32k
-    $run --ceiling 32768 --replay off --out off2.json     # fast-32k
-    $run --ceiling 32768 --replay on --out on.json        # fast
+    $run --compose off.yaml --ceiling 32768 --replay off --out off1.json  # fast-32k
+    $run --compose off.yaml --ceiling 32768 --replay off --out off2.json  # fast-32k
+    $run --compose on.yaml --ceiling 32768 --replay on --out on.json      # fast
     python replay_gate.py compare off1.json off2.json on.json
 
 For fast-replay use --ceiling 8192, with normal-8k as the off side. The ceiling and
 switch are read from /server_info and must match the flags. compare requires every
-other field there to be equal, including the environment, except the ones listed in
-MAY_DIFFER and LIVE_STATE. Records keep only a digest of each field.
+other field there to be equal, except the ones listed in MAY_DIFFER and LIVE_STATE.
+Records keep only a digest of each field.
+
+The image digest, entrypoint and environment come from the compose service whose
+command is the server's launch command, and must be equal too. The gate cannot tell
+whether that file is the deployed one, so use the attested one. If the server exposes
+its environment, it must agree with the file. Values of variables named like a secret
+are never read into a record; compare lists their names. Any other value that is
+filled in at deploy time or looks like a secret is refused.
 
 The second off run measures ordinary batch noise, since greedy output is not
 bitwise stable on this backend. Records hold numbers, digests and pass flags, never
@@ -74,6 +81,7 @@ from uuid import uuid4
 
 import numpy as np
 import requests
+import yaml
 
 SWITCH = "enable_decoder_swa_bounded_replay"
 WORKERS = 32
@@ -137,6 +145,32 @@ LIVE_STATE = {
     "dspark_info_record",
     "step_time_dict",
 }
+
+# Names the engine's environment may use. Any other name is refused, not skipped.
+ENV_PREFIXES = (
+    "CUDA_",
+    "HF_",
+    "NCCL_",
+    "NVIDIA_",
+    "PYTHON",
+    "PYTORCH_",
+    "REQUEST_TIMEOUT",
+    "SGLANG_",
+    "TORCH_",
+    "TORCHINDUCTOR_",
+    "TRANSFORMERS_",
+    "TRITON_",
+)
+# Must match no ordinary engine switch, such as one ending in PER_TOKEN: a withheld
+# value is not compared.
+SECRET_NAME = re.compile(
+    r"SECRET|PASSWORD|CREDENTIAL|(?:^|_)(?:AUTH|PASS|(?<!GRAPH_)KEY|(?<!PER_)TOKEN)$",
+    re.I,
+)
+SECRET_VALUE = re.compile(
+    r"://[^/\s]*@|^(?:sk-|hf_|gh[a-z]_|eyJ|AKIA)|^(?=.*\d)[\w+/=-]{32,}$"
+)
+WITHHELD = "withheld"
 
 # Follows each question so that the question itself leaves the 128-token tail.
 GUIDE = """Please keep the following writing guide in mind while you answer.
@@ -452,6 +486,86 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def compose_service(path, launch_command):
+    """The one compose service that was started with the server's launch command."""
+    matches = []
+    for service in yaml.safe_load(path.read_text())["services"].values():
+        command = service.get("command") or []
+        if isinstance(command, list) and "--model-path" in command:
+            # Compose writes a literal dollar sign as two.
+            words = " ".join(map(str, command)).replace("$$", "$").split()
+            if launch_command.split()[-len(words) :] == words:
+                matches.append(service)
+    require(
+        len(matches) == 1,
+        "exactly one compose service must have the server's launch command",
+    )
+    return matches[0]
+
+
+def compose_environment(service):
+    """Map each variable to its value, or to None if the value is withheld."""
+    require(
+        not {"env_file", "extends"} & service.keys(),
+        "the compose service takes settings from another file",
+    )
+    raw = service.get("environment") or {}
+    if isinstance(raw, list):
+        rows = [row.partition("=") for row in raw]
+        raw = {name: value if equals else None for name, equals, value in rows}
+    require(
+        all(name.startswith(ENV_PREFIXES) for name in raw),
+        "a compose variable is outside ENV_PREFIXES",
+    )
+    environment, refused = {}, []
+    for name, value in raw.items():
+        text = str(value)
+        if SECRET_NAME.search(name):
+            environment[name] = None
+        elif (
+            type(value) not in (str, int)
+            or "$" in text.replace("$$", "")
+            or SECRET_VALUE.search(text)
+        ):
+            refused.append(name)
+        else:
+            environment[name] = text.replace("$$", "$")
+    for name in sorted(refused):
+        print(f"FAIL  compose variable cannot be compared: {name}")
+    require(not refused, "the compose file does not fix every variable")
+    return environment
+
+
+def compose_settings(path, launch_command, exposed):
+    """Image, entrypoint and environment, checked against what the server exposes."""
+    service = compose_service(path, launch_command)
+    image = re.search(r"@(sha256:[0-9a-f]{64})$", service["image"])
+    require(image is not None, "the compose image has no digest")
+    environment = compose_environment(service)
+    settings = {
+        "compose image": image[1],
+        "compose entrypoint": digest(service.get("entrypoint")),
+    }
+    for name, value in environment.items():
+        settings[f"compose env {name}"] = WITHHELD if value is None else digest(value)
+    if exposed is not None:
+        # The server lists every registered variable that is set, except secrets.
+        wrong = [
+            name
+            for name, value in environment.items()
+            if value is not None
+            and (name in exposed or name.startswith("SGLANG_"))
+            and exposed.get(name) != value
+        ]
+        for name in sorted(wrong):
+            print(f"FAIL  the server's value differs from the compose file: {name}")
+        require(not wrong, "the server's environment differs from the compose file")
+        for name in exposed.keys() - environment.keys():
+            if name.startswith(ENV_PREFIXES) and not SECRET_NAME.search(name):
+                settings[f"server env {name}"] = digest(exposed[name])
+    return settings
+
+
 def server_settings():
     """The chunk size and a digest of each setting. Fails unless they match the flags."""
     info = request("/server_info")
@@ -466,10 +580,9 @@ def server_settings():
     )
     require(info["page_size"] == PAGE, "the server's page size is not 256")
     (state,) = info.pop("internal_states")
-    require(state.get("env_vars"), "start the server with SGLANG_EXPOSE_OWN_ENV_VARS=1")
-    settings = {k: digest(v) for k, v in info.items() if k not in MAY_DIFFER}
-    for name, value in state.pop("env_vars").items():
-        settings[f"env {name}"] = digest(value)
+    exposed = state.pop("env_vars", None)
+    settings = compose_settings(args.compose, info["launch_command"], exposed)
+    settings |= {k: digest(v) for k, v in info.items() if k not in MAY_DIFFER}
     for name, value in state.items():
         if name not in LIVE_STATE:
             settings[f"state {name}"] = digest(value)
@@ -705,7 +818,8 @@ def check_complete(run, borderline):
         and run["mixed"].keys() == set(MIXED)
         and all(found == expected for found, expected in counts)
         and all(type(flag) is bool for flag in flags)
-        and {"engram_config", "prefill_decode_interval"} <= run["settings"].keys(),
+        and {"compose image", "engram_config", "prefill_decode_interval"}
+        <= run["settings"].keys(),
         "a run is missing required cases",
     )
 
@@ -787,6 +901,9 @@ def compare(off, again, on):
     differ = [n for n in names if len({run["settings"].get(n) for run in runs}) > 1]
     for name in sorted(differ):
         print(f"FAIL  setting differs: {name}")
+    print(f"info  off image {off['settings']['compose image']}")
+    for name in sorted(n for n in names if off["settings"].get(n) == WITHHELD):
+        print(f"info  value withheld, not compared: {name}")
     require(
         not differ and off["ceiling"] == again["ceiling"] == on["ceiling"],
         "the runs used different server settings",
@@ -838,6 +955,9 @@ if __name__ == "__main__":
         "--borderline",
         type=Path,
         help="JSON list, a multiple of 8 and at least 24 prompts",
+    )
+    run.add_argument(
+        "--compose", type=Path, required=True, help="rendered compose file of this run"
     )
     run.add_argument("--ceiling", type=int, choices=(8192, 32768), required=True)
     run.add_argument("--replay", choices=("on", "off"), required=True)

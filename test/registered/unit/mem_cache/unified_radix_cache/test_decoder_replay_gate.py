@@ -22,6 +22,9 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+import yaml
+
+from sglang.srt.environ import _registered_fields
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
@@ -36,6 +39,16 @@ register_cuda_ci(est_time=100, stage="base-b", runner_config="1-gpu-small")
 
 GATE = Path(__file__).parents[5] / "docker/phala/v1.0.1/replay_gate.py"
 SWITCH = "enable_decoder_swa_bounded_replay"
+ENVIRONMENT = {
+    "SGLANG_ENABLE_LORA_DUAL_GRAPH": "1",
+    "SGLANG_MAX_NEW_TOKENS_LIMIT": 262144,
+    "HF_TOKEN": "private-f98cc5",
+    "SGLANG_ADMIN_API_KEY": "${ADMIN_KEY:?required}",
+}
+EXPOSED = {
+    "SGLANG_ENABLE_LORA_DUAL_GRAPH": "1",
+    "SGLANG_MAX_NEW_TOKENS_LIMIT": "262144",
+}
 PROBLEMS = [" ".join(f"w{i}x{j}" for j in range(60)) for i in range(1319)]
 
 
@@ -53,9 +66,22 @@ def tokens_of(text):
 class FakeEngine:
     """Answers deterministically, with a page cache and the real pass counters."""
 
-    def __init__(self, replay, ceiling, fault=None, info=(), env=()):
+    def __init__(
+        self, replay, ceiling, fault=None, info=(), env=(), exposed=None, service=()
+    ):
         self.replay, self.ceiling, self.fault = replay, ceiling, fault
-        self.info, self.env = dict(info), dict(env)
+        self.info, self.exposed = dict(info), exposed
+        flag = "--enable" if replay else "--no-enable"
+        command = ["--model-path", "/hub/m", f"{flag}-decoder-swa-bounded-replay"]
+        command += ["--default-chat-template-kwargs", '{"thinking": true}']
+        self.launch_command = " ".join(command)
+        self.service = {
+            "image": f"ghcr.io/x/sglang:r1@sha256:{'a' * 64}",
+            "entrypoint": ["sh", "-ec", 'exec sglang serve "$$@"'],
+            "command": command,
+            "environment": {**ENVIRONMENT, **dict(env)},
+            **dict(service),
+        }
         self.cache, self.requests = {}, 0
         self.counters = dict(prefill_cuda_graph=0, prefill_none=0, prefill_compute=0)
         self.tools = {case[0]: case[1:] for case in load_gate().tool_cases()}
@@ -75,12 +101,13 @@ class FakeEngine:
         state = dict(
             last_gen_throughput=id(self),
             decode_cuda_graph_bs=[1, 64],
-            env_vars={"SGLANG_ENABLE_LORA_DUAL_GRAPH": "1"} | self.env,
         )
+        if self.exposed is not None:
+            state["env_vars"] = self.exposed
         return {
             **dict.fromkeys(names.split(), "same"),
             SWITCH: self.replay,
-            "launch_command": f"serve {self.replay}",
+            "launch_command": self.launch_command,
             "random_seed": id(self),
             "page_size": 256,
             "chunked_prefill_size": 32768,
@@ -270,25 +297,27 @@ class TestReplayGateRefusals(CustomTestCase):
         server = Server(("127.0.0.1", 0), engine.handler())
         threading.Thread(target=server.serve_forever, daemon=True).start()
         out = Path(tempfile.mkdtemp(dir=cls.directory.name), "run.json")
+        compose = out.with_name("compose.yaml")
+        services = {"proxy": {"image": "proxy"}, "engine": engine.service}
+        compose.write_text(yaml.safe_dump({"services": services}))
         url = f"http://127.0.0.1:{server.server_port}"
         argv = ["collect", "--url", url, "--model", "m", "--ceiling", engine.ceiling]
         argv += ["--replay", "on" if engine.replay else "off", "--out", out]
         try:
-            return run_gate(*argv)[0], out
+            return *run_gate(*argv, "--compose", compose), out
         finally:
             server.shutdown()
             server.server_close()
 
     @classmethod
     def record(cls, engine):
-        error, out = cls.collect(engine)
+        error, _, out = cls.collect(engine)
         assert error is None, error
         return out
 
     def assert_refused(self, engine, reason):
         """Collect must fail, or compare with the run in its place, for a reason."""
-        error, out = self.collect(engine)
-        lines = ""
+        error, lines, out = self.collect(engine)
         if error is None:
             runs = (self.off, self.off, out) if engine.replay else (out, out, self.on)
             error, lines = run_gate("compare", *runs)
@@ -347,12 +376,58 @@ class TestReplayGateRefusals(CustomTestCase):
             ("engram_config", dict(info={"engram_config": {"placement": "other"}})),
             ("prefill_decode_interval", dict(info={"prefill_decode_interval": 1})),
             ("added_later", dict(info={"added_later": 1})),
-            ("env SGLANG_X", dict(env={"SGLANG_X": "0"})),
+            ("compose env SGLANG_X", dict(env={"SGLANG_X": "0"})),
+            ("compose image", dict(service={"image": f"x@sha256:{'b' * 64}"})),
+            ("compose entrypoint", dict(service={"entrypoint": ["sh", "-c", "x"]})),
         ):
             with self.subTest(name):
                 self.assert_refused(
                     FakeEngine(True, 32768, **change), f"FAIL  setting differs: {name}"
                 )
+
+    def test_compose_must_fix_the_environment_of_the_running_server(self):
+        other = ["--model-path", "/hub/other"]
+        name = "SGLANG_ENABLE_LORA_DUAL_GRAPH"
+        cannot = "FAIL  compose variable cannot be compared: "
+        differs = "FAIL  the server's value differs from the compose file: "
+        for reason, change in (
+            ("launch command", dict(service={"command": other})),
+            ("no digest", dict(service={"image": "x/sglang:r1"})),
+            ("another file", dict(service={"env_file": "x.env"})),
+            ("outside ENV_PREFIXES", dict(env={"UNLISTED": "1"})),
+            (cannot + "SGLANG_X", dict(env={"SGLANG_X": "${X:-1}"})),
+            (cannot + "SGLANG_X", dict(env={"SGLANG_X": "$X"})),
+            (cannot + "SGLANG_X", dict(env={"SGLANG_X": None})),
+            (cannot + "SGLANG_X", dict(env={"SGLANG_X": "https://u:p@host"})),
+            (cannot + "HF_X", dict(service={"environment": ["HF_X"]})),
+            (differs + name, dict(exposed=EXPOSED | {name: "0"})),
+            (differs + "SGLANG_X", dict(env={"SGLANG_X": "1"}, exposed=EXPOSED)),
+        ):
+            with self.subTest(reason, change=change):
+                self.assert_refused(FakeEngine(True, 32768, **change), reason)
+
+    def test_exposed_environment_may_agree_with_the_compose_file(self):
+        self.record(FakeEngine(True, 32768, exposed=EXPOSED))
+
+    def test_secret_values_stay_out_of_records_and_output(self):
+        """The runs above carry a token value and a deploy-time placeholder."""
+        output = run_gate("compare", self.off, self.off, self.on)[1]
+        for text in (output, self.off.read_text(), self.on.read_text()):
+            self.assertNotIn("private-f98cc5", text)
+            self.assertNotIn("ADMIN_KEY:", text)
+        for name in ("HF_TOKEN", "SGLANG_ADMIN_API_KEY"):
+            self.assertIn(
+                f"info  value withheld, not compared: compose env {name}", output
+            )
+
+    def test_only_secret_engine_variables_are_withheld(self):
+        """A switch whose name looks like a secret would never be compared."""
+        withheld = load_gate().SECRET_NAME.search
+        fields = list(_registered_fields())
+        self.assertEqual(
+            {field.name for field in fields if withheld(field.name)},
+            {field.name for field in fields if field.secret},
+        )
 
 
 class TestReplayGateExpectedHits(UnifiedRadixCacheCoreFixtures, CustomTestCase):

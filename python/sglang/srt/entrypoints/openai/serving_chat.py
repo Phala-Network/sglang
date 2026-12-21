@@ -3276,7 +3276,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             break
                         code = finish_reason["status_code"]
                         error = self.create_streaming_error_response(
-                            finish_reason.get("message", "Generation aborted."),
+                            "Generation aborted.",
                             code.name,
                             code.value,
                         )
@@ -3533,10 +3533,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     yield chunk
             elif isinstance(e, ToolCallParseError):
                 logger.warning("Tool call parsing failed (%s)", safe_exception_type(e))
+                # ToolCallParseError messages are authored by the detector and omit model output.
                 error = self.create_streaming_error_response(str(e), e.error_type, 500)
                 yield f"data: {error}\n\n"
             else:
-                error = self.create_streaming_error_response(str(e))
+                error = self.create_streaming_error_response("Invalid request")
                 yield f"data: {error}\n\n"
         finally:
             # Closing generate_request runs its cleanup, which aborts the

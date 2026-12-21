@@ -982,6 +982,21 @@ class TestNativeToolLoading(CustomTestCase):
         (item,) = response.output
         self.assertEqual((item.namespace, item.name), ("crm", "create_ticket"))
 
+    def test_undefined_tool_warning_excludes_name(self):
+        sentinel = "private_undefined_tool_sentinel"
+        respond, _, _ = self._responses()
+        with self.assertLogs(
+            "sglang.srt.parser.deepseek_recipe_output", "WARNING"
+        ) as logs:
+            response = respond(
+                _dsml_call(sentinel, order="A-1"),
+                tools=[SEARCH_TOOL, WEATHER_TOOL],
+                input="hi",
+            )
+        self.assertEqual(response.status, "completed")
+        self.assertIn("undefined function", "".join(logs.output))
+        self.assertNotIn(sentinel, "".join(logs.output))
+
     def test_output_keeps_only_what_the_prompt_allows(self):
         """A call to a tool the prompt does not offer is dropped, streamed or not: an
         offered call after it keeps its arguments, and under `none`, or `auto` with

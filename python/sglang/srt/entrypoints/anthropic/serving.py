@@ -1314,16 +1314,8 @@ class AnthropicServing:
             frames.append(_emit(MessageStopEvent()))
             return frames
 
-        def _parse_upstream_error(data_str: str) -> Optional[tuple[str, str]]:
-            """Detect an OpenAI handler streaming-error envelope.
-
-            ``OpenAIServingChat.create_streaming_error_response`` emits
-            ``data: {"error": {"object":"error","message":"...",
-            "type":"BadRequestError","code":400}}``; the regular
-            ChatCompletionStreamResponse validator rejects it. Pull the
-            type/message out so the Anthropic client sees the real
-            failure instead of a generic 'Stream processing error'.
-            """
+        def _upstream_error_type(data_str: str) -> Optional[str]:
+            """Map an OpenAI error code without forwarding upstream diagnostics."""
             try:
                 payload = json.loads(data_str)
             except (json.JSONDecodeError, ValueError):
@@ -1333,14 +1325,12 @@ class AnthropicServing:
             err = payload.get("error")
             if not isinstance(err, dict):
                 return None
-            upstream_message = err.get("message") or "Upstream error"
             code = err.get("code")
-            error_type = (
+            return (
                 ERROR_TYPE_MAP.get(code, "api_error")
                 if isinstance(code, int)
                 else "api_error"
             )
-            return error_type, str(upstream_message)
 
         # Pre-first-chunk errors from the OpenAI generator (e.g. tokenization
         # failure that raises ValueError before any chunk is yielded) would
@@ -1372,7 +1362,7 @@ class AnthropicServing:
                     safe_exception_type(e),
                 )
                 for frame in _flush_on_error(
-                    "invalid_request_error", str(e) or "Request failed"
+                    "invalid_request_error", "Invalid request"
                 ):
                     yield frame
                 return
@@ -1437,17 +1427,10 @@ class AnthropicServing:
             try:
                 chunk = ChatCompletionStreamResponse.model_validate_json(data_str)
             except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as e:
-                # First check whether this is the OpenAI handler's
-                # streaming error envelope (validator rejects it because
-                # it lacks id/choices/created/model). Forwarding the real
-                # type/message keeps the failure debuggable instead of
-                # collapsing every backend error into "Stream processing
-                # error".
-                upstream = _parse_upstream_error(data_str)
-                if upstream is not None:
-                    error_type, error_message = upstream
+                error_type = _upstream_error_type(data_str)
+                if error_type is not None:
                     logger.warning("Forwarding upstream stream error")
-                    for frame in _flush_on_error(error_type, error_message):
+                    for frame in _flush_on_error(error_type, "Stream processing error"):
                         yield frame
                     return
 

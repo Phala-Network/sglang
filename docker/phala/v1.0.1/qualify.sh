@@ -67,6 +67,13 @@ done
 # Mount only Git-exported tests. Runtime imports must come from the image.
 unit=test/registered/unit
 ds_tests=(
+    entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_stream_upstream_error_envelope_is_forwarded
+    entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_stream_pre_first_chunk_value_error_emits_envelope
+    entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_native_tool_debug_excludes_output
+    entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_openai_sse_redacts_failure
+    entrypoints/openai/test_serving_chat.py::ServingChatTestCase::test_streaming_abort_yields_error
+    entrypoints/openai/test_serving_deepseek_recipe.py::TestNativeToolLoading::test_undefined_tool_warning_excludes_name
+    managers/test_mm_shm_error_consensus.py::TestShmRequestFailureConsensus::test_multimodal_failure_excludes_rid_and_diagnostic
     distributed/test_symm_workspace_finalize_order.py
     constrained/test_grammar_log_privacy.py
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_warning_logs_exclude_tool_and_stream_content

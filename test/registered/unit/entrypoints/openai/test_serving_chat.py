@@ -3256,7 +3256,8 @@ class ServingChatTestCase(CustomTestCase):
                 error_chunk_data = json.loads(c[len("data: ") :])
                 break
         self.assertIsNotNone(error_chunk_data, "Error chunk not found in stream")
-        self.assertEqual(error_chunk_data["error"]["message"], err_msg)
+        self.assertEqual(error_chunk_data["error"]["message"], "Generation aborted.")
+        self.assertNotIn(err_msg, "".join(chunks))
         self.assertEqual(error_chunk_data["error"]["code"], err_code.value)
 
         # Ensure the stream stops after the abort error
@@ -5419,6 +5420,55 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                 )
                 self.assertNotIn(sentinel, response.text)
             self.assertNotIn(sentinel, repr(counters.mock_calls))
+
+    def test_openai_sse_redacts_failure(self):
+        from sglang.srt.function_call.core_types import ToolCallParseError
+
+        _use_chat_encoding(self.chat, None)
+        sentinel = "private-openai-stream-sentinel"
+        safe = "Malformed Qwen4 tool call: missing function name"
+        for failure, code, kind, message in (
+            (ValueError(sentinel), 400, "BadRequestError", "Invalid request"),
+            (
+                ToolCallParseError(safe, error_type="malformed_tool_call"),
+                500,
+                "malformed_tool_call",
+                safe,
+            ),
+        ):
+            self._engine([self._event(text="partial"), failure])
+
+            async def run():
+                return [
+                    chunk
+                    async for chunk in self.chat._generate_chat_stream(
+                        Mock(), self._req(), self.fastapi_request
+                    )
+                ]
+
+            chunks = get_or_create_event_loop().run_until_complete(run())
+            self.assertNotIn(sentinel, "".join(chunks))
+            self.assertEqual(chunks[-1], "data: [DONE]\n\n")
+            error = self._frames(chunks)[-1]["error"]
+            self.assertEqual(
+                (error["code"], error["type"], error["message"]), (code, kind, message)
+            )
+
+    def test_native_tool_debug_excludes_output(self):
+        self.chat.tool_call_parser = "qwen3_coder"
+        tools = [Tool(type="function", function={"name": "lookup"})]
+        sentinel = "private-native-tool-sentinel"
+        for text, choice, diagnostic in (
+            ("<tool_call>" + sentinel, "auto", "Unparsed tool call output"),
+            (sentinel, "required", "Unparsed required tool call output"),
+        ):
+            with self.assertLogs(
+                "sglang.srt.entrypoints.openai.serving_chat", "DEBUG"
+            ) as logs:
+                self.chat._process_tool_calls(text, tools, {"type": "length"}, choice)
+            output = "\n".join(logs.output)
+            self.assertIn(diagnostic, output)
+            self.assertNotIn(sentinel, output)
 
     def test_tool_debug_excludes_output(self):
         sentinel = "private-tool-args-sentinel"

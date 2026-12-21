@@ -272,11 +272,12 @@ class TestAnthropicServing(unittest.TestCase):
                 + json.dumps({"error": {"message": sentinel, "type": "api_error"}})
                 + "\n\n",
             ):
-                asyncio.run(
+                events = asyncio.run(
                     _collect_anthropic_events(
                         self._serving([line]), self._anthropic_request()
                     )
                 )
+                self.assertNotIn(sentinel, json.dumps(events))
         output = "\n".join(logs.output)
         for warning in (
             "Invalid JSON tool",
@@ -1255,7 +1256,7 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(message_delta["delta"]["stop_reason"], "max_tokens")
 
     def test_stream_upstream_error_envelope_is_forwarded(self):
-        """OpenAI handler streaming-error JSON must surface real type/message."""
+        """Map the upstream status and discard diagnostic text."""
         upstream_error = {
             "error": {
                 "object": "error",
@@ -1275,7 +1276,8 @@ class TestAnthropicServing(unittest.TestCase):
         )
         err = next(e for e in events if e["type"] == "error")
         self.assertEqual(err["error"]["type"], "invalid_request_error")
-        self.assertEqual(err["error"]["message"], "context length exceeded")
+        self.assertEqual(err["error"]["message"], "Stream processing error")
+        self.assertNotIn("context length exceeded", json.dumps(events))
         # message_stop must still close the stream
         self.assertEqual(events[-1]["type"], "message_stop")
 
@@ -1310,7 +1312,7 @@ class TestAnthropicServing(unittest.TestCase):
                 self, adapted_request, processed_request, raw_request
             ):
                 async def _gen():
-                    raise ValueError("tokenization failed")
+                    raise ValueError("private-tokenization-sentinel")
                     yield  # pragma: no cover
 
                 return _gen()
@@ -1324,7 +1326,8 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertIn("error", types)
         err = next(e for e in events if e["type"] == "error")
         self.assertEqual(err["error"]["type"], "invalid_request_error")
-        self.assertIn("tokenization failed", err["error"]["message"])
+        self.assertEqual(err["error"]["message"], "Invalid request")
+        self.assertNotIn("private-tokenization-sentinel", json.dumps(events))
         self.assertEqual(types[-1], "message_stop")
 
     def test_server_tool_only_with_tool_choice_any_raises_400(self):

@@ -3,6 +3,7 @@ from array import array
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
 
 from sglang.srt.constrained import llguidance_backend as guidance
 from sglang.srt.constrained import xgrammar_backend as xgrammar
@@ -117,3 +118,22 @@ def test_token_rejection_hides_schema_token_history_and_rid(caplog, prefill):
         assert "private-compiler-diagnostic" not in caplog.text
         for private in (SENTINEL, "private-rid", "private-prompt", "78901", "78902"):
             assert private not in output + caplog.text
+
+
+def test_slow_mask_warning_excludes_grammar(caplog):
+    from sglang.srt.sampling import grammar_mask
+
+    class PrivateGrammar(xgrammar.XGrammarGrammar):
+        def __repr__(self):
+            return SENTINEL
+
+    matcher = Mock()
+    matcher.is_terminated.return_value = True
+    grammar = PrivateGrammar(matcher, 32, None, None, SENTINEL)
+    end = torch.tensor([[-1]])
+    with patch.object(grammar_mask, "TREE_TRAVERSE_TIME_THRESHOLD", -1):
+        grammar_mask._generate_token_bitmask(
+            [grammar], end, end, torch.tensor([[7]]), 32
+        )
+    assert "Bit mask generation took" in caplog.text
+    assert SENTINEL not in caplog.text

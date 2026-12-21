@@ -122,8 +122,7 @@ def _mhc_post_combine_norm_decode(
 
 
 def supports_early_pdl_mhc_post() -> bool:
-    cuda = current_arch().cuda
-    return cuda is not None and cuda.sm_version in (100, 103)
+    return current_arch().is_sm(10, 3)
 
 
 def mhc_post_combine_norm_decode(

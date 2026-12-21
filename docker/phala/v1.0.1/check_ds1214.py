@@ -19,7 +19,7 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     _should_record_nolora_graph,
 )
 from sglang.srt.runtime_context import override_platform
-from sglang.srt.server_args import prepare_server_args
+from sglang.srt.server_args import optimization_switches, prepare_server_args
 from sglang.srt.speculative.dspark_components.dspark_config import (
     checkpoint_bundles_dspark_draft,
 )
@@ -118,6 +118,10 @@ profile = sys.argv[3]
 assert profile in (
     "normal-8k",
     "decode",
+    "transfers",
+    "prefill",
+    "max",
+    "max-replay",
     "fast",
     "fast-32k",
     "fast-replay",
@@ -127,8 +131,16 @@ assert profile in (
 )
 optimized = profile != "all-off"
 lora_v2 = optimized and profile != "off-lora_v2"
-ceiling = 32768 if profile in ("fast", "fast-32k") else 8192
-replay = profile in ("fast", "fast-replay")
+maximum = profile in ("max", "max-replay")
+decode = maximum or profile == "decode"
+transfers = maximum or profile == "transfers"
+prefill = maximum or profile == "prefill"
+ceiling = (
+    32768
+    if maximum or profile in ("fast", "fast-32k", "decode", "transfers", "prefill")
+    else 8192
+)
+replay = profile in ("fast", "fast-replay", "max-replay")
 if replay:
     argv[argv.index("--no-enable-decoder-swa-bounded-replay")] = (
         "--enable-decoder-swa-bounded-replay"
@@ -158,6 +170,7 @@ with (
     args.resolve_once()
     args.check_server_args()
     cfg = resolving_view(args)
+    assert optimization_switches(args)["enable_decoder_swa_bounded_replay"] is replay
     assert not post_capture_kv_sizing_plan(args)
     assert not envs.SGLANG_LOG_PREFILL_GRAPH_TIMING.get()
 
@@ -223,7 +236,12 @@ with (
             budget(text.compress_ratios, ceiling, graph_projections=True)[0]
             <= budget(text.compress_ratios, ceiling)[0] + ceiling * (16 << 10) + ceiling
         )
-        shared, reserve = budget(text.compress_ratios, ceiling)
+        shared, reserve = budget(
+            text.compress_ratios,
+            ceiling,
+            graph_attention_rows=0,
+            graph_projections=prefill,
+        )
         assert shared > ceiling * 64 * 512 * 2 and reserve >= 2 << 30
         _check_prefill_memory("before capture", 14, shared + reserve)
         for required in (shared + reserve, reserve):
@@ -261,27 +279,27 @@ with (
         )
     )
     assert _should_record_nolora_graph(runner) == lora_v2
-    # Off outside ds-decode.env until the GPU checks in README.md pass.
-    for switch in (
-        envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT,
-        envs.SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER,
-        envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE,
-        envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD,
-        envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD,
-        envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH,
-        envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH,
-        envs.SGLANG_OPT_SCHEDULER_SHM_SYNC,
-    ):
-        assert switch.get() == (profile == "decode")
-    # Its draws are shared by all requests and are not proven unpredictable.
-    assert not envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
     for switch, expected in (
+        (envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE, decode),
+        (envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD, decode),
+        (envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, decode),
+        (envs.SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING, transfers),
+        (envs.SGLANG_OPT_H2D_INTS_BY_KERNEL, transfers),
+        (envs.SGLANG_OPT_PREFILL_IDS_SIDE_STREAM, transfers),
+        (envs.SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP, transfers),
+        (envs.SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES, prefill),
+        (envs.SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD, prefill),
+        (envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS, prefill),
+        (envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS, 0),
+        (envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT, False),
+        (envs.SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER, False),
+        (envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD, False),
+        (envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH, False),
+        (envs.SGLANG_OPT_SCHEDULER_SHM_SYNC, False),
         (envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16, optimized),
         (envs.SGLANG_ENABLE_SM103_MHC_MIX, optimized),
         (envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS, optimized),
         (envs.SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING, optimized),
-        (envs.SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD, optimized),
-        (envs.SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES, optimized),
         (envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST, optimized),
         (envs.SGLANG_ENABLE_LORA_DUAL_GRAPH, lora_v2),
         (
@@ -292,9 +310,6 @@ with (
         (envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION, False),
     ):
         assert switch.is_set() and switch.get() == expected
-    # Off until the GPU checks in README.md pass.
-    assert not envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS.get()
-    assert not envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS.get()
     assert envs.SGLANG_ENGRAM_DROP_PAGE_CACHE.get() == (
         "auto" if optimized else "always"
     )

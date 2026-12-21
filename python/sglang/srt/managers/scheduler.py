@@ -441,7 +441,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.server_args import PortArgs, ServerArgs, optimization_switches
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
@@ -8178,6 +8178,7 @@ def configure_scheduler_process(
     # The PID suffix is parsed by debug_utils/log_parser.py; keep them in sync.
     configure_logger(server_args, prefix=f"{prefix} PID%(process)d")
     suppress_other_loggers()
+    logger.info("Optimization switches: %s", optimization_switches(server_args))
 
     # Set cpu affinity to this gpu process
     if envs.SGLANG_SET_CPU_AFFINITY.get():

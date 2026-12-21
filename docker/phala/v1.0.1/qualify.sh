@@ -91,10 +91,11 @@ then
   exit 1
 fi
 test ! -s "$tmp/native.log" || { echo "Unexpected native grammar diagnostics" >&2; exit 1; }
-for profile in normal-8k decode fast fast-32k fast-replay all-off off-lora_v2 off-async_readback; do
+for profile in normal-8k max decode transfers prefill max-replay fast fast-32k fast-replay all-off off-lora_v2 off-async_readback; do
   switches=(--env-file "$recipe/ds-canary.env")
   case "$profile" in
-    decode) switches+=(--env-file "$recipe/ds-decode.env") ;;
+    decode|transfers|prefill) switches+=(--env-file "$recipe/ds-$profile.env") ;;
+    max|max-replay) switches+=(--env-file "$recipe/ds-decode.env" --env-file "$recipe/ds-transfers.env" --env-file "$recipe/ds-prefill.env") ;;
     all-off) switches=(--env-file "$recipe/ds-fallback.env") ;;
     off-lora_v2) switches+=(-e SGLANG_ENABLE_LORA_DUAL_GRAPH=0) ;;
     off-async_readback) switches+=(-e SGLANG_DSPARK_ENABLE_ASYNC_D2H=0) ;;
@@ -202,6 +203,7 @@ ds_tests=(
     model_executor/test_segment_timer.py
     model_executor/runner/test_decode_cuda_graph_runner.py::TestSkipPrefilledInputs
     spec/test_dspark_prefill_placement.py
+    utils/test_common.py::TestIntsByKernel
 )
 kimi_tests=(
     mem_cache/test_hicache_direct.py

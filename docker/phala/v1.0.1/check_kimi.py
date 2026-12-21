@@ -14,7 +14,7 @@ def check_kimi(base, draft, adapter):
         device_uses_allocator,
     )
     from sglang.srt.runtime_context import override_platform
-    from sglang.srt.server_args import prepare_server_args
+    from sglang.srt.server_args import optimization_switches, prepare_server_args
 
     argv = [
         "--model-path",
@@ -141,6 +141,7 @@ def check_kimi(base, draft, adapter):
         args.resolve_once()
         args.check_server_args()
         cfg = resolving_view(args)
+        assert optimization_switches(args)["cuda_graph_max_bs_prefill"] == 8192
         assert not post_capture_kv_sizing_plan(args)
         assert not envs.SGLANG_LOG_PREFILL_GRAPH_TIMING.get()
         assert not envs.SGLANG_ENABLE_RANK_CONSENSUS_CHECKER.get()
@@ -172,6 +173,22 @@ def check_kimi(base, draft, adapter):
         assert envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
         for switch, expected in (
             (envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING, False),
+            (envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE, False),
+            (envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD, False),
+            (envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, False),
+            (envs.SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING, False),
+            (envs.SGLANG_OPT_H2D_INTS_BY_KERNEL, False),
+            (envs.SGLANG_OPT_PREFILL_IDS_SIDE_STREAM, False),
+            (envs.SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP, False),
+            (envs.SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES, False),
+            (envs.SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD, False),
+            (envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS, False),
+            (envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS, 0),
+            (envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT, False),
+            (envs.SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER, False),
+            (envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD, False),
+            (envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH, False),
+            (envs.SGLANG_OPT_SCHEDULER_SHM_SYNC, False),
             (envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION, False),
             (envs.SGLANG_DISABLE_DFLASH2_FUSED_SELECT, True),
             (envs.SGLANG_DISABLE_DFLASH_AUX_GRAPH, True),
@@ -196,6 +213,22 @@ if __name__ == "__main__":
     # Apply before SGLang imports so import-time environment reads match startup.
     os.environ.update(
         SGLANG_ENABLE_DFLASH_DRAFT_KV_RING="0",
+        SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE="0",
+        SGLANG_OPT_DSV41_DSPARK_MID_FOLD="0",
+        SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH="0",
+        SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING="0",
+        SGLANG_OPT_H2D_INTS_BY_KERNEL="0",
+        SGLANG_OPT_PREFILL_IDS_SIDE_STREAM="0",
+        SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP="0",
+        SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES="0",
+        SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD="0",
+        SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS="0",
+        SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS="0",
+        SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT="0",
+        SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER="0",
+        SGLANG_OPT_DSV41_DSPARK_POST_FOLD="0",
+        SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH="0",
+        SGLANG_OPT_SCHEDULER_SHM_SYNC="0",
         SGLANG_OPT_DSV41_BLOCKWISE_REJECTION="0",
         SGLANG_DISABLE_DFLASH2_FUSED_SELECT="1",
         SGLANG_DISABLE_DFLASH_AUX_GRAPH="1",

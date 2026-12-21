@@ -915,6 +915,7 @@ class DsparkVerifyEpilogue:
 
     def snapshot_accept(self, bs: int) -> BlockAccept:
         """Clone on the forward stream before the next replay reuses the buffers."""
+        # Async D2H can outlive the next replay. Keep both paths cloned (upstream #58130).
         if self._packs_accept_snapshot:
             return self._accept_views(self._accept_storage.clone(), bs)
         views = self.read_accept(bs)

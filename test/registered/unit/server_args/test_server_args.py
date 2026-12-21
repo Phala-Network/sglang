@@ -6070,6 +6070,20 @@ class TestAccessKeyRedaction(CustomTestCase):
         self.assertIsNone(unset["admin_api_key"])
         self.assertIsNone(unset["ssl_keyfile_password"])
 
+    def test_optimization_summary_uses_fixed_switches(self):
+        sentinel = "private-configuration-sentinel"
+        args = prepare_server_args(["--model-path", sentinel, "--api-key", sentinel])
+        with (
+            patch.dict(os.environ, {"SGLANG_OPT_UNRELATED": sentinel}),
+            envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.override(True),
+            envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT.override(False),
+        ):
+            values = server_args_module.optimization_switches(args)
+        self.assertTrue(values["SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH"])
+        self.assertFalse(values["SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT"])
+        self.assertNotIn("random_seed", values)
+        self.assertNotIn(sentinel, str(values))
+
     def test_sampling_seed_is_private(self):
         from sglang.srt.entrypoints.engine import _server_args_for_logging
         from sglang.srt.entrypoints.server_utils import build_server_info

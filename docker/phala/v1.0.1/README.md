@@ -14,35 +14,33 @@ Use `ds-canary.env` as the container env file for the default normal-8k profile 
 All profiles pass --boundary-reduction rs+rsv for the target and draft.
 The fallback uses `ds-fallback.env` and
 `--cuda-graph-backend-prefill disabled --lora-backend triton`.
-Set `SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS`,
-`SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING`,
-`SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES`,
-`SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD` and
-`SGLANG_ENABLE_FP8_SMALL_M_W8A16` to 1 in optimized profiles and 0 in all-off. Omitting flags permits automatic dual graphs and enables both SM103 switches and
-asynchronous DSPARK readback by default. Keep the explicit zeroes for rollback.
-All profiles keep rank consensus enabled, including eager recovery.
-Disable dual graphs with legacy LoRA. Disable only async D2H for readback recovery. Its worker performs process-group collectives
-and terminates the server on divergence.
+The default keeps the behavior of c598350242. Both base env files explicitly
+turn off the additions in #180–182. Recovery keeps rank consensus on. Disable
+dual graphs with legacy Triton. The async readback worker performs process-group
+collectives and terminates the server on divergence.
 
-### Decode switches that are off until checked on B300
+### Opt-in groups
 
-Add `ds-decode.env` after `ds-canary.env` to move small launches of a DSPARK decode step
-into the captured graphs, merge others and synchronize the scheduler ranks through shared
-memory. Remove the file to roll back. Every switch in it also works alone, except
-`SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER`, which does nothing without
-`SGLANG_OPT_DSV41_DSPARK_POST_FOLD`. A batch with a sampled request still accepts outside
-the graph, so the relay, snapshot and Engram commit switches only help greedy batches.
-Keep `SGLANG_OPT_DSV41_BLOCKWISE_REJECTION` off: its draws are shared by all requests and
-are not proven unpredictable. Before using the file in production:
+Start with `ds-canary.env` and a 32768 prefill ceiling. Apply the matching overlay
+for each isolated check. For `max` apply all three overlays. All serving profiles
+keep bounded replay disabled. Each scheduler rank prints one fixed list of
+optimization switches at startup. Check their values before measuring.
 
-- Compare greedy tokens with and without the file at 1, 3 and 16 requests, base and
-  unc, with cached prefixes and after a retraction. They must be identical.
-- Send greedy and temperature 1 requests in one batch, then alternate greedy and mixed
-  batches. The greedy rows must match a run without the file, and the rank consensus
-  checker must stay silent.
-- Check that the first-step logs report the in-graph relay, the fused relay gather and
-  the shared-memory exchange. Record free memory after capture.
-- Compare step time at 1, 3 and 16 requests, at temperature 0 and 1.
+| Profile | Overlay | Enabled work |
+|---|---|---|
+| decode | `ds-decode.env` | Prepare DSPARK inputs once, fold the middle step and accelerate graph fills |
+| transfers | `ds-transfers.env` | Pipeline private Engram staging, use the integer copy kernel, move IDs to a side stream and combine history with lookup |
+| prefill | `ds-prefill.env` | Reuse combined indices, build candidates once and capture source projections |
+
+Keep packed snapshots, fused relay gather, post fold, post-forward graphs,
+scheduler shared-memory synchronization and blockwise rejection at zero.
+A stalled scheduler peer can cause a spin of up to 1800 seconds. Kimi keeps
+all three groups off.
+
+- Compare greedy tokens for base and unc with each group off and on, including
+  cache hits and retractions. Repeat with greedy and temperature 1 requests in
+  the same batch. Greedy rows must match and rank consensus must stay silent.
+- Record free memory after capture and step time at 1, 3 and 16 requests.
 
 The default normal-8k profile, fast-32k and all recovery profiles explicitly
 pass `--no-enable-decoder-swa-bounded-replay`. Fast-32k changes only the
@@ -68,8 +66,10 @@ selection and small-M FP8 disabled until the Kimi canary matches r13.
 
 ## Decoder bounded replay
 
-**The quality gate is under review. Bounded replay must not be enabled in
-production until the gate passes review and a GPU run.**
+**The gate is approved only for the designated drained canary B.** Production
+replay stays disabled until the GPU run passes and the operator inspects the
+off-to-on shift in prompt logprobs. Compare `max-replay` with `max` at the same
+ceiling and settings. Replay-on profiles are qualification cases only.
 
 Replay is approximate because the late layers compute only the last 128 prompt
 tokens. Omitting the flag can enable it automatically with `triton_v2`.
@@ -150,10 +150,9 @@ in an all-reduce.
 
 ## Prefill graph work that is off until checked on B300
 
-`SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS=1024` runs attention inside the
-graph for buckets up to 1024 tokens, with the paged FlashMLA kernel that decode uses.
-The kernel, its split-KV plan and the padding rows differ from the sparse prefill
-kernel, so results can differ in the last bits. Before setting it in a profile:
+**SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS is not approved: do not enable.**
+All profiles pin it to zero. Padded rows can read KV addresses belonging to the
+last live request. The checks below require a reviewed fix first.
 
 - Compare greedy tokens and first-token logprobs with the switch at 0 and 1024, for
   fresh lengths 1, 17, 500, 1000 and 1024, cold and on 8K and 200K cached prefixes,
@@ -173,7 +172,7 @@ indexer projections inside the graph over all bucket rows. GEMMs pick their algo
 by row count, so the projections can round differently from the eager ones, and the
 compressed KV and index keys they produce stay in the prefix cache. Before setting it:
 
-- Repeat the first two checks above with this switch alone, at lengths up to the
+- Compare greedy tokens and first-token logprobs with source projections alone, at lengths up to the
   ceiling, and include LoRA and base requests in one batch.
 - Prefill a prompt whole, then again in chunks that end in different buckets. Compare
   greedy tokens of a follow-up turn on each cached prefix, with the switch off and on.

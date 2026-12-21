@@ -179,7 +179,9 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
             "sglang.test.kits.unified_radix_cache.fixtures.get_device",
             return_value="cpu",
         ):
-            cache, allocator, _ = build_fixture(cfg, tree_core_backend="rust")
+            cache, allocator, _ = build_fixture(
+                cfg, tree_core_backend="rust", use_inspector=False
+            )
         first = _request([_image(1, 16, 16)])
         key = RadixKey.from_req(first, first.origin_input_ids)
         cache.insert(InsertParams(key=key, value=allocator.alloc(len(key))))
@@ -223,7 +225,7 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
                 return_value="cpu",
             ):
                 cache, allocator, pool = build_fixture(
-                    self.cfg, tree_core_backend=backend
+                    self.cfg, tree_core_backend=backend, use_inspector=False
                 )
             first = _request([_image(1, 16, 16)], page_size=0)
             self._insert(

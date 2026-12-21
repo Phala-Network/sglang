@@ -116,7 +116,7 @@ ds_tests=(
     managers/test_tokenizer_manager_rid_cleanup.py::TestRequestLogPrivacy
     managers/test_deferred_output.py
     managers/test_incremental_detokenize.py
-    managers/test_mm_cache_namespace.py::TestMediaCacheNamespace::test_embedding_key_isolated_by_salt_without_changing_padding
+    managers/test_mm_cache_namespace.py
     managers/test_tokenizer_manager_rid_cleanup.py::TestPendingAbortReplay
     mem_cache/test_radix_cache_unit.py::TestRadixCache::test_cache_salt_isolation_is_independent_of_extra_key
     managers/scheduler_components/test_request_retirer.py::TestTakeOutWithoutRelease

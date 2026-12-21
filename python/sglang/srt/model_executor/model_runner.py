@@ -136,6 +136,7 @@ from sglang.srt.layers.dp_attention import (
     require_gathered_buffer,
     require_mlp_sync,
 )
+from sglang.srt.layers.engram_startup import load_stage
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
 from sglang.srt.layers.offloader import (
@@ -864,7 +865,8 @@ class ModelRunner:
         self.maybe_init_elastic_ep()
         self.init_token_oracle()
         self.sampler = create_sampler()
-        self.load_model()
+        with load_stage("model_load"):
+            self.load_model()
         self._prepare_loaded_model()
 
     @_in_model_scope

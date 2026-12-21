@@ -14,11 +14,14 @@ class HrrnRanker(BaseRanker):
     match_plan = QueueMatch()
     falls_back_to_fcfs = True
 
+    def __init__(self, priority_sign: Optional[int] = None):
+        self.priority_sign = priority_sign
+
     @staticmethod
     def _uncached_len(r: Req) -> int:
         """Number of tokens that must actually be prefilled for this req
         (all cache levels, device and host via hicache, counted as cached)."""
-        return max(0, len(r.origin_input_ids) - r.num_matched_prefix_tokens)
+        return max(0, len(r.origin_input_ids) + len(r.output_ids) - r.num_matched_prefix_tokens)
 
     def sort(
         self,
@@ -49,4 +52,7 @@ class HrrnRanker(BaseRanker):
             ratio_delta = waited_tokens / uncached
             return (-ratio_delta, rid)
 
-        waiting_queue.sort(key=_key)
+        if self.priority_sign is None:
+            waiting_queue.sort(key=_key)
+        else:
+            waiting_queue.sort(key=lambda r: ((r.priority or 0) * self.priority_sign, _key(r)))

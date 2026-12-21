@@ -4350,6 +4350,70 @@ def _mamba_insert(core, token_ids, indices, mamba_slot):
     )
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("minimum", [0, 20000])
+def test_hicache_min_prefix_keeps_kv_chain_and_filters_short_states(backend, minimum):
+    with (
+        envs.SGLANG_HICACHE_MIN_PREFIX_TOKENS.override(minimum),
+        get_context().override_server_args(
+            _mamba_cache_chunk_size=64, mamba_max_states_per_path=-1
+        ),
+    ):
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=SimpleNamespace(holds_state_slots=True),
+                token_to_kv_pool_allocator=None,
+                page_size=64,
+                enable_mamba_extra_buffer=True,
+                tree_core_backend=backend,
+                tree_slots=tree_slots_of(
+                    (ComponentType.FULL, ComponentType.MAMBA), checkpoint_interval=64
+                ),
+            )
+        )
+    assert cache._tree_core_backend == backend
+    core = cache.tree_core
+    core.set_hicache_enabled()
+    cache.write_through_threshold = 1
+    writes = []
+
+    # Only DMA is simulated. The tree builds the chain and commits host slots.
+    def copy(node, indices, transfers, sidecars):
+        writes.append((node, indices.numel(), ComponentType.MAMBA in transfers))
+        for transfer in transfers.get(ComponentType.MAMBA, ()):
+            transfer.host_indices = transfer.device_indices + 100
+        return indices + 100000
+
+    cache._execute_kv_backup = copy
+
+    def insert(length, slot, extra_key=None, previous=0):
+        return cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", range(length)), extra_key=extra_key),
+                value=torch.arange(length),
+                mamba_value=torch.tensor([slot]),
+                prev_prefix_len=previous,
+            )
+        ).last_device_node
+
+    base = insert(19968, 1)
+    uid = "\0" + "a" * 32
+    parent = insert(19968, 2, uid)
+    assert writes == ([] if minimum else [(base, 19968, True), (parent, 19968, True)])
+    writes.clear()
+    leaf = insert(20032, 3, uid, previous=19968)
+    expected = [(parent, 19968, False)] if minimum else []
+    assert writes == expected + [(leaf, 64, True)]
+    for node in list(cache.ongoing_write_through):
+        cache._finish_write_through_ack(node)
+    assert core.is_backuped(base) == (minimum == 0)
+    assert core.is_backuped(parent) and core.is_backuped(leaf)
+    assert (ComponentType.MAMBA in core.build_backup_spec(parent)[1]) == bool(minimum)
+    assert not core.build_backup_spec(leaf)[1]
+    core.sanity_check([], [])
+
+
 def test_kv_canary_rows_exclude_mamba_slots():
     core = _mamba_tree_core()
     _mamba_insert(core, [1, 2], [10, 11], 7)

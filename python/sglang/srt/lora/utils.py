@@ -351,6 +351,7 @@ ROW_PARALLELISM_LINEAR_LORA_NAMES = [
     "down_proj_moe",
     "down_proj_shared_moe",
     "wo_ud",
+    "wo_b",
 ]
 DSA_INDEXER_LORA_NAMES = frozenset(
     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
@@ -359,6 +360,8 @@ REPLICATED_LINEAR_LORA_NAMES = [
     "fused_qkv_a_proj_with_mqa",
     "fc1_latent_proj",
     "fc2_latent_proj",
+    "wq_a",
+    "wkv",
     *DSA_INDEXER_LORA_NAMES,
 ]
 # Attention-projection LoRA modules shard on the attention-TP group, which
@@ -378,6 +381,9 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
         "in_proj",
         "in_proj_qkvz",
         "self_attn.gate_proj",
+        "wq_b",
+        "wo_a",
+        "wo_b",
     }
 )
 
@@ -402,6 +408,11 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "fused_qkv_a_proj_with_mqa",
         "q_b_proj",
         "kv_b_proj",
+        "wq_a",
+        "wq_b",
+        "wkv",
+        "wo_a",
+        "wo_b",
     }
     | DSA_INDEXER_LORA_NAMES
     | PRESERVED_LORA_TARGET_NAMES
@@ -427,8 +438,11 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
     dsa_indexer_leaf_names = {
         target_name.split(".")[-1] for target_name in DSA_INDEXER_LORA_NAMES
     }
+    should_apply = getattr(model, "should_apply_lora", None)
     for name, module in model.named_modules():
         if isinstance(module, FusedMoE):
+            if should_apply is not None and not should_apply(name):
+                continue
             raw_names.add("gate_up_proj")
             raw_names.add("down_proj")
         elif isinstance(module, ParallelLMHead):
@@ -436,11 +450,15 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
         elif isinstance(module, VocabParallelEmbedding):
             raw_names.add("embed_tokens")
         elif isinstance(module, LinearBase):
+            if should_apply is not None and not should_apply(name):
+                continue
             parts = name.split(".")
             leaf_name = parts[-1]
             parent_qualified_name = ".".join(parts[-2:])
             if parent_qualified_name in (
-                DSA_INDEXER_LORA_NAMES | PRESERVED_LORA_TARGET_NAMES
+                DSA_INDEXER_LORA_NAMES
+                | PRESERVED_LORA_TARGET_NAMES
+                | {"self_attn.wq_b"}
             ):
                 raw_names.add(parent_qualified_name)
             elif leaf_name in dsa_indexer_leaf_names:

@@ -23,6 +23,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.eviction_policy import get_eviction_policy
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_manager import LoRAManager
@@ -64,6 +65,7 @@ def _lora_manager(slots):
 
     manager = LoRAManager.__new__(LoRAManager)
     manager.max_device_loras = slots
+    manager.lora_backend = BaseLoRABackend(slots, torch.device("cpu"))
     manager.memory_pool = pool
     manager.num_pinned_loras = 0
     manager.loras = {}

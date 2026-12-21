@@ -1339,7 +1339,7 @@ class ExecOffload(msgspec.Struct):
         Optional[Dict[str, Any]],
         Arg(
             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
-            "'placement' gpu|cpu (device memory or host memory; on NPU, "
+            "'placement' gpu|cpu|cpu_private (device, host, or private unregistered host memory; on NPU, "
             "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
             "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "

@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 class EngramPlacement:
     GPU = "gpu"
     CPU = "cpu"
-    ALL = (GPU, CPU)
+    CPU_PRIVATE = "cpu_private"
+    ALL = (GPU, CPU, CPU_PRIVATE)
 
 
 class EngramReplication:
@@ -125,6 +126,15 @@ class EngramConfig:
             ):
                 raise ValueError(
                     "--engram-config: an explicit pool topology requires replication 'none'"
+                )
+        if config.placement == EngramPlacement.CPU_PRIVATE:
+            if config.replication != EngramReplication.NONE:
+                raise ValueError(
+                    f"--engram-config: cpu_private cannot use replication {config.replication!r}."
+                )
+            if config.lookup not in (EngramLookup.AUTO, EngramLookup.ALL_REDUCE):
+                raise ValueError(
+                    f"--engram-config: cpu_private cannot use lookup {config.lookup!r}."
                 )
         if config.replication == EngramReplication.GROUP_SHARDS:
             if config.lookup not in (EngramLookup.AUTO, EngramLookup.PEER_READ):

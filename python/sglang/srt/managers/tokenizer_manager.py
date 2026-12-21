@@ -32,7 +32,7 @@ import traceback
 import uuid
 from array import array
 from collections import deque
-from contextlib import nullcontext
+from contextlib import aclosing, nullcontext
 from datetime import datetime
 from enum import Enum
 from http import HTTPStatus
@@ -85,6 +85,7 @@ from sglang.srt.elastic_ep.topology import (
     physical_ep_size_to_dp_size,
 )
 from sglang.srt.entrypoints.request_headers import prefill_received_ts
+from sglang.srt.entrypoints.request_disconnect import response_disconnect_watched
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -99,7 +100,7 @@ from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
     parse_decision_layout,
 )
-from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
+from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry, kimi_output_enabled
 from sglang.srt.managers.async_dynamic_batch_tokenizer import AsyncDynamicbatchTokenizer
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.embed_types import (
@@ -1329,6 +1330,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
+        # Reject before batch slicing or acquiring any registry references.
+        if obj.lora_id is not None:
+            raise ValueError("lora_id is internal. Select an adapter with lora_path.")
         self.auto_create_handle_loop()
         if has_health_check_rid(obj.rid):
             # Before any state is created for the request.
@@ -1401,10 +1405,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if obj.input_ids is not None and not self._reads_input_ids_late():
                         obj.input_ids = None
                         state.prompt_released = True
-                    async for response in self._wait_one_response(
-                        obj, request, state=state
-                    ):
-                        yield response
+                    async with aclosing(self._wait_one_response(obj, request, state=state)) as responses:
+                        async for response in responses:
+                            yield response
                 else:
                     async for response in self._handle_batch_request(
                         obj, request, request_states
@@ -2832,7 +2835,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request],
     ):
-        if request is None or obj.background:
+        if request is None or obj.background or response_disconnect_watched(request):
             return await send
 
         owner = asyncio.current_task()
@@ -3291,12 +3294,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if (
                     request is not None
                     and not obj.background
+                    and not response_disconnect_watched(request)
                     and await request.is_disconnected()
                 ):
                     # Abort the request for disconnected requests (non-streaming, waiting queue)
                     self.abort_request(obj.rid)
                     # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
+                    raise RequestDisconnected(
                         f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
                     )
                 continue
@@ -3383,6 +3387,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if (
                 request is not None
                 and not obj.background
+                and not response_disconnect_watched(request)
                 and now >= next_disconnect_poll
             ):
                 next_disconnect_poll = now + _REQUEST_STATE_WAIT_TIMEOUT
@@ -3390,7 +3395,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     # Abort the request for disconnected requests (running)
                     self.abort_request(obj.rid)
                     # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
+                    raise RequestDisconnected(
                         f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
                     )
 
@@ -3888,10 +3893,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Abort the request if the client is disconnected.
         async def abort_request():
             await asyncio.sleep(2)
-            rids = [obj.rid] if obj.is_single else obj.rid
-            for rid in rids:
-                if rid in self.rid_to_state:
-                    self.abort_request(rid)
+            # A caller can reuse a completed RID during the grace period. Batch
+            # children are the same objects cached by __getitem__ at registration.
+            owners = (
+                (obj,)
+                if getattr(obj, "is_single", False)
+                else obj.__dict__.get("_sub_obj_cache", {}).values()
+            )
+            for owner in owners:
+                state = self.rid_to_state.get(owner.rid)
+                if state is not None and state.obj is owner:
+                    self.abort_request(owner.rid)
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)
@@ -5395,6 +5407,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _validate_and_resolve_lora(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ) -> None:
+        if (
+            isinstance(obj, GenerateReqInput)
+            and obj.extra_key
+            and kimi_output_enabled(self)
+        ):
+            keys = obj.extra_key if isinstance(obj.extra_key, list) else [obj.extra_key]
+            if any(key and "\0" in key for key in keys):
+                raise ValueError("extra_key contains a reserved NUL separator")
         if not obj.lora_path:
             return
 
@@ -5712,6 +5732,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "priority must be a signed 64-bit integer "
                 "between -9223372036854775808 and 9223372036854775807"
             )
+
+
+class RequestDisconnected(ValueError):
+    """The request's HTTP peer disconnected and its scheduler abort was sent."""
 
 
 class ServerStatus(Enum):

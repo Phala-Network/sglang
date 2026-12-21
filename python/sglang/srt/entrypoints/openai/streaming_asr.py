@@ -172,11 +172,13 @@ async def process_asr_chunk(
     raw_request: Optional[Request] = None,
     routing_key: Optional[str] = None,
     rendered_text: Optional[str] = None,
+    lora_path: Optional[str] = None,
 ) -> str:
     """Run inference on one audio chunk. Shared by the HTTP and WebSocket paths."""
     prompt = (rendered_text or adapter.prompt_template) + state.get_prefix_text()
 
     chunk_request = GenerateReqInput(
+        lora_path=lora_path,
         text=prompt,
         audio_data=audio_data,
         sampling_params=sampling_params,

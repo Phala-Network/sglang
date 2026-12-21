@@ -139,6 +139,16 @@ def check_lora_server_args(server_args: Any):
                 "Expected a list or a dictionary."
             )
 
+        if cfg.lora_paths and (
+            model_config_of(server_args).hf_config.architectures[0]
+            == "KimiK31ForConditionalGeneration"
+        ):
+            from sglang.srt.lora.kimi_k31 import resolve_adapter
+
+            declare_resolution(
+                server_args, "check_lora_server_args", lora_paths=[resolve_adapter(cfg)]
+            )
+
         # Normalize target modules to a set; keep {"all"} as a sentinel
         # that gets resolved model-awarely in lora_manager.init_lora_shapes().
         if cfg.lora_target_modules:

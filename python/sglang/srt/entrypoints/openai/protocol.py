@@ -1099,6 +1099,12 @@ class ChatCompletionRequest(PDRoutingFields):
         "models that expose a maximum-effort tier above 'high'; models that don't "
         "support it treat it the same as 'high'.",
     )
+    include_reasoning: Optional[StrictBool] = Field(
+        default=None,
+        description="Return reasoning content. False hides it without disabling thinking. "
+        "An explicit reasoning.exclude overrides this visibility setting.",
+    )
+    reasoning_exclude: bool = Field(default=False, exclude=True, repr=False)
     thinking: Optional[Any] = Field(
         default=None,
         description="Thinking config such as {'type': 'adaptive'}. 'type' "
@@ -1229,23 +1235,27 @@ class ChatCompletionRequest(PDRoutingFields):
         values = values.copy()
         r = values.get("reasoning")
         thinking = None
+        include_reasoning = values.get("include_reasoning")
+        values["reasoning_exclude"] = include_reasoning is False
 
         if r is not None and isinstance(r, dict):
+            if "exclude" in r:
+                if not isinstance(r["exclude"], bool):
+                    raise ValueError("reasoning.exclude must be a boolean")
+                values["reasoning_exclude"] = r["exclude"]
             effort = r.get("effort")
             if effort is None:
                 effort = r.get("reasoning_effort")
             if effort is not None:
                 values["reasoning_effort"] = _parse_effort(effort, "reasoning effort")
 
-            enabled = (
-                r.get("enabled")
-                if r.get("enabled") is not None
-                else r.get("enable", False)
-            )
+            enabled = r.get("enabled")
+            if enabled is None:
+                enabled = r.get("enable")
             if isinstance(enabled, str):
                 enabled = enabled.strip().lower() in {"1", "true", "yes", "y", "on"}
-            if enabled:
-                thinking = True
+            if enabled is not None:
+                thinking = bool(enabled)
 
         # thinking.effort outranks reasoning.effort and reasoning_effort;
         # chat_template_kwargs still wins, since renderers only fill unset keys.
@@ -1265,6 +1275,9 @@ class ChatCompletionRequest(PDRoutingFields):
         if thinking_type is not None:
             thinking = thinking_type != "disabled"
         elif isinstance(thinking_config, dict) and thinking is None:
+            thinking = True
+
+        if thinking is None and include_reasoning is True:
             thinking = True
 
         enable_thinking_from_effort = False

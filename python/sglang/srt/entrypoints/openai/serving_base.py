@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import AsyncExitStack
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
+import anyio
 import meteorjson
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -13,6 +15,7 @@ from fastapi.responses import StreamingResponse
 from sglang.srt.constants import ROUTING_KEY_HEADER
 from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
 from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
+from sglang.srt.lora.lora_registry import kimi_output_enabled
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability, get_serving
@@ -23,6 +26,38 @@ if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
+
+
+class GenerationStreamingResponse(StreamingResponse):
+    """Close owned generators even if ASGI send fails while they are at yield."""
+
+    def __init__(self, content, *, generation=None, **kwargs):
+        super().__init__(content, **kwargs)
+        self.generation = generation
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._close_generators()
+
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            # Release generation before Starlette runs delayed background tasks.
+            await self._close_generators()
+
+    async def _close_generators(self):
+        # Starlette may cancel the stream's AnyIO scope on disconnect.
+        # Shield awaited cleanup from that scope, then propagate cancellation.
+        with anyio.CancelScope(shield=True):
+            async with AsyncExitStack() as stack:
+                # Close events before generation, even if one close fails or
+                # streaming never starts (for example response.start fails).
+                if self.generation is not None:
+                    stack.push_async_callback(self.generation.aclose)
+                stack.push_async_callback(self.body_iterator.aclose)
 
 
 def request_chat_template_error(
@@ -54,7 +89,16 @@ def request_chat_template_error(
     )
 
 
-# Base class for specific endpoint handlers
+def split_model_parameter(model: str, served: str) -> Tuple[str, Optional[str]]:
+    # Match the full name first because object-storage URIs contain colons.
+    if model == served or ":" not in model:
+        return model, None
+    if model.startswith(f"{served}:"):
+        return served, model[len(served) + 1 :]
+    base, _, suffix = model.partition(":")
+    return base, suffix
+
+
 class OpenAIServingBase(ABC):
     """Abstract base class for OpenAI endpoint handlers"""
 
@@ -68,26 +112,21 @@ class OpenAIServingBase(ABC):
         )
 
     def _parse_model_parameter(self, model: str) -> Tuple[str, Optional[str]]:
-        """Parse 'base-model:adapter-name' syntax to extract LoRA adapter.
+        base, suffix = split_model_parameter(
+            model, self.tokenizer_manager.served_model_name
+        )
+        if suffix is None:
+            return base, None
+        return base.strip(), suffix.strip() or None
 
-        Returns (base_model, adapter_name), preserving an exact served model
-        name even when it contains colons (e.g. an object-storage URI).
-        """
-        if ":" not in model:
-            return model, None
+    @property
+    def kimi_output_enabled(self) -> bool:
+        return kimi_output_enabled(self.tokenizer_manager)
 
-        served_model_name = self.tokenizer_manager.served_model_name
-        if model == served_model_name:
-            return model, None
-
-        # Match the full served name before splitting URI schemes like s3://.
-        if model.startswith(f"{served_model_name}:"):
-            base_model = served_model_name
-            adapter_name = model[len(served_model_name) + 1 :]
-        else:
-            base_model, adapter_name = model.split(":", 1)
-
-        return base_model.strip(), adapter_name.strip() or None
+    def _kimi_output_path(self, model: str) -> Optional[str]:
+        return (
+            self._parse_model_parameter(model)[1] if self.kimi_output_enabled else None
+        )
 
     def _resolve_lora_path(
         self,
@@ -164,9 +203,9 @@ class OpenAIServingBase(ABC):
                 status_code=400,
             )
         except Exception as e:
-            logger.exception(f"Error in request: {e}")
+            logger.error("OpenAI request failed (type=%s)", type(e).__name__)
             return self.create_error_response(
-                message=f"Internal server error: {str(e)}",
+                message="Internal server error",
                 err_type="InternalServerError",
                 status_code=500,
             )

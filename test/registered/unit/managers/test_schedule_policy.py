@@ -209,7 +209,16 @@ class TestSchedulePolicyMediaIdentity(CustomTestCase):
         )
 
 
-class TestHrrn(CustomTestCase):
+class TestHrrn(_ServerArgsTestCase):
+    def test_priority_precedes_cache_hit(self):
+        cold = self.make_req("cold", 100)
+        warm = self.make_req("warm", 1, cached=1)
+        cold.priority, warm.priority = 2, 1
+        for low_first, expected in ((False, [cold, warm]), (True, [warm, cold])):
+            planner = _make_planner("hrrn", priority=True, low_first=low_first)
+            with patch.object(planner, "_compute_prefix_matches", return_value=set()):
+                self.assertEqual(list(planner.calc_priority([warm, cold], processed_tokens=50)), expected)
+
     def make_req(self, rid, prompt_len, *, cached=0, arrived_at=0):
         req = _make_req(rid, "", list(range(prompt_len)))
         req.num_matched_prefix_tokens = cached

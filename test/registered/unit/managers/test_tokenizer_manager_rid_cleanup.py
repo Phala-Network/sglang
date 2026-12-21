@@ -1233,6 +1233,7 @@ def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
 
 def _make_generate_obj(rid, is_single):
     obj = MagicMock(spec=GenerateReqInput)
+    obj.lora_id = None
     obj.routed_dp_rank = None
     obj.is_single = is_single
     obj.rid = rid
@@ -2999,6 +3000,31 @@ class TestPriorityRange(CustomTestCase):
 class TestChatDisconnectAbort(CustomTestCase):
     """Regression tests for Issue #46517: Disconnected chat requests must abort on scheduler."""
 
+    def test_delayed_stream_cleanup_preserves_reused_rid(self):
+        async def drive(batch):
+            tm = _make_tokenizer_manager(self)
+            tm.abort_request = Mock()
+            obj = (
+                GenerateReqInput(input_ids=[[1], [2]], rid=["reused", "pending"])
+                if batch
+                else GenerateReqInput(input_ids=[1], rid="reused")
+            )
+            obj.normalize_batch_and_arguments()
+            tm._init_req_state(obj)
+            cleanup = tm.create_abort_task(obj)
+            replacement = tm.rid_to_state["reused"] = _make_req_state("reused")
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await cleanup()
+            if batch:
+                tm.abort_request.assert_called_once_with("pending")
+            else:
+                tm.abort_request.assert_not_called()
+            self.assertIs(tm.rid_to_state["reused"], replacement)
+
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                asyncio.run(drive(batch))
+
     def test_completed_stream_cleanup_preserves_prefix_related_request(self):
         """Finishing job must not abort job-1 when delayed response cleanup runs."""
 
@@ -3210,10 +3236,12 @@ class TestChatStreamDisconnect(CustomTestCase):
 
     @staticmethod
     def _make_raw_request():
-        raw = Mock()
-        raw.headers = {}
-        raw.is_disconnected = AsyncMock(return_value=False)
-        return raw
+        from starlette.requests import Request
+
+        async def receive():
+            await asyncio.Future()
+
+        return Request({"type": "http", "headers": []}, receive)
 
     async def _start_stream(self, tm, rid):
         """Return the StreamingResponse once the first chunk is ready."""
@@ -3297,8 +3325,7 @@ class TestChatStreamDisconnect(CustomTestCase):
         asyncio.run(drive())
 
     def test_closing_finished_stream_spares_prefix_related_request(self):
-        """Closing a stream whose request already finished must not abort
-        "job-1", which the scheduler would match against rid "job"."""
+        """Closing a finished stream must not send an abort for its old RID."""
         from starlette.requests import ClientDisconnect
 
         async def drive():

@@ -449,6 +449,8 @@ class LoRAManager:
             removed_slot = self.memory_pool.remove_lora(lora_ref.lora_id)
             if removed_slot is not None:
                 self._notify_lora_slots_updated({removed_slot})
+            else:
+                self.lora_backend.invalidate_decode_metadata()
             self.configs.pop(lora_ref.lora_id, None)
             self.loras.pop(lora_ref.lora_id, None)
             self.lora_refs.pop(lora_ref.lora_id, None)
@@ -518,6 +520,7 @@ class LoRAManager:
             self._notify_lora_slots_updated(changed_slots)
 
     def _notify_lora_slots_updated(self, slot_ids: set[int]) -> None:
+        self.lora_backend.invalidate_decode_metadata()
         for layer_modules in self.lora_modules:
             for module in layer_modules.values():
                 notify = getattr(module, "on_lora_slots_updated", None)
@@ -866,7 +869,9 @@ class LoRAManager:
             )
             target_modules = self.target_modules
         elif target_modules:
-            self.target_modules = get_normalized_target_modules(target_modules)
+            self.target_modules = get_normalized_target_modules(
+                target_modules, self.base_model
+            )
         else:
             self.target_modules = set()
 
@@ -910,7 +915,7 @@ class LoRAManager:
                 )
 
             adapter_target_modules = get_normalized_target_modules(
-                config.target_modules
+                config.target_modules, self.base_model
             )
 
             if target_modules is not None:
@@ -989,6 +994,7 @@ class LoRAManager:
         )
 
         self.loras[lora_ref.lora_id] = lora_adapter
+        self.lora_backend.invalidate_decode_metadata()
 
     def load_lora_weights_from_tensors(
         self, lora_ref: LoRARef, tensors: Dict[str, torch.Tensor]
@@ -1012,6 +1018,7 @@ class LoRAManager:
             speculative_algorithm=self.speculative_algorithm,
         )
         self.loras[lora_ref.lora_id] = lora_adapter
+        self.lora_backend.invalidate_decode_metadata()
 
     def load_lora_adapter_from_tensors(
         self,
@@ -1107,6 +1114,7 @@ class LoRAManager:
 
         self.embed_tokens_module: Optional[BaseLayerWithLoRA] = None
         self.lm_head_module: Optional[BaseLayerWithLoRA] = None
+        grouped_modules = getattr(self.base_model, "grouped_lora_modules", ())
 
         # When tie_word_embeddings=True, lm_head is the same Python object as
         # embed_tokens. PyTorch's named_modules() deduplicates by object identity,
@@ -1235,6 +1243,14 @@ class LoRAManager:
                 layer_id = get_layer_id(module_name)
                 if layer_id is None:
                     continue
+                if (
+                    parts[-1] in grouped_modules
+                    and not self.lora_backend.supports_grouped_lora
+                ):
+                    raise ValueError(
+                        f"{module_name} is a grouped projection and requires "
+                        "--lora-backend triton"
+                    )
                 self.lora_modules[layer_id][module_name] = self.set_lora_module(
                     module_name, module
                 )

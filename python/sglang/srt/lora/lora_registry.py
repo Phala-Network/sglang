@@ -24,6 +24,14 @@ from msgspec.structs import fields
 from sglang.srt.utils.aio_rwlock import RWLock
 
 
+def kimi_output_enabled(manager) -> bool:
+    return (
+        getattr(manager, "enable_lora", False) is True
+        and manager.model_config.hf_config.architectures[0]
+        == "KimiK31ForConditionalGeneration"
+    )
+
+
 class ConcurrentCounter:
     """
     An asynchronous counter for managing concurrent tasks that need

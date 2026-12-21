@@ -85,7 +85,9 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     TopLogprob,
 )
+from sglang.srt.entrypoints.request_disconnect import await_response_or_disconnect
 from sglang.srt.entrypoints.openai.serving_base import (
+    GenerationStreamingResponse,
     OpenAIServingBase,
     request_chat_template_error,
 )
@@ -177,21 +179,6 @@ _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
 _QWEN4_THINK_START_TOKEN = "<think>"
 _QWEN4_THINK_END_TOKEN = "</think>"
-
-
-class _ClosingStreamingResponse(StreamingResponse):
-    """Close the body iterator however streaming ends.
-
-    Starlette leaves the iterator suspended when a send fails, and on ASGI
-    spec >= 2.4 it also skips the background task, so nothing would abort the
-    request until the generator is garbage collected.
-    """
-
-    async def stream_response(self, send) -> None:
-        try:
-            await super().stream_response(send)
-        finally:
-            await self.body_iterator.aclose()
 
 
 def _incomplete_tool_call_indices(parser) -> set[int]:
@@ -1208,7 +1195,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 request,
                 finish_reason_type,
             )
-            if reasoning_text:
+            if reasoning_text and request.reasoning_exclude:
+                remaining_logprobs = None
+            elif reasoning_text:
                 usage = None
                 if continuous_usage_stats:
                     usage = UsageProcessor.calculate_token_usage(
@@ -1234,11 +1223,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 remaining_logprobs = None
 
             reasoning_parser = reasoning_parser_dict.get(index)
-            if reasoning_parser is not None and wire.ends_reasoning(
-                index,
-                reasoning_parser.detector,
-                reasoning_text,
-                finishing=finishing,
+            if (
+                reasoning_parser is not None
+                and not request.reasoning_exclude
+                and wire.ends_reasoning(
+                    index,
+                    reasoning_parser.detector,
+                    reasoning_text,
+                    finishing=finishing,
+                )
             ):
                 yield build_sse_content(
                     omit_null_reasoning=wire.omit_null_delta,
@@ -1486,6 +1479,9 @@ class OpenAIServingChat(OpenAIServingBase):
         """Validate that the input is valid."""
         if not request.messages:
             return "Messages cannot be empty."
+
+        if request.reasoning_exclude and not request.separate_reasoning:
+            return "Reasoning output exclusion requires separate_reasoning=true."
 
         template_error = request_chat_template_error(
             request.chat_template_kwargs, self.default_chat_template_kwargs
@@ -3038,11 +3034,38 @@ class OpenAIServingChat(OpenAIServingBase):
         # If validation fails (e.g., context length exceeded), we can still return
         # a proper HTTP 400 error response instead of streaming it as SSE payload.
         try:
-            first_chunk = await generator.__anext__()
+            first_chunk = await await_response_or_disconnect(
+                generator.__anext__(),
+                raw_request,
+                background=adapted_request.background,
+            )
         except ValueError as e:
+            await generator.aclose()
             return self.create_error_response(str(e))
+        except BaseException:
+            await generator.aclose()
+            raise
+
+        if first_chunk.startswith("data:"):
+            try:
+                event = json.loads(first_chunk[5:].strip())
+            except ValueError:
+                event = None
+            if isinstance(event, dict) and isinstance(
+                error := event.get("error"), dict
+            ):
+                status = error.get("code", 400)
+                if isinstance(status, int) and 400 <= status <= 599:
+                    await generator.aclose()
+                    return self.create_error_response(
+                        message=error.get("message", "Request failed before output"),
+                        err_type=error.get("type", "BadRequestError"),
+                        status_code=status,
+                        param=error.get("param"),
+                    )
 
         async def prepend_first_chunk():
+
             try:
                 yield first_chunk
                 async for chunk in generator:
@@ -3050,8 +3073,9 @@ class OpenAIServingChat(OpenAIServingBase):
             finally:
                 await generator.aclose()
 
-        return _ClosingStreamingResponse(
+        return GenerationStreamingResponse(
             prepend_first_chunk(),
+            generation=generator,
             media_type="text/event-stream",
             # The first chunk is out, so the wire has seen the first engine event.
             headers=wire_response.headers() or None,
@@ -3291,6 +3315,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             ""
                             if self.reasoning_parser == "k2_horizon"
                             and request.separate_reasoning
+                            and not request.reasoning_exclude
                             else None
                         ),
                     )
@@ -3548,12 +3573,19 @@ class OpenAIServingChat(OpenAIServingBase):
             chat_encoding_adapters.OPENAI_CHAT_WIRE
         ),
     ) -> ChatCompletionResponse | ErrorResponse | ORJSONResponse:
+        generation = self.tokenizer_manager.generate_request(
+            adapted_request, raw_request
+        )
         try:
-            ret = await self.tokenizer_manager.generate_request(
-                adapted_request, raw_request
-            ).__anext__()
+            ret = await await_response_or_disconnect(
+                generation.__anext__(),
+                raw_request,
+                background=adapted_request.background,
+            )
         except ValueError as e:
             return self.create_error_response(str(e))
+        finally:
+            await generation.aclose()
 
         if not isinstance(ret, list):
             ret = [ret]
@@ -3762,7 +3794,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     # Only K2 templates replay empty reasoning; other parsers report None.
                     reasoning_content=(
                         reasoning_text
-                        if reasoning_text or self.reasoning_parser == "k2_horizon"
+                        if not request.reasoning_exclude
+                        and (reasoning_text or self.reasoning_parser == "k2_horizon")
                         else None
                     ),
                 ),

@@ -672,6 +672,8 @@ class Envs:
     # the plan-time load already copied from the same tensors. Idle DP ranks and
     # targets with private Engram records pre-plan.
     SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(True)
+    # DSpark: copy the verify graph's accept outputs out in one launch instead of six.
+    SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT = EnvBool(False)
     # DSpark: reuse host scratch buffers for match-expected simulated acceptance draws
     # instead of allocating per-step CPU tensors.
     SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN = EnvBool(
@@ -1977,6 +1979,9 @@ class Envs:
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Spec v2 with an in-graph relay (DSpark static verify): gather the committed lengths
+    # and the bonus tokens for the next step in one launch behind the publish event.
+    SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER = EnvBool(False)
     # Let an unchanged top-k-1 EAGLE round read the previous round's top-1 and hidden
     # rows where the draft-extend graph left them instead of relaying copies.
     SGLANG_OPT_SPEC_RELAY_IN_PLACE = EnvBool(

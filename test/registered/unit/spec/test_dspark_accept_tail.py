@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -5,6 +6,7 @@ from unittest.mock import Mock
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
@@ -157,9 +159,13 @@ class TestAcceptTailParity(CustomTestCase):
     def test_graph_accept_matches_eager_greedy(self):
         # Row 1 has a 2-token budget, so its 2 correct drafts are capped to 1.
         ragged = torch.tensor([STRIDE, 2, 3], dtype=torch.int64)
-        for simulated in (None, 1):
-            for verify_lens in (None, ragged):
-                with self.subTest(simulated=simulated, ragged=verify_lens is not None):
+        for simulated, verify_lens, packed in itertools.product(
+            (None, 1), (None, ragged), (False, True)
+        ):
+            with envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT.override(packed):
+                with self.subTest(
+                    simulated=simulated, ragged=verify_lens is not None, packed=packed
+                ):
                     simulated_num_correct_drafts = (
                         None if simulated is None else torch.tensor([simulated])
                     )

@@ -117,6 +117,7 @@ argv = [
 profile = sys.argv[3]
 assert profile in (
     "normal-8k",
+    "decode",
     "fast",
     "fast-32k",
     "fast-replay",
@@ -252,6 +253,20 @@ with (
         )
     )
     assert _should_record_nolora_graph(runner) == lora_v2
+    # Off outside ds-decode.env until the GPU checks in README.md pass.
+    for switch in (
+        envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT,
+        envs.SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER,
+        envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE,
+        envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD,
+        envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD,
+        envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH,
+        envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH,
+        envs.SGLANG_OPT_SCHEDULER_SHM_SYNC,
+    ):
+        assert switch.get() == (profile == "decode")
+    # Its draws are shared by all requests and are not proven unpredictable.
+    assert not envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
     for switch, expected in (
         (envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16, optimized),
         (envs.SGLANG_ENABLE_SM103_MHC_MIX, optimized),

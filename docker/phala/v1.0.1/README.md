@@ -22,6 +22,26 @@ All profiles keep rank consensus enabled, including eager recovery.
 Disable dual graphs with legacy LoRA. Disable only async D2H for readback recovery. Its worker performs process-group collectives
 and terminates the server on divergence.
 
+### Decode switches that are off until checked on B300
+
+Add `ds-decode.env` after `ds-canary.env` to move small launches of a DSPARK decode step
+into the captured graphs, merge others and synchronize the scheduler ranks through shared
+memory. Remove the file to roll back. Every switch in it also works alone, except
+`SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER`, which does nothing without
+`SGLANG_OPT_DSV41_DSPARK_POST_FOLD`. A batch with a sampled request still accepts outside
+the graph, so the relay, snapshot and Engram commit switches only help greedy batches.
+Keep `SGLANG_OPT_DSV41_BLOCKWISE_REJECTION` off: its draws are shared by all requests and
+are not proven unpredictable. Before using the file in production:
+
+- Compare greedy tokens with and without the file at 1, 3 and 16 requests, base and
+  unc, with cached prefixes and after a retraction. They must be identical.
+- Send greedy and temperature 1 requests in one batch, then alternate greedy and mixed
+  batches. The greedy rows must match a run without the file, and the rank consensus
+  checker must stay silent.
+- Check that the first-step logs report the in-graph relay, the fused relay gather and
+  the shared-memory exchange. Record free memory after capture.
+- Compare step time at 1, 3 and 16 requests, at temperature 0 and 1.
+
 The default normal-8k profile, fast-32k and all recovery profiles explicitly
 pass `--no-enable-decoder-swa-bounded-replay`. Fast-32k changes only the
 ceiling to 32768. The scheduler chunk stays at 32768. Batches above the graph

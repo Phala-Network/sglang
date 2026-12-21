@@ -107,3 +107,23 @@ report shows the host cost of these events; their device cost is not measured.
 The timing does not see eager passes, decode, work before the pass starts or after
 it ends (use the server's queue and time to first token metrics for the run), which kernel inside a segment or break is slow, or link time that both
 ranks spend equally in an all-reduce.
+
+## Prefill graph work that is off until checked on B300
+
+`SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS=1024` runs attention inside the
+graph for buckets up to 1024 tokens, with the paged FlashMLA kernel that decode uses.
+The kernel, its split-KV plan and the padding rows differ from the sparse prefill
+kernel, so results can differ in the last bits. Before setting it in a profile:
+
+- Compare greedy tokens and first-token logprobs with the switch at 0 and 1024, for
+  fresh lengths 1, 17, 500, 1000 and 1024, cold and on 8K and 200K cached prefixes,
+  base and unc. Judge differences against the same comparison of graph and eager
+  prefill with the switch at 0. A short accuracy eval must not drop.
+- Send a long prompt, then a short one in the same bucket, then repeat the short one
+  alone. Its logprobs must be identical both times.
+- Repeat at batch sizes 1, 16 and 64, and with bounded replay on, where only the
+  layers before the tail are captured.
+- Check that startup passes the memory guard at ceilings 8192 and 32768 and compare
+  the logged peak growth.
+- Compare the prefill graph timing. `deepseek_v4_attention_with_output` must be gone
+  from the breaks of buckets up to 1024 tokens, and the pass must be faster.

@@ -3059,7 +3059,19 @@ class MQALayer(MqaAttentionBase):
         else:
             attn_q = q_padded if q_padded is not None else q
             save_kv_cache = False
-            if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+            in_graph = (
+                forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
+            )
+            if in_graph and attn_backend.captures_prefill_attention():
+                assert q_rope_freqs is None, "captured attention takes a roped q"
+                o = attn_backend.forward_captured_prefill(
+                    attn_q,
+                    self.attn_mqa,
+                    forward_batch,
+                    compress_ratio=self.compress_ratio,
+                    attn_sink=attn_sink,
+                )
+            elif in_graph:
                 assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),

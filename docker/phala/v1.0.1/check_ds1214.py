@@ -198,7 +198,7 @@ with (
         assert cfg.context_length == 1048576
         assert set(text.compress_ratios) == {0, 1, 2}
 
-        def budget(ratios, rows):
+        def budget(ratios, rows, **kwargs):
             return _prefill_memory_bytes(
                 text,
                 ratios,
@@ -208,8 +208,12 @@ with (
                 page_size=cfg.page_size,
                 attn_tp=cfg.tp_size,
                 c4_budget=14 << 30,
+                **kwargs,
             )
 
+        assert budget(text.compress_ratios, ceiling, graph_attention_rows=1024)[
+            0
+        ] < budget(text.compress_ratios, ceiling)[0] + (80 << 20)
         shared, reserve = budget(text.compress_ratios, ceiling)
         assert shared > ceiling * 64 * 512 * 2 and reserve >= 2 << 30
         _check_prefill_memory("before capture", 14, shared + reserve)
@@ -264,6 +268,8 @@ with (
         (envs.SGLANG_ENABLE_RANK_CONSENSUS_CHECKER, True),
     ):
         assert switch.is_set() and switch.get() == expected
+    # Off until the GPU checks in README.md pass.
+    assert not envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS.get()
     assert envs.SGLANG_ENGRAM_DROP_PAGE_CACHE.get() == (
         "auto" if optimized else "always"
     )

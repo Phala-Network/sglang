@@ -2426,6 +2426,9 @@ class Envs:
     # DeepSeek-V4.1 prefill graph: pad the candidate source's rows before building its
     # block table and DeepGEMM schedule, instead of building both twice.
     SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD = EnvBool(True)
+    # DeepSeek-V4.1 prefill graph: buckets up to this many tokens run paged FlashMLA
+    # attention inside the graph instead of sparse prefill at a break per layer. 0: off.
+    SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS = EnvInt(0)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)

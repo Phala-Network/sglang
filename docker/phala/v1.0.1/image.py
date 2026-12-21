@@ -25,7 +25,16 @@ SM103_HEADERS = {
 BUILD_FILES = {
     ACCEPTANCE,
     ".github/workflows/phala-source-check.yml",
-    *(f"{RECIPE}/{p}" for p in ("image.py", "qualify.sh", "review.sh", "promote.py")),
+    *(
+        f"{RECIPE}/{p}"
+        for p in (
+            "image.py",
+            "qualify.sh",
+            "check_ds1214.py",
+            "review.sh",
+            "promote.py",
+        )
+    ),
     *(f"{RECIPE}/kimi/{p}" for p in ("README.md", "accept.py", "test_accept.py")),
     *(
         f"{HELPER}/{p}"

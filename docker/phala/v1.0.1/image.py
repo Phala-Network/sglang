@@ -29,6 +29,7 @@ BUILD_FILES = {
         f"{RECIPE}/{p}"
         for p in (
             "image.py",
+            "test_image.py",
             "qualify.sh",
             "check_ds1214.py",
             "check_kimi.py",
@@ -150,9 +151,13 @@ def check_acceptance(revision, manifest):
         raise ValueError("Tagged tree differs from the accepted source")
     if record["manifest_sha256"] != hashlib.sha256(manifest.encode()).hexdigest():
         raise ValueError("Installed file manifest differs from the accepted manifest")
-    if TAG == "sglang-v1.0.1-phala-r1" and "canary_approval" in record:
-        if record["canary_approval"] != {
-            "tag": TAG,
+    check_qualification(TAG, record)
+
+
+def check_qualification(tag, record):
+    if tag == "sglang-v1.0.1-phala-r1":
+        if record.get("canary_approval") != {
+            "tag": tag,
             "operator": "user",
             "approved_on": "2026-12-21",
             "gpu_qualification": "pending production canaries",

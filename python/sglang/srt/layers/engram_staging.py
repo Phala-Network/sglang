@@ -34,6 +34,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     max_speculative_num_draft_tokens,
 )
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -257,10 +258,10 @@ class EngramPrivateStager(EngramRowStager):
         hasher = self.hasher
         try:
             module = load_engram_native()
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "Engram native staging failed to build; using the torch path",
-                exc_info=True,
+                "Engram native staging build failed (%s). Using the torch path.",
+                safe_exception_type(exc),
             )
             return None
         params = (hasher.token_map, hasher.multipliers, hasher.primes, hasher.offsets)
@@ -312,12 +313,15 @@ class EngramPrivateStager(EngramRowStager):
         n = tokens.shape[0]
         step = max(64, -(-n // self.threads))
         args = tokens.contiguous().numpy(), blocked.contiguous().numpy(), out.numpy()
-        chunks = [
-            self.pool.submit(self.native.stage, *args, lo, min(lo + step, n))
-            for lo in range(0, n, step)
-        ]
-        # Join every worker before raising, so none still writes the host buffer.
-        wait(chunks)
+        chunks = []
+        try:
+            for lo in range(0, n, step):
+                chunks.append(
+                    self.pool.submit(self.native.stage, *args, lo, min(lo + step, n))
+                )
+        finally:
+            # Submitted workers still own the host buffer if a later submit fails.
+            wait(chunks)
         for chunk in chunks:
             chunk.result()
 

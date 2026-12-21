@@ -76,7 +76,13 @@ from sglang.srt.observability.req_time_stats import (
     DPControllerReqTimeStats,
     SchedulerReqTimeStats,
 )
-from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_serving,
+    get_spec,
+)
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -1239,6 +1245,13 @@ class Req(ReqDllmMixin):
             max_prefix_len = min(max_prefix_len, self.dllm_block_offset)
         if self.return_logprob and self.logprob_start_len >= 0:
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
+            if (
+                self.logprob_start_len < input_len
+                and get_exec().features.enable_decoder_swa_bounded_replay
+            ):
+                # Rows that return logprobs read their whole window in every layer,
+                # and a cached prefix can lack the late layers' rows.
+                return 0
         if self.bidir_prefix_len >= 0:
             # Question tokens attend to each other; only the state block is reusable.
             max_prefix_len = min(max_prefix_len, self.bidir_prefix_len)

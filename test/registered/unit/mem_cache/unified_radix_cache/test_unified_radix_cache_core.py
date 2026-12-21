@@ -19,7 +19,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.common import available_and_evictable_str, release_kv_cache
+from sglang.srt.mem_cache.common import (
+    available_and_evictable_str,
+    checkpoint_kv_cache,
+    release_kv_cache,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -1895,6 +1899,106 @@ class TestHybridPromptWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
             hit = match_prefix(cache, history + [3000])
             self.assertEqual(hit.device_prefix_len, len(history))
         cache.sanity_check()
+
+
+class TestDecoderReplayKeepsOwnWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
+    """Decoder SWA bounded replay writes the late layers' rows only for an extend's
+    last window, so a running request must keep reading the slots it wrote itself."""
+
+    cfg = CacheConfig(
+        page_size=256,
+        components=(ComponentType.FULL, ComponentType.SWA),
+        sliding_window_size=128,
+        decoder_swa_bounded_replay=True,
+        kv_size=4096,
+        max_context_len=2048,
+    )
+
+    def _prefill(self, cache, allocator, pool, prompt, chunk_ends):
+        """Run a prompt as the scheduler does; returns the request and the Full
+        and SWA slots its live window was written to."""
+        window = self.cfg.sliding_window_size
+        req, slots = self._make_inflight_req(
+            cache, allocator, pool, prompt, allocated=True
+        )
+        for end in chunk_ends:
+            live = slice(end - window, end)
+            written = slots[live].clone()
+            written_swa = allocator.full_to_swa_index_mapping[written].clone()
+            req.extend_end = req.kv.kv_committed_len = end
+            checkpoint_kv_cache(req, cache)
+            row = pool.req_to_token[req.kv.req_pool_idx, live].to(written.dtype)
+            torch.testing.assert_close(row, written)
+            torch.testing.assert_close(
+                allocator.full_to_swa_index_mapping[row], written_swa
+            )
+            cache.sanity_check()
+        return req
+
+    def _finish(self, cache, req):
+        req.finished_reason = FINISH_LENGTH(length=0)
+        release_kv_cache(req, cache, checkpoint=True)
+        cache.sanity_check()
+
+    def test_shared_page_of_a_longer_prompt_does_not_replace_the_window(self):
+        """Another prompt whose own window starts past the last shared page left
+        that page's late-layer rows unwritten; decode must not adopt it."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        full_total = allocator.full_available_size()
+        swa_total = allocator.swa_available_size()
+        shared = list(range(512))
+        longer = self._prefill(
+            cache, allocator, pool, shared + list(range(3000, 3200)), [712]
+        )
+        self._finish(cache, longer)
+        for chunk_ends in ([522], [512, 522]):
+            with self.subTest(chunk_ends=chunk_ends):
+                shorter = self._prefill(
+                    cache, allocator, pool, shared + list(range(4000, 4010)), chunk_ends
+                )
+                self._finish(cache, shorter)
+        self.assertEqual(
+            allocator.full_available_size() + cache.full_evictable_size(), full_total
+        )
+        self.assertEqual(
+            allocator.swa_available_size() + window_evictable(cache), swa_total
+        )
+
+    def test_branching_prompt_stays_matchable_at_its_end(self):
+        """The branch checkpoint and the held-back window must both leave a hit
+        for the next turn once decode retires the request's own window."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        shared = list(range(512))
+        earlier = self._alloc(allocator, 1024)
+        allocator.free_swa_segment(earlier[:512], start_pos=0)
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", shared + list(range(3000, 3512)))),
+                value=earlier,
+                component_evicted_seqlens={ComponentType.SWA: 512},
+            )
+        )
+        prompt = shared + list(range(4000, 4600))
+        output = list(range(5000, 5300))
+        req, _ = self._make_inflight_req(
+            cache, allocator, pool, prompt, output, allocated=True
+        )
+        req.output_ids = array("q")
+        req.full_untruncated_fill_ids = array("q", prompt)
+        req.swa_branching_seqlen = 512
+        req.extend_end = req.kv.kv_committed_len = len(prompt)
+        checkpoint_kv_cache(req, cache)
+
+        owned = len(prompt) + len(output)
+        req.output_ids = array("q", output)
+        req.kv.kv_committed_len = owned
+        retire_window(req, owned - 1, cache)
+        # The part published while running, before the finish adds the rest.
+        hit = match_prefix(cache, prompt).device_prefix_len
+        self.assertEqual(hit, (len(prompt) - 128) // 256 * 256)
+        self._finish(cache, req)
+        hit = match_prefix(cache, prompt + output).device_prefix_len
+        self.assertEqual(hit, owned // 256 * 256)
 
 
 class TestUnifiedMambaLRUMatchRefresh(

@@ -1,4 +1,4 @@
-name: Phala DeepSeek V4.1 on SGLang v1.0.1
+name: Phala DeepSeek V4.1 and Kimi K3.1 on SGLang v1.0.1
 
 on:
   pull_request:
@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: phala-dsv41-v101-${{ github.ref }}
+  group: phala-v101-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -50,7 +50,7 @@ jobs:
   release:
     if: >-
       github.repository == 'Phala-Network/sglang' && github.repository_id == '1324822097' &&
-      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.1-phala-deepseek-v4.1-r1' &&
+      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.1-phala-r1' &&
         !github.event.release.draft && !github.event.release.prerelease) ||
        (github.event_name == 'workflow_dispatch' && inputs.private_qualification &&
         github.ref == 'refs/heads/phala/base-v1.0.1'))
@@ -75,7 +75,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash "$RECIPE/review.sh"
       - *space
-      # Only the dedicated DeepSeek tag is eligible. Kimi requires fresh GPU acceptance.
+      - name: Verify unified release approval against the source tree and installed manifest
+        if: github.event_name == 'release'
+        run: python3 "$RECIPE/image.py" check-acceptance
       - name: Build and publish the unnamed manifest by digest
         id: build
         env:

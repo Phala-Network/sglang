@@ -3,6 +3,9 @@
 set -euo pipefail
 recipe=docker/phala/v1.0.1
 rev=$(git rev-parse 'HEAD^{commit}')
+if git cat-file -e "$rev:$recipe/kimi/acceptance.json" 2>/dev/null; then
+  python3 "$recipe/image.py" check-acceptance
+fi
 base=$(python3 "$recipe/image.py" base)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

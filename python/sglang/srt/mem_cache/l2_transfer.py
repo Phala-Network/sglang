@@ -194,8 +194,9 @@ class L2TransferEngine:
                 prepared = self._prepare_transfers(transfers)
                 prepared_event = device_module.Event()
                 prepared_event.record()
-            with direct_transfer_plans(self.direct_metrics), device_module.stream(
-                stream
+            with (
+                direct_transfer_plans(self.direct_metrics),
+                device_module.stream(stream),
             ):
                 prepared_event.wait(stream)
                 ack_start.record()

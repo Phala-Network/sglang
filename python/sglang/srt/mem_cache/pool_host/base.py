@@ -773,7 +773,9 @@ class HostKVCache(abc.ABC):
         sizes = meta[1] if meta else None
         return int(sizes[0]) if sizes else None
 
-    def direct_transfer_samples(self) -> Iterable[tuple[torch.Tensor, torch.Tensor, int]]:
+    def direct_transfer_samples(
+        self,
+    ) -> Iterable[tuple[torch.Tensor, torch.Tensor, int]]:
         """Host/device layer views and rows per page for the direct boot check."""
         return ()
 

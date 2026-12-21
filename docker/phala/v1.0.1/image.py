@@ -13,7 +13,7 @@ UPSTREAM = "48602b700b00aab999a28a1925c8012bec4c604a"
 BASE_DIGEST = "sha256:23692ebf12789ecc8e6378349fae61e87dbf23478900699e74b899ec4eb113cc"
 BASE = f"docker.io/lmsysorg/sglang@{BASE_DIGEST}"
 BASE_CONFIG = "sha256:5af2363e87d8bfb4974aa964d66f9dca42aeaea3dbf991fd8b8d06239b605b03"
-TAG = "sglang-v1.0.1-phala-deepseek-v4.1-r1"
+TAG = "sglang-v1.0.1-phala-r1"
 RECIPE = "docker/phala/v1.0.1"
 HELPER = f"{RECIPE}/dsv41-models"
 ACCEPTANCE = f"{RECIPE}/kimi/acceptance.json"
@@ -134,7 +134,8 @@ def check_acceptance(revision, manifest):
     record = json.loads(git("show", f"{revision}:{ACCEPTANCE}"))
     source = record["source_commit"]
     if not re.fullmatch("[0-9a-f]{40}", source):
-        raise ValueError("Invalid GPU source commit")
+        raise ValueError("Invalid acceptance source commit")
+    git("merge-base", "--is-ancestor", source, revision)
     tree = git("rev-parse", f"{source}^{{tree}}").decode().strip()
     changed = git(
         "diff",
@@ -146,9 +147,25 @@ def check_acceptance(revision, manifest):
         "--",
     )
     if tree != record["source_tree"] or changed != f"A\t{ACCEPTANCE}\n".encode():
-        raise ValueError("Tagged tree differs from the GPU-qualified source")
+        raise ValueError("Tagged tree differs from the accepted source")
     if record["manifest_sha256"] != hashlib.sha256(manifest.encode()).hexdigest():
-        raise ValueError("Installed file manifest differs from GPU qualification")
+        raise ValueError("Installed file manifest differs from the accepted manifest")
+    if TAG == "sglang-v1.0.1-phala-r1" and "canary_approval" in record:
+        if record["canary_approval"] != {
+            "tag": TAG,
+            "operator": "user",
+            "approved_on": "2026-12-21",
+            "gpu_qualification": "pending production canaries",
+            "deepseek": "usw27 bridge",
+            "kimi": "one replica",
+            "rollback": "r12/r13",
+        } or "gpu" in record:
+            raise ValueError("Invalid unified r1 canary approval")
+        for suite in ("deepseek", "kimi"):
+            passed = record["cpu"][suite]["passed"]
+            if type(passed) is not int or passed <= 0:
+                raise ValueError(f"Missing CPU evidence for {suite}")
+        return
     gpu = record["gpu"]
     if not (
         gpu["operator_passed"] is True

@@ -50,10 +50,19 @@ python3 "$recipe/kimi/accept.py" --url "$url" --model "$model" --adapter output 
 
 ## Release and rollback
 
+For `sglang-v1.0.1-phala-r1` the operator approved publication on 2026-12-21
+with CPU evidence for both models. GPU qualification is pending on production
+canaries using the same digest for the DeepSeek usw27 bridge and one Kimi
+replica, with rollback to r12/r13. The release workflow validates the approval
+against the source tree and installed manifest before publication. Commit the
+acceptance record as the only change after verifying that source.
+
+## Full GPU qualification
+
 Require ≥95% paired median throughput per route at 16 streams and all numeric gates.
 Confirm KDA reuse, draft acceptance and rejection, padding, cancellation during chunked
 prefill, retraction, slot reuse and media parity against matched r7 repeats and restarts.
 Record aggregate TTFT, peak memory and acceptance rates. After behavioral and capability
 checks pass, set `gpu.operator_passed` true and commit the record as `kimi/acceptance.json`
 under the recipe. Keep the tested commit reachable and the record as the sole change.
-Run `python3 "$recipe/image.py" check-acceptance`. The DeepSeek publisher only accepts the dedicated DeepSeek tag. Unified publication requires a separate release gate and fresh Kimi qualification.
+Run `python3 "$recipe/image.py" check-acceptance`.

@@ -175,18 +175,23 @@ class TestSchedulerReadbackRouting(CustomTestCase):
             copy_stream_ctx=torch.cuda.stream(copy_stream),
             enable_async_d2h_copy=cc,
             async_d2h_worker=self.worker if cc else None,
+            _fwd_to_copy_event=torch.cuda.Event(),
         )
         # Distinct per case, so a reused host block cannot pass a stale value.
         value = 7 + cc + hidden + 2 * dspark
         with torch.cuda.stream(forward_stream):
             ids = _late_source(value, numel=1 << 24)  # 128 MiB: the copy takes a while
+            accept_lens = _late_source(value, numel=4)
             logits = SimpleNamespace(
                 hidden_states=_late_source(value) if hidden else None,
                 sampling_mask_output=None,
                 auxiliary_device_output=None,
             )
             result = GenerationBatchResult(
-                logits_output=logits, next_token_ids=ids, copy_done=torch.cuda.Event()
+                logits_output=logits,
+                next_token_ids=ids,
+                accept_lens=accept_lens,
+                copy_done=torch.cuda.Event(),
             )
         algorithm = SpeculativeAlgorithm.DSPARK if dspark else SpeculativeAlgorithm.NONE
         batch = SimpleNamespace(
@@ -211,7 +216,7 @@ class TestSchedulerReadbackRouting(CustomTestCase):
                 result, hidden_states, value = self._readback(cc, hidden, dspark)
                 offloaded = cc and not hidden
                 self.assertEqual(isinstance(result.copy_done, HostCopyDone), offloaded)
-                for host in (result.next_token_ids, hidden_states):
+                for host in (result.next_token_ids, result.accept_lens, hidden_states):
                     if host is None:
                         continue
                     self.assertEqual(

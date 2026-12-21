@@ -164,7 +164,7 @@ def _hugetlb_supported(
     return (
         allocator is not None
         and device is not None
-        and device_uses_allocator(device)
+        and device_uses_allocator(device, allocator)
         and allocator.supports_hugetlb()
         # hipHostMalloc takes no hugepages, so its pools get no hugetlb credit
         and not hip_host_memory_is_gtt(allocator)
@@ -571,8 +571,8 @@ class HostKVCache(abc.ABC):
 
         Large cudaHostRegister'd buffers are otherwise unpinned by the kernel
         during SIGKILL reclaim, which can stall teardown in uninterruptible
-        sleep for tens of seconds. Idempotent. (Only the host_register path
-        needs this; npu/musa pin_memory buffers are freed by torch.)
+        sleep for tens of seconds. Idempotent. PyTorch releases its own pinned
+        allocations when their last storage reference is dropped.
         """
         if getattr(self, "_destroyed", False):
             return
@@ -875,10 +875,12 @@ class HostKVCache(abc.ABC):
             return
 
         if len(self.free_slots) == 0 and len(self.release_slots) == 1:
-            self.free_slots = self.release_slots[0]
+            merged = self.release_slots[0]
         else:
-            self.free_slots = torch.cat([self.free_slots, *self.release_slots])
+            merged = torch.cat([self.free_slots, *self.release_slots])
 
+        # Keep adjacent host slots together so direct restores can coalesce.
+        self.free_slots = torch.sort(merged).values
         self.release_slots = []
         self.num_release_slots = 0
 

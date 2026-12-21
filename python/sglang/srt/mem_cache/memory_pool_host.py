@@ -145,10 +145,12 @@ class LogicalHostPool:
             return
 
         if len(self.free_slots) == 0 and len(self.release_slots) == 1:
-            self.free_slots = self.release_slots[0]
+            merged = self.release_slots[0]
         else:
-            self.free_slots = torch.cat([self.free_slots, *self.release_slots])
+            merged = torch.cat([self.free_slots, *self.release_slots])
 
+        # Keep adjacent host slots together so direct restores can coalesce.
+        self.free_slots = torch.sort(merged).values
         self.release_slots = []
         self.num_release_slots = 0
 

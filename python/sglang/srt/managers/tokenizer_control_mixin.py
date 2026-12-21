@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 import fastapi
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.lora_registry import LoRARef, kimi_output_enabled
 from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
     TENSOR_LORA_PATH,
@@ -200,7 +200,9 @@ def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) ->
     )
 
 
-def _check_lora_update_supported() -> None:
+def _check_lora_update_supported(manager) -> None:
+    if kimi_output_enabled(manager):
+        raise ValueError("Kimi output adapters are fixed at startup")
     if not get_lora().enable_lora:
         raise ValueError(
             "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
@@ -830,7 +832,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            _check_lora_update_supported()
+            _check_lora_update_supported(self)
             logger.info(
                 "Start load Lora adapter. Lora name=%s, path=%s",
                 obj.lora_name,
@@ -855,7 +857,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            _check_lora_update_supported()
+            _check_lora_update_supported(self)
             logger.info(
                 "Start load Lora adapter from tensors. Lora name=%s",
                 obj.lora_name,
@@ -884,7 +886,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            _check_lora_update_supported()
+            _check_lora_update_supported(self)
             logger.info(
                 "Start unload Lora adapter. Lora name=%s",
                 obj.lora_name,

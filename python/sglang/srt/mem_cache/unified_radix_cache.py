@@ -326,6 +326,7 @@ class UnifiedRadixCache(BasePrefixCache):
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
     linker: Optional[UnifiedCacheLinkerWrapper] = None
+    hicache_min_prefix_tokens: int = 0
 
     def __init__(
         self,
@@ -497,6 +498,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # staging, not an L2 tier); resolved in init_hicache, which also
         # constructs the pipeline collaborator (None = cache mode).
         self.host_memory_mode = "cache"
+        self.hicache_min_prefix_tokens = envs.SGLANG_HICACHE_MIN_PREFIX_TOKENS.get()
         self.buffer_pipeline: Optional[BufferModePipeline] = None
         # Session of the insert whose actions are being applied (see ``insert``).
         self.insert_session_id: Optional[str] = None
@@ -2753,6 +2755,14 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> Optional[_NodeBackupSpec]:
         """Read what a node still needs backed up; None (lock released) when nothing."""
         device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+        # A queued chain can split before flush. Keep all ancestor KV for
+        # contiguous restores, but only checkpoint state at eligible depths.
+        if (
+            self.hicache_min_prefix_tokens
+            and comp_xfers
+            and self._below_hicache_minimum(node_id)
+        ):
+            comp_xfers.pop(self.slot_id(TREE_STATE), None)
         # Overlapping chain actions may revisit nodes with Full KV already
         # backed up. Skip only when no transfer remains.
         if device_value.numel() == 0 and not comp_xfers:
@@ -4922,6 +4932,11 @@ class UnifiedRadixCache(BasePrefixCache):
         hicache_write_policy: Optional[str] = None,
     ) -> tuple[bool, str]:
         """Attach (enable) the HiCache storage backend at runtime."""
+        if self.hicache_min_prefix_tokens:
+            return (
+                False,
+                "Storage is incompatible with SGLANG_HICACHE_MIN_PREFIX_TOKENS",
+            )
         if self._storage_attachment is None:
             return (
                 False,
@@ -5709,7 +5724,18 @@ class UnifiedRadixCache(BasePrefixCache):
             self._drain_queued_backups()
         self.cache_controller.start_writing()
 
+    def _below_hicache_minimum(self, node_id: NodeId) -> bool:
+        (path,) = self.tree_core.collect_path_info([node_id])
+        return path[-1].path_end < self.hicache_min_prefix_tokens
+
     def _queue_write_through_backup(self, action: BackupKV) -> None:
+        # The final node names the requested prefix. Reject before taking locks.
+        if (
+            self.hicache_min_prefix_tokens
+            and action.node_ids
+            and self._below_hicache_minimum(action.node_ids[-1])
+        ):
+            return
         for node_id in action.node_ids:
             if node_id in self.queued_backups or node_id in self.ongoing_write_through:
                 continue

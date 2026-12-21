@@ -558,17 +558,16 @@ class TestAbortRequests(unittest.TestCase):
         abort_req = AbortReq(rid="", abort_all=True)
         mgr.grammar_queue.abort(abort_req)  # Should not raise
 
-    def test_abort_prefix_match(self):
-        """rid.startswith means prefix matching, not exact matching."""
+    def test_abort_only_owned_batch_children(self):
         mgr = self._make_mgr_with_queue()
-        req = _make_req(rid="req-123-suffix")
-        req.grammar = MagicMock(spec=Future)
-        move([req], mgr.grammar_queue)
-
-        abort_req = AbortReq(rid="req-123", abort_all=False)
-
-        mgr.grammar_queue.abort(abort_req)
-        req.set_finish_with_abort.assert_called_once()
+        child = _make_req(rid="req-123_0")
+        unrelated = _make_req(rid="req-123-suffix")
+        for req in (child, unrelated):
+            req.grammar = MagicMock(spec=Future)
+        move([child, unrelated], mgr.grammar_queue)
+        mgr.grammar_queue.abort(AbortReq(rid="req-123", abort_all=False))
+        child.set_finish_with_abort.assert_called_once()
+        unrelated.set_finish_with_abort.assert_not_called()
 
 
 class TestGetReadyGrammarRequests(unittest.TestCase):

@@ -968,6 +968,9 @@ class Envs:
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
     # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)
+    SGLANG_HICACHE_CUDA_HOST_ALLOC = EnvBool(False)
+    # Minimum aligned prefix depth for local HiCache write-through admission.
+    SGLANG_HICACHE_MIN_PREFIX_TOKENS = EnvInt(0)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
@@ -2356,6 +2359,8 @@ class Envs:
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
+    SGLANG_ENGRAM_PRIVATE_GATHER_THREADS = EnvInt(4)
+    SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS = EnvInt(512)
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)

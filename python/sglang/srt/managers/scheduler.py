@@ -5839,6 +5839,8 @@ class Scheduler(
             )
         else:
             new_lora_set = {req.lora_id} | running_loras
+            if self.tp_worker.model_runner.output_adapter is not None:
+                return len(new_lora_set) <= self.max_device_loras
             return self.tp_worker.model_runner.lora_manager.validate_lora_batch(
                 new_lora_set
             )

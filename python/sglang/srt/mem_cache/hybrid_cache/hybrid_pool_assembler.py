@@ -1426,12 +1426,13 @@ def build_deepseek_v4_hicache_stack(
 
 
 def _state_host_layout() -> str:
-    # MambaPoolHost only supports page_first_direct; the global layout may be
-    # page_first_kv_split (e.g. MLA + KDA hybrid on NPU). The Mamba/KDA state
-    # pool has no separate K/V buffers, so kv_split does not apply; override
-    # to page_first_direct.
-    layout = get_memory().hicache_mem_layout
-    if layout in ("page_first_kv_split", "layer_first_kv_split"):
+    # Mamba/KDA stores whole state slots, even when KV uses layer-first
+    # direct copies or separate K/V buffers on NPU.
+    memory = get_memory()
+    layout = memory.hicache_mem_layout
+    if layout in ("page_first_kv_split", "layer_first_kv_split") or (
+        layout == "layer_first" and memory.hicache_io_backend == "direct"
+    ):
         return "page_first_direct"
     return layout
 

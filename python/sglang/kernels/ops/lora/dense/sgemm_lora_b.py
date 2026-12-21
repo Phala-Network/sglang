@@ -23,6 +23,8 @@ def _sgemm_lora_b_kernel(
     w_stride_2,
     output_stride_0,
     output_stride_1,
+    x_group_stride,
+    output_group_stride,
     # Information on sequence lengths and weight id
     seg_lens,
     seg_indptr,
@@ -31,6 +33,7 @@ def _sgemm_lora_b_kernel(
     sorted_token_ids,
     # Meta parameters
     SORTED_BY_ADAPTER: tl.constexpr,
+    GROUPED: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -79,6 +82,13 @@ def _sgemm_lora_b_kernel(
     pid_n = pid % num_pid_n
     if pid_s * BLOCK_S >= seg_len:
         return
+
+    if GROUPED:
+        group = tl.program_id(2)
+        x += group * x_group_stride
+        output += group * output_group_stride
+        # B's TP-local output rows are adjacent blocks of N per group.
+        weights += group * N * w_stride_1
 
     # Create pointers for the first block of x and weights[batch_id]
     # The pointers will be advanced as we move in the K direction
@@ -129,19 +139,22 @@ def sgemm_lora_b_fwd(
     weights: torch.Tensor,
     batch_info: LoRABatchInfo,
     base_output: torch.Tensor = None,
+    *,
+    grouped: bool = False,
 ) -> torch.Tensor:
-    # x: (s, max_r)
+    # x: (s, max_r) or (s, groups, max_r) for a grouped projection
     # weights: (num_lora, output_dim, max_r)
-    # output: (s, output_dim)
+    # output: (*x.shape[:-1], output_dim // groups)
     # output_dim is much larger than max_r
 
     assert x.is_contiguous()
     assert weights.is_contiguous()
-    assert len(x.shape) == 2
+    assert x.ndim == (3 if grouped else 2)
     assert len(weights.shape) == 3
 
-    S = x.shape[0]
-    N = weights.shape[-2]
+    groups = x.shape[1] if grouped else 1
+    N = weights.shape[-2] // groups
+    assert N * groups == weights.shape[-2]
     R = weights.shape[-1]
     assert x.shape[-1] == R
 
@@ -153,12 +166,15 @@ def sgemm_lora_b_fwd(
     grid = (
         triton.cdiv(batch_info.max_len, BLOCK_S) * triton.cdiv(N, BLOCK_N),
         batch_info.bs,
+        groups,
     )
 
     if base_output is None:
-        output = torch.zeros((S, N), device=x.device, dtype=x.dtype)
+        output = torch.zeros((*x.shape[:-1], N), device=x.device, dtype=x.dtype)
     else:
         output = base_output
+        if grouped:
+            assert output.shape == (*x.shape[:-1], N)
 
     sorted_by_adapter = batch_info.permutation is not None
     _sgemm_lora_b_kernel[grid](
@@ -168,18 +184,21 @@ def sgemm_lora_b_fwd(
         N,
         R,
         x.stride(0),
-        x.stride(1),
+        x.stride(-1),
         weights.stride(0),
         weights.stride(1),
         weights.stride(2),
         output.stride(0),
-        output.stride(1),
+        output.stride(-1),
+        x.stride(1) if grouped else 0,
+        output.stride(1) if grouped else 0,
         batch_info.seg_lens,
         batch_info.seg_indptr,
         batch_info.weight_indices,
         batch_info.lora_ranks,
         batch_info.permutation,
         sorted_by_adapter,
+        grouped,
         BLOCK_S,
         BLOCK_N,
         BLOCK_R,

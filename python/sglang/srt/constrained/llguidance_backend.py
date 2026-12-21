@@ -40,6 +40,7 @@ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
 )
 from sglang.srt.constrained.utils import is_legacy_structural_tag
 from sglang.srt.utils import get_int_env_var
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 logger = logging.getLogger(__name__)
 _LLGUIDANCE_LOG_LEVEL = get_int_env_var("LLGUIDANCE_LOG_LEVEL", 1)
@@ -259,7 +260,7 @@ class GuidanceBackend(BaseGrammarBackend):
                 serialized_grammar=serialized_grammar,
             )
         except Exception as e:
-            logger.error(f"Hit invalid grammar: {serialized_grammar=}, {e=}")
+            logger.error("Invalid llguidance grammar (%s)", safe_exception_type(e))
             return InvalidGrammarObject(str(e))
 
     def dispatch_json(self, key_string: str) -> BaseGrammarObject:
@@ -272,7 +273,7 @@ class GuidanceBackend(BaseGrammarBackend):
                 },
             )
         except Exception as e:
-            logger.error(f"Hit invalid json_schema: {key_string=}, {e=}")
+            logger.error("Invalid llguidance JSON schema (%s)", safe_exception_type(e))
             return InvalidGrammarObject(str(e))
         return self._from_serialized(serialized_grammar)
 
@@ -285,7 +286,7 @@ class GuidanceBackend(BaseGrammarBackend):
             serialized_grammar = grammar_from("ebnf", key_string)
             return self._from_serialized(serialized_grammar)
         except ValueError as e:
-            logger.error(f"Hit invalid ebnf: {key_string=}, {e=}")
+            logger.error("Invalid llguidance EBNF (%s)", safe_exception_type(e))
             return InvalidGrammarObject(str(e))
 
     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
@@ -314,5 +315,7 @@ class GuidanceBackend(BaseGrammarBackend):
             g = StructTag.to_grammar(tags)
             return self._from_serialized(g)
         except Exception as e:
-            logger.error(f"Hit invalid structural_tag: {key_string=}, {e=}")
+            logger.error(
+                "Invalid llguidance structural tag (%s)", safe_exception_type(e)
+            )
             return InvalidGrammarObject(str(e))

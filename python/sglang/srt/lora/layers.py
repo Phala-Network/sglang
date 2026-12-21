@@ -502,6 +502,16 @@ class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
         )
         return lora_output
 
+    def apply_grouped_lora(
+        self, base_output: torch.Tensor, x: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply wo_a LoRA to [tokens, local groups, features] activations."""
+        if not self.lora_active:
+            return base_output
+        return self.lora_backend.run_grouped_lora(
+            x, self.A_buffer, self.B_buffer, base_output
+        )
+
     def start_lora_a_overlap(self, x: torch.Tensor) -> None:
         if self.lora_backend.supports_lora_a_overlap:
             self.lora_backend.start_lora_a_overlap(x, self.A_buffer)

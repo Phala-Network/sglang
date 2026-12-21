@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
-    EngramPoolConfig,
     EngramPlacement,
+    EngramPoolConfig,
     EngramReplication,
     cols_per_rank,
 )

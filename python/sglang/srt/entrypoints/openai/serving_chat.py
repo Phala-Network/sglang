@@ -85,7 +85,6 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     TopLogprob,
 )
-from sglang.srt.entrypoints.request_disconnect import await_response_or_disconnect
 from sglang.srt.entrypoints.openai.serving_base import (
     GenerationStreamingResponse,
     OpenAIServingBase,
@@ -104,6 +103,7 @@ from sglang.srt.entrypoints.openai.utils import (
     spec_tokens_details_from_meta_info,
     token_id_to_bytes,
 )
+from sglang.srt.entrypoints.request_disconnect import await_response_or_disconnect
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError

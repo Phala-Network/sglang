@@ -156,15 +156,19 @@ def check_acceptance(revision, manifest):
 
 def check_qualification(tag, record):
     if tag == "sglang-v1.0.1-phala-r1":
-        if record.get("canary_approval") != {
-            "tag": tag,
-            "operator": "user",
-            "approved_on": "2026-12-21",
-            "gpu_qualification": "pending production canaries",
-            "deepseek": "usw27 bridge",
-            "kimi": "one replica",
-            "rollback": "r12/r13",
-        } or "gpu" in record:
+        if (
+            record.get("canary_approval")
+            != {
+                "tag": tag,
+                "operator": "user",
+                "approved_on": "2026-12-21",
+                "gpu_qualification": "pending production canaries",
+                "deepseek": "usw27 bridge",
+                "kimi": "one replica",
+                "rollback": "r12/r13",
+            }
+            or "gpu" in record
+        ):
             raise ValueError("Invalid unified r1 canary approval")
         for suite in ("deepseek", "kimi"):
             passed = record["cpu"][suite]["passed"]

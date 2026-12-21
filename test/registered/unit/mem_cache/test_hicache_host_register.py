@@ -10,8 +10,8 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4StateBufferInfo
 from sglang.srt.mem_cache.memory_pool_host import (
-    DeepSeekV4StateHostPool,
     DeepSeekV4PagedHostPool,
+    DeepSeekV4StateHostPool,
 )
 from sglang.srt.mem_cache.pool_host import base
 from sglang.srt.mem_cache.pool_host import common as host_common

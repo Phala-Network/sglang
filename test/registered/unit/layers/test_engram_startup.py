@@ -41,7 +41,7 @@ class TestEngramStartup(unittest.TestCase):
             with self.assertLogs(startup.logger, level="INFO") as logs:
                 startup.prefault(mm)
             self.assertEqual(mm[:: mmap.PAGESIZE], bytes(20))
-            self.assertEqual(mm[1:: mmap.PAGESIZE], b"x" * 19)
+            self.assertEqual(mm[1 :: mmap.PAGESIZE], b"x" * 19)
             for field in (
                 "seconds",
                 "read_bytes",

@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from contextlib import AsyncExitStack
 from abc import ABC, abstractmethod
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
 import anyio

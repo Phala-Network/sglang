@@ -5,13 +5,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from torch import nn
+
 from sglang.srt.lora.backend import triton_v2_backend as triton
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.runner_utils.capture_mode import capture_lora_variant
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from torch import nn
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 

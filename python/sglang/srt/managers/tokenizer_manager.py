@@ -83,8 +83,8 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
-from sglang.srt.entrypoints.request_headers import prefill_received_ts
 from sglang.srt.entrypoints.request_disconnect import response_disconnect_watched
+from sglang.srt.entrypoints.request_headers import prefill_received_ts
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -269,12 +269,12 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aio_rwlock import RWLock
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     collect_scheduler_processes,
     pyspy_dump_schedulers,
     trigger_cuda_user_coredump,
 )
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (

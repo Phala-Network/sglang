@@ -1,9 +1,9 @@
 """Unit tests for host-pool allocation and free-list bookkeeping."""
 
 import contextlib
-import random
 import json
 import os
+import random
 import threading
 import unittest
 import unittest.mock

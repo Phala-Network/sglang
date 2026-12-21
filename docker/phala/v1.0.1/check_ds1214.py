@@ -6,8 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import sglang
 import torch
+
+import sglang
 from sglang.srt.arg_groups.engram_config import EngramPlacement, cols_per_rank
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs

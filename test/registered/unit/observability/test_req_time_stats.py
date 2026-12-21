@@ -43,10 +43,9 @@ def _meta_info(stats: rts.SchedulerReqTimeStats) -> dict:
 
 class TestSchedulerRequestDiagnostics(CustomTestCase):
     def test_watchdog_repr_and_unified_time_stats_exclude_payload(self):
-        from sglang.srt.managers.req import Req, logger
-
         from array import array
 
+        from sglang.srt.managers.req import Req, logger
         from sglang.srt.sampling.sampling_params import SamplingParams
         from sglang.test.test_utils import published_topology
 

@@ -77,6 +77,10 @@ Before expanding DeepSeek traffic, record the following for this digest.
   `SGLANG_ENABLE_FP8_SMALL_M_W8A16`, `SGLANG_ENABLE_SM103_MHC_MIX` and `SGLANG_OPT_USE_EARLY_PDL_MHC_POST` toggled
   independently. Review changes before rollout. SM103 mix drops the low BF16
   term. The post kernel assumes the residual was ready before the dependency wait.
+- Compare greedy token logprobs on graph prefills with
+  `SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES` and
+  `SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD` at 0 and 1. Neither may change
+  any value beyond what repeats with the same setting do.
 - Repeat greedy runs at batch sizes 1, 16 and 64. Require identical generated
   token sequences on repeats at each size. Record DSPARK acceptance length and
   compare with fallback. Investigate any regression before continuing.

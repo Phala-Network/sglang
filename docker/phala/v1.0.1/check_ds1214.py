@@ -114,10 +114,23 @@ argv = [
     "/ready",
 ]
 profile = sys.argv[3]
-assert profile in ("normal-8k", "all-off", "off-lora_v2", "off-async_readback")
+assert profile in (
+    "normal-8k",
+    "fast",
+    "fast-32k",
+    "fast-replay",
+    "all-off",
+    "off-lora_v2",
+    "off-async_readback",
+)
 optimized = profile != "all-off"
 lora_v2 = optimized and profile != "off-lora_v2"
-ceiling = 8192
+ceiling = 32768 if profile in ("fast", "fast-32k") else 8192
+replay = profile in ("fast", "fast-replay")
+if replay:
+    argv[argv.index("--no-enable-decoder-swa-bounded-replay")] = (
+        "--enable-decoder-swa-bounded-replay"
+    )
 argv.extend(["--cuda-graph-max-bs-prefill", str(ceiling)])
 if optimized:
     argv[argv.index("disabled")] = "breakable"
@@ -168,7 +181,9 @@ with (
         and cfg.prefill_decode_interval == 4
     )
     assert cfg.chunked_prefill_size == cfg.max_prefill_tokens == 32768
-    assert cfg.swa_prefix_tails == 2048 and not cfg.enable_decoder_swa_bounded_replay
+    assert (
+        cfg.swa_prefix_tails == 2048 and cfg.enable_decoder_swa_bounded_replay is replay
+    )
     graph = cfg.cuda_graph_config
     assert graph.decode.backend == "full" and graph.decode.max_bs == 64
     assert graph.decode.bs == [1, 4, 8, 16, 32, 64]
@@ -176,20 +191,44 @@ with (
     if optimized:
         assert graph.prefill.max_bs == max(graph.prefill.bs) == ceiling
         from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
-            _check_c4_capture_budget,
+            _check_prefill_memory,
+            _prefill_memory_bytes,
         )
 
         assert cfg.context_length == 1048576
-        _check_c4_capture_budget(cfg.context_length, ceiling, 8, 14 << 30)
-        for free_gib, budget_gib in ((7.9, 14), (14, 7)):
+        assert set(text.compress_ratios) == {0, 1, 2}
+
+        def budget(ratios, rows):
+            return _prefill_memory_bytes(
+                text,
+                ratios,
+                rows=rows,
+                requests=cfg.max_running_requests,
+                context=cfg.context_length,
+                page_size=cfg.page_size,
+                attn_tp=cfg.tp_size,
+                c4_budget=14 << 30,
+            )
+
+        shared, reserve = budget(text.compress_ratios, ceiling)
+        assert shared > ceiling * 64 * 512 * 2 and reserve >= 2 << 30
+        _check_prefill_memory("before capture", 14, shared + reserve)
+        for required in (shared + reserve, reserve):
             try:
-                _check_c4_capture_budget(
-                    cfg.context_length, ceiling, free_gib, budget_gib << 30
+                _check_prefill_memory(
+                    "qualification", (required - 1) / (1 << 30), required
                 )
             except RuntimeError as exc:
-                assert "C4 indexer scratch" in str(exc)
+                assert "--cuda-graph-max-bs-prefill" in str(exc)
             else:
-                raise AssertionError("insufficient capture headroom was accepted")
+                raise AssertionError("insufficient prefill headroom was accepted")
+        assert budget([4], 8192)[1] == 8 << 30
+        try:
+            budget([4], 32768)
+        except RuntimeError as exc:
+            assert "C4 indexer scratch" in str(exc)
+        else:
+            raise AssertionError("oversized C4 scratch was accepted")
     (adapter,) = cfg.lora_paths
     assert adapter.lora_name == "unc" and adapter.lora_path == sys.argv[2]
     config = LoRAConfig(adapter.lora_path)
@@ -226,5 +265,5 @@ with (
     )
     assert envs.SGLANG_ENGRAM_PREFAULT_THREADS.get() == (4 if optimized else 1)
     print(
-        f"Flash-1214 TP2 EP2 {profile} resolved {cfg.lora_backend}, prefill={graph.prefill.backend}, ceiling={ceiling}"
+        f"Flash-1214 TP2 EP2 {profile} resolved {cfg.lora_backend}, prefill={graph.prefill.backend}, ceiling={ceiling}, replay={replay}"
     )

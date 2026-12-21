@@ -91,7 +91,7 @@ then
   exit 1
 fi
 test ! -s "$tmp/native.log" || { echo "Unexpected native grammar diagnostics" >&2; exit 1; }
-for profile in normal-8k all-off off-lora_v2 off-async_readback; do
+for profile in normal-8k fast fast-32k fast-replay all-off off-lora_v2 off-async_readback; do
   switches=(--env-file "$recipe/ds-canary.env")
   case "$profile" in
     all-off) switches=(--env-file "$recipe/ds-fallback.env") ;;

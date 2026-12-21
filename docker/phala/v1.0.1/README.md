@@ -7,35 +7,45 @@ with the verified model metadata and output adapter.
 
 ## DeepSeek profiles
 
-Use `ds-canary.env` as the container env file for every optimized origin with
+Use `ds-canary.env` as the container env file for the default normal-8k profile with
 `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 8192 --lora-backend triton_v2`.
+All profiles pass --boundary-reduction rs+rsv for the target and draft.
 The fallback uses `ds-fallback.env` and
 `--cuda-graph-backend-prefill disabled --lora-backend triton`.
-Omitting flags permits automatic dual graphs and enables both SM103 switches and
+Set SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS to 1 except in all-off,
+where it is 0. Omitting flags permits automatic dual graphs and enables both SM103 switches and
 asynchronous DSPARK readback by default. Keep the explicit zeroes for rollback.
-All four profiles keep rank consensus enabled, including eager recovery.
+All profiles keep rank consensus enabled, including eager recovery.
 Disable dual graphs with legacy LoRA. Disable only async D2H for readback recovery. Its worker performs process-group collectives
 and terminates the server on divergence.
 
-The 32768-token scheduler chunk is independent of capture. Larger batches run
-eagerly. For a 1048576-token context the C4 indexer scores at most 262144 keys
-per row. Its aligned fp32 logits matrix at 8192 rows takes 8 GiB before chunking.
-The 288 GiB profile with a 0.75 static fraction and 0.2 scratch fraction has a
-14.4 GiB static logits budget. Capture can pin scratch in the graph pool.
-Startup logs free memory after capture and checks the remaining C4 reserve.
-Check actual headroom after decode capture and during a full eager chunk on the
-canary. Other activations and graph pools also consume device memory.
+The default normal-8k profile and all recovery profiles explicitly disable
+bounded replay with `--no-enable-decoder-swa-bounded-replay`. On the usw27
+bridge qualify fast with ceiling 32768 and `--enable-decoder-swa-bounded-replay`.
+For isolation, fast-32k changes only the ceiling and fast-replay changes only
+bounded replay from normal-8k. The scheduler chunk stays at 32768. Batches
+above the graph ceiling run eagerly.
 
-Set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0` for Kimi to retain r13 draft cache behavior.
+Flash-1214 has compression ratios 0, 1 and 2. Its B300 TP2 graph shares one
+padded BF16 query allocation (0.5 GiB at 8192, 2 GiB at 32768). Startup checks
+that allocation, projections, index and candidate buffers, tail storage and
+replay headroom for long prefixes. Only pools with ratio 4 incur C4 scratch.
+Startup logs peak reserved growth and free memory after capture, then checks
+replay headroom again after decode graph initialization.
+
+Set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0` and pass
+`--dsa-prefill-backend flashmla_kv --dsa-decode-backend flashmla_kv`
+for Kimi to retain r13 draft cache behavior and KV numerics.
 
 ## Decoder bounded replay
 
-Keep `--no-enable-decoder-swa-bounded-replay` in the DeepSeek command. Without it
-replay turns on by default with `triton_v2`. Replay is approximate, because the late
-layers compute only the last 128 prompt tokens. Switch to
-`--enable-decoder-swa-bounded-replay` only after `replay_gate.py` passes on the same
-image and flags. Its header lists the steps and pass thresholds. With LoRA and 8192
-prefill graphs, only eager passes above 8192 tokens get shorter.
+Replay is approximate, because the late layers compute only the last 128 prompt
+tokens. Leaving both flags out turns it on with `triton_v2`, so keep the explicit
+`--no-` form wherever it must stay off. Before `fast` or `fast-replay` takes more
+than canary traffic, run `replay_gate.py` against the matching profile without
+replay: `fast-32k` for `fast`, `normal-8k` for `fast-replay`. The script header
+lists the steps and pass thresholds. The late layers run on at most 8192 rows per
+graph (64 requests of 128 tokens), so graphs up to 8192 tokens get no shorter.
 
 ## Production canary acceptance
 
@@ -46,6 +56,10 @@ timings can identify requests even when request IDs are suppressed.
 
 Before expanding DeepSeek traffic, record the following for this digest.
 
+- Compare large then small and small then large prefills against eager at both
+  ceilings. Require identical greedy output in both orders. Record capture peak,
+  free memory after capture and long-prefix bucket switches, and test a full
+  scheduler chunk on each profile.
 - Run the compressor PDL ordering regression and both TP2 adapter loading cases
   on B300. Exercise mixed base and unc requests, including a base-only reference.
 - Compare greedy token logprobs on the same prompts and batch order with

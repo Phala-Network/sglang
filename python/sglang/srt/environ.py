@@ -426,6 +426,9 @@ class Envs:
     SGLANG_LOG_GC = EnvBool(False)
     SGLANG_LOG_FORWARD_ITERS = EnvBool(False)
     SGLANG_LOG_DECODE_GRAPH_KEY = EnvBool(False)
+    # Log each breakable prefill graph replay's host and device time per segment
+    # and graph break; holds the bucket size, no request data.
+    SGLANG_LOG_PREFILL_GRAPH_TIMING = EnvBool(False)
     SGLANG_LOG_MS = EnvBool(False)
     SGLANG_LOG_REQUEST_EXCEEDED_MS = EnvInt(-1)
     SGLANG_LOG_REQUEST_HEADERS = EnvTuple(tuple())
@@ -666,8 +669,12 @@ class Envs:
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
     # DSpark target verify: a pre-planned replay skips re-copying input_ids / positions
-    # the plan-time load already copied from the same tensors.
-    SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(
+    # the plan-time load already copied from the same tensors. Idle DP ranks and
+    # targets with private Engram records pre-plan.
+    SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(True)
+    # DSpark: reuse host scratch buffers for match-expected simulated acceptance draws
+    # instead of allocating per-step CPU tensors.
+    SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:

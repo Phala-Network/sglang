@@ -21,13 +21,13 @@ import pickle
 import sys
 import time
 import unittest
+import weakref
 from array import array
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import msgspec
 import numpy as np
-import pytest
 from fastapi import HTTPException
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -335,6 +335,7 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     tm.server_args.dp_size = 1
     tm.disaggregation_mode = "none"
     tm.rid_to_state = {}
+    tm._engine_owners = weakref.WeakValueDictionary()
     tm.pending_aborts = PendingAbortTable()
     tm.encoder_dispatch_ready = {}
     tm.enable_metrics = False
@@ -589,12 +590,53 @@ class TestRequestLogPrivacy(CustomTestCase):
             self.assertNotIn(secret, logging.Formatter().format(record))
             self.assertNotIn(secret, repr(vars(record)))
 
-    @pytest.fixture
-    def capture_fds(self, capfd):
-        self.capture = capfd
+    @staticmethod
+    def _sentinels():
+        return {
+            name: f"private_{name}_f2a78d"
+            for name in (
+                "prompt",
+                "rid",
+                "tool",
+                "parameter",
+                "salt",
+                "media",
+                "adapter",
+                "error",
+            )
+        }
 
-    @pytest.mark.usefixtures("capture_fds")
     def test_request_failure_and_drain(self):
+        import subprocess
+
+        # A child process captures native writes to both descriptors and keeps
+        # the deployed global logging and exception hooks out of the test runner.
+        child = subprocess.run(
+            [sys.executable, __file__, "TestRequestLogPrivacy.run_failure_and_drain"],
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+        output = child.stdout + child.stderr
+        self.assertEqual(child.returncode, 0, output)
+        for marker in (
+            "Gracefully exiting",
+            "Reloading evicted adapter",
+            "retract_decode",
+            "Dropped the text",
+            "structure constraint",
+            "copy-worker",
+            "Uncaught exception",
+            "Async task failed",
+            "Python warning",
+            "Dynamic tokenization failed",
+        ):
+            self.assertIn(marker, output)
+        for secret in self._sentinels().values():
+            self.assertNotIn(secret, output)
+        self.assertNotIn("Traceback", output)
+
+    def run_failure_and_drain(self):
         import logging
         import sys
         import threading
@@ -611,19 +653,7 @@ class TestRequestLogPrivacy(CustomTestCase):
         from sglang.srt.managers.tokenizer_manager import ServerStatus
         from sglang.srt.utils.log_utils import configure_logger
 
-        secrets = {
-            name: f"private_{name}_f2a78d"
-            for name in (
-                "prompt",
-                "rid",
-                "tool",
-                "parameter",
-                "salt",
-                "media",
-                "adapter",
-                "error",
-            )
-        }
+        secrets = self._sentinels()
         rid = secrets["rid"]
         name = secrets["adapter"]
         tm = _make_tm_for_generate(self, enable_lora=True)
@@ -737,23 +767,6 @@ class TestRequestLogPrivacy(CustomTestCase):
             thread.start()
             thread.join()
             sys.excepthook(ValueError, ValueError(secrets["error"]), None)
-        output = "".join(self.capture.readouterr())
-        for marker in (
-            "Gracefully exiting",
-            "Reloading evicted adapter",
-            "retract_decode",
-            "Dropped the text",
-            "structure constraint",
-            "copy-worker",
-            "Uncaught exception",
-            "Async task failed",
-            "Python warning",
-            "Dynamic tokenization failed",
-        ):
-            self.assertIn(marker, output)
-        for secret in secrets.values():
-            self.assertNotIn(secret, output)
-        self.assertNotIn("Traceback", output)
 
 
 class TestRidToStateCleanupOnAbort(CustomTestCase):
@@ -2315,11 +2328,11 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
                                 )
                             )
                             self.assertEqual(received.mm_inputs.mm_items[0].hash, 123)
-                        state = tm.rid_to_state[received.rid]
+                        state = tm._engine_owner(received.rid, finished=False)
                         self.assertTrue(state.dispatched)
                         self.assertTrue(state.abort_sent)
                         await tm._handle_batch_output(
-                            _make_batch_str_output(received.rid)
+                            _make_batch_str_output(received.rid), engine_ids=True
                         )
                     tm.cuda_vmm_feature_transport.cancel_for_dispatch.assert_not_called()
                     tm.positional_embeds_transport.cancel_for_dispatch.assert_not_called()
@@ -2738,6 +2751,7 @@ class TestPendingAbortReplay(CustomTestCase):
         router.all_worker_ipcs = {"ipc_a", "ipc_b"}
         router.socket_mapping = Mock()
         router.pending_aborts = PendingAbortTable()
+        router.abort_aliases = {}
         router.pushed_to_ranks = PushedToRanks(num_dp_ranks=1)
         return router
 
@@ -2784,6 +2798,41 @@ class TestPendingAbortReplay(CustomTestCase):
 
         asyncio.run(drive())
 
+    def test_overlapping_public_ids_are_private_to_the_worker(self):
+        workers = [_make_tokenizer_manager(self) for _ in range(2)]
+        states = [_make_req_state("shared") for _ in workers]
+        router = self._make_router()
+        rows = []
+        for tm, state, ipc in zip(workers, states, ("ipc_a", "ipc_b")):
+            tm.tokenizer_ipc_name = ipc
+            tm.pushed_to_ranks = None
+            tm.rid_to_state["shared"] = state
+            row = tm._engine_request(_tokenized("shared"))
+            row.http_worker_ipc = ipc
+            rows.append(row)
+        self.assertEqual(len({row.rid for row in rows}), 2)
+        self.assertNotIn("shared", [row.rid for row in rows])
+        with self._sched_patch() as sent:
+            self._route_all(router, *rows, AbortReq(rid="shared", from_non_owner=True))
+        self.assertEqual(sent, rows)
+        with patch("sglang.srt.managers.tokenizer_manager.sock_send") as send:
+            workers[0].abort_request("shared")
+            abort = send.call_args.args[1]
+            self.assertTrue(abort.matches(rows[0].rid))
+            self.assertFalse(abort.matches(rows[1].rid))
+            for i, row in enumerate(rows):
+                batch = _make_batch_str_output(row.rid)
+                batch.output_strs = [f"answer-{i}"]
+                # Even a misrouted or replayed output cannot reach the other user.
+                for worker in workers:
+                    asyncio.run(worker._handle_batch_output(batch, engine_ids=True))
+                release = send.call_args.args[1]
+                self._route_all(router, release)
+                self.assertEqual(len(states[i].out_list), 1)
+                self.assertEqual(states[i].out_list[0]["text"], f"answer-{i}")
+                self.assertEqual(states[i].out_list[0]["meta_info"]["id"], "shared")
+        self.assertFalse(router.abort_aliases)
+
     def test_non_owner_abort_is_replayed_behind_the_late_generate(self):
         # The AbortReq comes from a real worker that does not hold the rid.
         tm = _make_tokenizer_manager(self)
@@ -2798,18 +2847,19 @@ class TestPendingAbortReplay(CustomTestCase):
 
         router = self._make_router()
         with self._sched_patch() as send:
-            self._route_all(router, abort, _tokenized("early"), _tokenized("early"))
+            first, second = _tokenized("first"), _tokenized("second")
+            first.client_rid = second.client_rid = "early"
+            self._route_all(router, abort, first, second)
         # One-shot: a second generate reusing the rid is not aborted.
         self.assertEqual(
             self._sched_kinds(send),
             [
-                ("AbortReq", "early"),
-                ("TokenizedGenerateReqInput", "early"),
-                ("AbortReq", "early"),
-                ("TokenizedGenerateReqInput", "early"),
+                ("TokenizedGenerateReqInput", "first"),
+                ("AbortReq", "first"),
+                ("TokenizedGenerateReqInput", "second"),
             ],
         )
-        self.assertFalse(send[2].from_non_owner)
+        self.assertFalse(send[1].from_non_owner)
         router.socket_mapping.send_output.assert_not_called()
 
 
@@ -3039,14 +3089,16 @@ class TestLoRARequestLifecycle(CustomTestCase):
             future = asyncio.get_running_loop().create_future()
             futures.append(future)
             if isinstance(packet, AbortReq):
-                tm._handle_abort_req(packet)
+                tm._handle_engine_abort(packet)
             else:
                 packet.unwrap_pickle_fields()
                 self.assertEqual(packet.lora_id, "adapter")
                 if packet.sampling_params.max_new_tokens == 0:
                     responders.append(
                         asyncio.create_task(
-                            tm._handle_batch_output(_make_batch_str_output(packet.rid))
+                            tm._handle_batch_output(
+                                _make_batch_str_output(packet.rid), engine_ids=True
+                            )
                         )
                     )
                 else:
@@ -3067,7 +3119,8 @@ class TestLoRARequestLifecycle(CustomTestCase):
                             responders.append(
                                 asyncio.create_task(
                                     tm._handle_batch_output(
-                                        _make_batch_str_output(packet.rid)
+                                        _make_batch_str_output(packet.rid),
+                                        engine_ids=True,
                                     )
                                 )
                             )
@@ -3102,7 +3155,7 @@ class TestLoRARequestLifecycle(CustomTestCase):
                     await asyncio.wait_for(pending.wait(), 3)
                     await asyncio.gather(*responders)
                     await asyncio.gather(*tm._lora_release_tasks)
-                    self.assertNotIn(samples[0].rid, tm.rid_to_state)
+                    self.assertIsNone(tm._engine_owner(samples[0].rid, finished=False))
                     self.assertEqual(references(), 2)
                     self.assertEqual(len(tm.rid_to_state), 2)
                     self.assertTrue(

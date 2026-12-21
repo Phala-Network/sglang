@@ -52,6 +52,7 @@ from sglang.srt.managers.io_struct import (
     FreezeGCReq,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
+    ReleaseAbortAliasReq,
     TokenizerWorkerRegistrationReq,
     async_sock_recv,
     async_sock_send,
@@ -452,6 +453,9 @@ class MultiTokenizerRouter:
         )
         from sglang.srt.utils.framework_log_privacy import log_async_exception
 
+        # Detokenizers reply directly to workers. Workers retire these aliases
+        # after the terminal response, with a generation check for reused IDs.
+        self.abort_aliases: dict[str, dict[str, str]] = {}
         self._loop = asyncio.new_event_loop()
         self._loop.set_exception_handler(log_async_exception)
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
@@ -546,10 +550,36 @@ class MultiTokenizerRouter:
                     await async_sock_send(self.send_to_scheduler, recv_obj)
                 continue
 
+            if isinstance(recv_obj, ReleaseAbortAliasReq):
+                owners = self.abort_aliases.get(recv_obj.client_rid)
+                if owners and owners.get(recv_obj.http_worker_ipc) == recv_obj.rid:
+                    del owners[recv_obj.http_worker_ipc]
+                    if not owners:
+                        del self.abort_aliases[recv_obj.client_rid]
+                continue
             if isinstance(recv_obj, AbortReq) and recv_obj.from_non_owner:
-                # The scheduler drops an abort for a rid it has not received yet.
-                self.pending_aborts.record(recv_obj.rid)
-            replay_rids = self._take_pending_aborts(recv_obj)
+                # A caller alias is never a scheduler ID. A third worker cannot
+                # choose between two owners of the same public ID.
+                targets = [
+                    (worker, engine_id)
+                    for alias, owners in self.abort_aliases.items()
+                    if recv_obj.matches(alias)
+                    for worker, engine_id in owners.items()
+                ]
+                if not targets:
+                    self.pending_aborts.record(recv_obj.rid)
+                elif len({worker for worker, _ in targets}) == 1:
+                    for _, engine_id in targets:
+                        await async_sock_send(
+                            self.send_to_scheduler, AbortReq(rid=engine_id)
+                        )
+                continue
+            aliases = []
+            for req in tokenized_requests(recv_obj):
+                if req.client_rid is not None:
+                    aliases.append((req.client_rid, req.http_worker_ipc, req.rid))
+                    if not getattr(req, "session_params", None):
+                        req.client_rid = None
             forwarded = False
 
             def mark_forwarded():
@@ -564,19 +594,13 @@ class MultiTokenizerRouter:
                 finally:
                     if not forwarded:
                         discard_shm_features(recv_obj)
-            for rid in replay_rids:
+            for alias, worker, rid in aliases:
+                self.abort_aliases.setdefault(alias, {})[worker] = rid
+                if not self.pending_aborts.consume(alias):
+                    continue
                 # Same socket as the generate, so the scheduler sees it after.
                 logger.debug("Replaying an abort that preceded its generate.")
                 await async_sock_send(self.send_to_scheduler, AbortReq(rid=rid))
-
-    def _take_pending_aborts(self, recv_obj) -> List[str]:
-        if not self.pending_aborts:
-            return []
-        return [
-            req.rid
-            for req in tokenized_requests(recv_obj)
-            if self.pending_aborts.consume(req.rid)
-        ]
 
     async def handle_loop(self):
         """Backward path: detokenizer → route results to correct worker."""
@@ -586,13 +610,8 @@ class MultiTokenizerRouter:
 
     async def _distribute_result_to_workers(self, recv_obj):
         if isinstance(recv_obj, BaseReq):
-            # Any output shows the scheduler held the rid: the abort took effect.
-            self.pending_aborts.discard(recv_obj.rid)
             ipc_names = [recv_obj.http_worker_ipc]
         elif isinstance(recv_obj, BaseBatchReq):
-            if self.pending_aborts:
-                for rid in recv_obj.rids or []:
-                    self.pending_aborts.discard(rid)
             ipc_names = recv_obj.http_worker_ipcs
         else:
             raise ValueError(f"Unknown recv_obj type: {type(recv_obj)}")

@@ -204,13 +204,18 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     def cache_key(self) -> bytes:
         """The full identity, shared by embedding caching and batch dedup."""
         self.set_pad_value()
+        return self.identity
+
+    @property
+    def embedding_cache_key(self) -> bytes:
+        """Scope embedding reuse without changing the radix padding proof."""
         if self.embedding_cache_salt:
             from sglang.srt.multimodal.cache.digest import structured_digest
 
             return structured_digest(
-                ("embedding", self.embedding_cache_salt, self.identity)
+                ("embedding", self.embedding_cache_salt, self.cache_key)
             )
-        return self.identity
+        return self.cache_key
 
     def clear_identity(self) -> None:
         """Invalidate all derived state after slicing or replacing a feature."""

@@ -137,6 +137,47 @@ class TestEngramPrivate(CustomTestCase):
                             ]
                             self.assertTrue(torch.equal(out[:, i], want))
 
+    def test_private_rows_rebuilt_after_retraction(self):
+        from sglang.srt.model_executor.model_runner_components.ngram_embedding_manager import (
+            NgramEmbeddingManager,
+        )
+
+        with (
+            published_topology(tp_size=2, ranks={"world_rank": 0}),
+            patch.object(torch.cuda, "Stream"),
+            patch.object(torch.cuda, "stream"),
+        ):
+            embeds, _ = load_tables(False)
+            stager = EngramPrivateStager(
+                tiny_hasher("cpu"), embeds, torch.device("cpu"), 4
+            )
+            manager = NgramEmbeddingManager(
+                enabled=False, table=None, n=0, engram_stager=stager
+            )
+            batch = SimpleNamespace(
+                reqs=[
+                    SimpleNamespace(full_untruncated_fill_ids=ids)
+                    for ids in ([1, 2], [3, 4])
+                ],
+                forward_mode=ForwardMode.EXTEND,
+                encoder_swa_reset=None,
+                prefix_lens=[0, 0],
+                extend_lens=[2, 2],
+            )
+            with stager.pool:
+                manager.prepare_for_forward(batch, chunked_req=None)
+                records, copied = batch.engram_staged_rows
+                expected = records[2:].clone()
+                batch.reqs.pop(0)
+                batch.prefix_lens.pop(0)
+                batch.extend_lens.pop(0)
+                manager.prepare_for_forward(batch, chunked_req=None)
+                copied.synchronize.assert_called_once()
+                self.assertTrue(torch.equal(batch.engram_staged_rows[0], expected))
+                batch.forward_mode = ForwardMode.DECODE
+                manager.prepare_for_forward(batch, chunked_req=None)
+                self.assertIsNone(batch.engram_staged_rows)
+
     def test_hash_peek_preserves_decode_history(self):
         hasher = tiny_hasher("cpu")
         hasher.history[:2] = torch.tensor([[0, 1, 2], [2, 3, 4]])

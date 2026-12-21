@@ -49,6 +49,9 @@ _GATHER_THREADS = 16
 
 
 class EngramRowStager:
+    # Whether each target forward blocks the host until its token ids are computed.
+    forward_waits_for_ids = False
+
     def __init__(
         self,
         hasher: EngramHasher,
@@ -202,6 +205,8 @@ class EngramRowStager:
 
 class EngramPrivateStager(EngramRowStager):
     """Stage interleaved records for the rank's hash columns in all Engram layers."""
+
+    forward_waits_for_ids = True
 
     def __init__(
         self,

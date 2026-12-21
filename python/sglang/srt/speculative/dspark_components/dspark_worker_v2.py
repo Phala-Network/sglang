@@ -105,7 +105,6 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
-from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -177,6 +176,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
     _rejection_noise = None
+    _sim_step_raw = None
+    _sim_seed_buf = None
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
@@ -436,12 +437,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_pos_offsets=self._block_pos_offsets,
         )
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
-        # The step's simulated correct-draft count, read by the eager and graph accepts.
-        self._simulated_num_correct_drafts = (
-            torch.zeros((1,), dtype=torch.int64, device=self.device)
-            if self._simulate_acc_len > 0
-            else None
-        )
+        # The step's simulated correct-draft count and bonus seed packed contiguously
+        # so a single async H2D copy updates both.
+        if self._simulate_acc_len > 0:
+            self._sim_step_raw: Optional[torch.Tensor] = torch.zeros(
+                (4,), dtype=torch.int32, device=self.device
+            )
+            self._simulated_num_correct_drafts: Optional[torch.Tensor] = (
+                self._sim_step_raw[:2].view(torch.int64)
+            )
+            self._sim_seed_buf: Optional[torch.Tensor] = self._sim_step_raw[2:3]
+        else:
+            self._sim_step_raw = None
+            self._simulated_num_correct_drafts = None
+            self._sim_seed_buf = None
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
         self._sharded_accept = (
@@ -511,6 +520,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 device=self.device,
                 tp_sync=self._tp_sync,
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+                sim_seed_buf=self._sim_seed_buf,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 post_fold=(
                     static_epilogue_supported
@@ -567,6 +577,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             verify_epilogue=self._verify_epilogue,
             simulate_acc_len=self._simulate_acc_len,
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            sim_step_raw=self._sim_step_raw,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
         )
@@ -956,30 +967,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         # Must inject before prefill returns: the scheduler may update radix
         # afterward, invalidating out_cache_loc.
-        device = placement.positions.device
-        draft_pool = self._kv_injector.draft_model_runner.token_to_kv_pool
-        if (
-            getattr(draft_pool, "swa_valid_from", None) is not None
-            and batch.encoder_swa_reset is not None
-        ):
-            # A newly placed request's ring holds nothing below its cached prefix.
-            placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
-            if placed:
-                # Pinned copies and a device gather: a list index or a pageable
-                # copy here would wait for the whole target forward.
-                placed_rows = async_h2d(placed, dtype=torch.int64, device=device)
-                valid_from = async_h2d(
-                    [batch.prefix_lens[i] for i in placed],
-                    dtype=torch.int64,
-                    device=device,
-                )
-                draft_pool.set_swa_valid_from(
-                    batch.req_pool_indices.index_select(0, placed_rows), valid_from
-                )
         # Inject under the draft's TP placement, like the draft and decode paths.
         with self._draft_context():
             self._kv_injector.inject_prefill(
                 placement,
+                req_pool_indices=batch.req_pool_indices,
                 target_hidden=logits_output.hidden_states,
                 token_indices=logits_output.hidden_states_token_indices,
                 target_hidden_is_projected=target_hidden_is_projected,

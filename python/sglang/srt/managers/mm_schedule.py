@@ -320,7 +320,7 @@ def _get_chunked_embedding_full(
     Fallback: encode all items at once, cache combined result, extract chunk.
     Used for non-bundled items or EVS results.
     """
-    item_hashes = [item.cache_key for item in embedding_items_per_req]
+    item_hashes = [item.embedding_cache_key for item in embedding_items_per_req]
     embedding_items_hash = MultiModalStaticCache.combine_hashes(item_hashes)
     embedding_per_req = embedding_cache.get(
         item_hashes, combined_hash=embedding_items_hash
@@ -400,7 +400,7 @@ def _batch_encode_per_image_misses(
     expected token count, encode in a single ViT call, and populate the cache.
 
     Returns:
-        hash_to_embedding: mapping from (item.cache_key, token_count) to its full
+        hash_to_embedding: mapping from (item.embedding_cache_key, token_count) to its full
             embedding tensor.  Including the token count prevents two
             colliding hashes with different placeholder spans from being
             deduplicated within the same batch.
@@ -422,15 +422,17 @@ def _batch_encode_per_image_misses(
         req_info.overlapping = overlapping
 
         for _idx, item, expected_token_count in overlapping:
-            cache_key = (item.cache_key, expected_token_count)
+            cache_key = (item.embedding_cache_key, expected_token_count)
             if cache_key in hash_to_embedding:
                 continue
             if prefetched is not None:
-                early = prefetched.prefetched(item.cache_key, expected_token_count)
+                early = prefetched.prefetched(
+                    item.embedding_cache_key, expected_token_count
+                )
                 if early is not None:
                     hash_to_embedding[cache_key] = early
                     continue
-            cached = embedding_cache.get_single(item.cache_key)
+            cached = embedding_cache.get_single(item.embedding_cache_key)
             if cached is not None:
                 cached_embedding = cached.embedding
                 cached_token_count = _embedding_token_count(cached_embedding)
@@ -438,7 +440,9 @@ def _batch_encode_per_image_misses(
                     hash_to_embedding[cache_key] = cached_embedding
                 else:
                     _discard_mismatched_cached_embedding(
-                        item.cache_key, expected_token_count, cached_token_count
+                        item.embedding_cache_key,
+                        expected_token_count,
+                        cached_token_count,
                     )
                     unique_misses[cache_key] = (item, expected_token_count)
             elif cache_key not in unique_misses:
@@ -518,11 +522,13 @@ def _get_chunked_embedding_by_item(
     prefetched = _prefetched_source(data_embedding_func)
     for idx, item, expected_token_count in overlapping:
         if prefetched is not None:
-            early = prefetched.prefetched(item.cache_key, expected_token_count)
+            early = prefetched.prefetched(
+                item.embedding_cache_key, expected_token_count
+            )
             if early is not None:
                 cached_embeddings[idx] = early
                 continue
-        cached = embedding_cache.get_single(item.cache_key)
+        cached = embedding_cache.get_single(item.embedding_cache_key)
         if cached is not None:
             cached_embedding = cached.embedding
             cached_token_count = _embedding_token_count(cached_embedding)
@@ -530,7 +536,7 @@ def _get_chunked_embedding_by_item(
                 cached_embeddings[idx] = cached_embedding
             else:
                 _discard_mismatched_cached_embedding(
-                    item.cache_key, expected_token_count, cached_token_count
+                    item.embedding_cache_key, expected_token_count, cached_token_count
                 )
                 miss_items.append((idx, item, expected_token_count))
         else:
@@ -561,8 +567,10 @@ def _get_chunked_embedding_by_item(
             split_embeddings = torch.split(all_miss_embedding, token_counts, dim=0)
 
         for (idx, item, expected_token_count), emb in zip(miss_items, split_embeddings):
-            if embedding_cache.set(item.cache_key, EmbeddingResult(embedding=emb)):
-                cached = embedding_cache.get_single(item.cache_key)
+            if embedding_cache.set(
+                item.embedding_cache_key, EmbeddingResult(embedding=emb)
+            ):
+                cached = embedding_cache.get_single(item.embedding_cache_key)
                 if _embedding_token_count(cached.embedding) == expected_token_count:
                     emb = cached.embedding
             cached_embeddings[idx] = emb
@@ -585,7 +593,7 @@ def _assemble_per_image_chunk(
     """
     return [
         _slice_item_chunk(
-            hash_to_embedding[(item.cache_key, token_count)],
+            hash_to_embedding[(item.embedding_cache_key, token_count)],
             item,
             extend_prefix_len,
             extend_seq_len,

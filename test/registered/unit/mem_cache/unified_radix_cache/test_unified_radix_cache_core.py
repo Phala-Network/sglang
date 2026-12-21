@@ -1964,6 +1964,35 @@ class TestDecoderReplayKeepsOwnWindow(UnifiedRadixCacheCoreFixtures, CustomTestC
             allocator.swa_available_size() + window_evictable(cache), swa_total
         )
 
+    def test_boundary_prompts_hit_only_written_windows(self):
+        """A hit leaves at least one window to recompute, whatever the page offset
+        of the cached prompts, and the probe never reads their late-layer rows."""
+        text, other = list(range(2000)), list(range(5000, 7000))
+        cases = [
+            (f"cached {end}", [end], text[:end] + other[:138], hit)
+            for end, hit in ((511, 256), (512, 512), (513, 512))
+        ]
+        for suffix in (127, 128, 129, 255, 256, 257):
+            hit = 1024 if suffix >= 128 else 768
+            fill = [hit + 129, 1224]
+            cases.append((f"suffix {suffix}", fill, text[:1024] + other[:suffix], hit))
+        for shared, longer, hit in ((512, 712, 256), (1280, 1500, 1024)):
+            fill = [hit + 129, longer]
+            cases.append((f"fork {shared}", fill, text[:shared] + other[:10], hit))
+        # The first turn's last 299 tokens were generated.
+        cases.append(("second turn", [999], text[:999] + other[:139], 768))
+        for name, fill, probe, hit in cases:
+            with self.subTest(name):
+                cache, allocator, pool = build_fixture(self.cfg)
+                for end in fill:
+                    req = self._prefill(cache, allocator, pool, text[:end], [end])
+                    retire_window(req, end, cache)
+                    self._finish(cache, req)
+                # match_kv_cache caps every request's key the same way.
+                key = probe[: len(probe) - cache.window_reprefill_tail_tokens()]
+                self.assertEqual(match_prefix(cache, key).device_prefix_len, hit)
+                self._prefill(cache, allocator, pool, probe, [len(probe)])
+
     def test_branching_prompt_stays_matchable_at_its_end(self):
         """The branch checkpoint and the held-back window must both leave a hit
         for the next turn once decode retires the request's own window."""

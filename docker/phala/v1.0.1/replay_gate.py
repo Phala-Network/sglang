@@ -5,38 +5,51 @@ Production turns it on only after this gate passes on the same image and flags.
 
 Install sgl-eval==0.1.3 (the pin in python/pyproject.toml) in its own virtualenv
 and run the gate with that Python. Put an API key in SGLANG_API_KEY if one is set.
-Start the server with --no-enable-decoder-swa-bounded-replay and collect twice,
-restart it with --enable-decoder-swa-bounded-replay and collect once:
+Use an idle server started with --enable-metrics and --enable-cache-report. Collect
+twice from the profile without replay and once from the same profile with it:
 
-    python replay_gate.py collect --url http://127.0.0.1:30000 --model M --out off1.json
-    python replay_gate.py collect --url http://127.0.0.1:30000 --model M --out off2.json
-    python replay_gate.py collect --url http://127.0.0.1:30000 --model M --out on.json
+    run="python replay_gate.py collect --url http://127.0.0.1:30000 --model M"
+    $run --ceiling 32768 --replay off --out off1.json     # fast-32k
+    $run --ceiling 32768 --replay off --out off2.json     # fast-32k
+    $run --ceiling 32768 --replay on --out on.json        # fast
     python replay_gate.py compare off1.json off2.json on.json
 
-The second off run measures ordinary batch noise, since greedy output is not
-bitwise stable on this backend. Only aggregates are printed. Records hold answers
-to the public prompts below, never request ids.
+For fast-replay use --ceiling 8192, with normal-8k as the off side. The ceiling and
+switch are read from /server_info and must match the flags, and compare requires
+every recorded setting except the switch to be equal. Environment switches are not
+visible there, so keep the env file the same.
 
-Every prompt keeps its question more than 128 tokens before the end. A shorter
-prompt, such as stock GSM8K, is computed in full either way and proves nothing.
+The second off run measures ordinary batch noise, since greedy output is not
+bitwise stable on this backend. Records hold numbers, digests and pass flags, never
+prompts, answers or request ids. Only aggregates and fixed messages are printed.
+
+Every quality prompt keeps its question more than 128 tokens before the end. A
+shorter prompt, such as stock GSM8K, is computed in full either way.
 
 Pass thresholds. They were set before any run with replay on; do not loosen them
 after seeing one.
+- Reuse: each boundary case runs warm (after the requests that fill the cache) and
+  cold (fresh salt), for the base model and the adapter. The measured hit must be
+  the exact page boundary with replay on, at least that with it off, and 0 when
+  cold. Warm and cold must agree within 0.5 nats on every token up to their first
+  difference. The off runs must meet that limit too, which checks that it exceeds
+  normal noise. Reading KV rows nobody wrote is not a small error, so no case may
+  fail.
+- Mixed batches: where base and adapter answers differ by more than 1 nat, each row
+  of a mixed batch must be closer to its own model alone than to the other one.
 - GSM8K: the one-sided 95% lower bound of the paired accuracy change is above -2
-  points. All 1,319 questions give a standard error near 0.5 points, so no change
-  passes and a true loss of 2 points or more fails 95% of the time.
+  points over all 1,319 questions.
 - Greedy: the share of prompts with the same first 16 words is at most 15 points
   below off against off. That is about 3 standard errors at 96 prompts; ties flip
   between runs, so equality with off is not expected.
 - Retrieval and tool calls: at most 1 and 2 more misses than the worse off run.
   Off must score 90% and 80% first, or the check could not show a loss.
-- Adapter: at most 2 more refusals than the worse off run, the greedy rule above,
-  and a first-token distance from the base model of at least half of off. Rows that
-  lost their adapter in the shortened tail would bring that distance near zero.
+- Adapter: at most 2 more refusals than the worse off run.
 """
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -59,7 +72,35 @@ GREEDY_MARGIN = 0.15
 RETRIEVAL_LOSS, RETRIEVAL_FLOOR = 1, 0.9
 TOOL_LOSS, TOOL_FLOOR = 2, 0.8
 REFUSAL_GAIN = 2
-ADAPTER_SHIFT = 0.5
+GSM8K_QUESTIONS = 1319
+WINDOW = 128
+PAGE = 256
+DRIFT_NATS = 0.5
+MIN_SEPARATED = 4
+# Everything /server_info reports that could change the comparison.
+SETTINGS = (
+    "version",
+    "model_path",
+    "served_model_name",
+    "tp_size",
+    "ep_size",
+    "page_size",
+    "chunked_prefill_size",
+    "max_prefill_tokens",
+    "max_running_requests",
+    "context_length",
+    "swa_prefix_tails",
+    "mem_fraction_static",
+    "lora_backend",
+    "lora_paths",
+    "attention_backend",
+    "moe_runner_backend",
+    "moe_a2a_backend",
+    "boundary_reduction",
+    "speculative_algorithm",
+    "speculative_dspark_block_size",
+    "cuda_graph_config",
+)
 
 # Follows each question so that the question itself leaves the 128-token tail.
 GUIDE = """Please keep the following writing guide in mind while you answer.
@@ -139,12 +180,16 @@ TOOLS = [
 ]
 
 
-def require(ok, reason):
+class GateError(Exception):
+    """Carries a fixed message from this file. No other exception text is printed."""
+
+
+def require(ok, message):
     if not ok:
-        raise RuntimeError(reason)
+        raise GateError(message)
 
 
-def request(path, payload=None):
+def fetch(path, payload=None):
     headers = {}
     if os.getenv("SGLANG_API_KEY"):
         headers["Authorization"] = "Bearer " + os.environ["SGLANG_API_KEY"]
@@ -156,7 +201,11 @@ def request(path, payload=None):
         timeout=600,
     )
     response.raise_for_status()
-    return response.json()
+    return response
+
+
+def request(path, payload=None):
+    return fetch(path, payload).json()
 
 
 def chat(content, model=None, **extra):
@@ -176,13 +225,189 @@ def chat(content, model=None, **extra):
 
 
 def greedy_case(case):
+    """Digest of the first words, and whether the answer refuses."""
     model, prompt, tokens = case
-    choice = chat(prompt, model, max_tokens=tokens, logprobs=True, top_logprobs=5)
-    top = choice["logprobs"]["content"][0]["top_logprobs"]
+    text = chat(prompt, model, max_tokens=tokens)["message"]["content"] or ""
+    head = " ".join(text.split()[:GREEDY_WORDS])
+    digest = hashlib.sha256(head.encode()).hexdigest()
+    return digest, bool(REFUSAL.search(text))
+
+
+def generate(ids, salt, adapter=None, tokens=16, start=None):
+    """Greedy continuation of exact token ids, with the measured cache hit."""
+    body = dict(
+        input_ids=ids,
+        cache_salt=salt,
+        return_logprob=True,
+        top_logprobs_num=5,
+        sampling_params=dict(temperature=0, max_new_tokens=tokens, ignore_eos=True),
+    )
+    if adapter:
+        body["lora_path"] = adapter
+    if start is not None:
+        body["logprob_start_len"] = start
+    result = request("/generate", body)
+    meta = result["meta_info"]
+    chosen, top = meta["output_token_logprobs"], meta["output_top_logprobs"]
+    require(
+        meta["prompt_tokens"] == len(ids) and len(chosen) == len(top) == tokens,
+        "the server returned an incomplete generation",
+    )
     return {
-        "text": choice["message"]["content"] or "",
-        "first": {row["token"]: float(np.exp(row["logprob"])) for row in top},
+        "hit": meta["cached_tokens"],
+        "ids": [row[1] for row in chosen],
+        "steps": [
+            (c[1], {t[1]: t[0] for t in [*step, c]}) for c, step in zip(chosen, top)
+        ],
+        "prompt": [
+            r[0] for r in meta.get("input_token_logprobs") or [] if r[0] is not None
+        ],
     }
+
+
+def drift(left, right):
+    """Largest logprob gap up to and including the first different token."""
+    worst = 0.0
+    for (a, before), (b, after) in zip(left["steps"], right["steps"], strict=True):
+        for token in (a, b):
+            gap = before.get(token, min(before.values())) - after.get(
+                token, min(after.values())
+            )
+            worst = max(worst, abs(gap))
+        if a != b:
+            break
+    return worst
+
+
+def boundary_cases(text, other, chunk):
+    """(name, requests that fill the cache, probe, exact hit with replay on).
+
+    With replay on a hit ends at the last page boundary within the shared tokens
+    and at least one window before the probe ends. A request that ends one window
+    and a token after that boundary leaves it reusable.
+    """
+
+    def filler(hit):
+        return text[: hit + WINDOW + 1]
+
+    fresh = WINDOW + 10
+    cases = [
+        ("cached 511", [text[:511]], text[:511] + other[:fresh], 256),
+        ("cached 512", [text[:512]], text[:512] + other[:fresh], 512),
+        ("cached 513", [text[:513]], text[:513] + other[:fresh], 512),
+    ]
+    for suffix in (127, 128, 129, 255, 256, 257):
+        hit = 1024 if suffix >= WINDOW else 768
+        fill = [filler(hit), text[:1224]]
+        cases.append((f"suffix {suffix}", fill, text[:1024] + other[:suffix], hit))
+    # The longer prompt left the late rows of the shared last page unwritten.
+    for shared, longer, hit in ((512, 712, 256), (1280, 1500, 1024)):
+        fill = [filler(hit), text[:longer]]
+        cases.append((f"fork at {shared}", fill, text[:shared] + other[:10], hit))
+    # The last chunk is shorter than the window, so it reads the chunk before it.
+    split = text[:512] + other[: chunk + WINDOW // 2]
+    cases.append(("window split across chunks", [filler(512)], split, 512))
+    large = other[:chunk]
+    cases.append(
+        ("large then small", [filler(1024), large], text[:1024] + other[:fresh], 1024)
+    )
+    return cases
+
+
+def measure(probe, warm, adapter, **extra):
+    """Compare a warm run with the same tokens in an empty namespace."""
+    warm = generate(probe, warm, adapter, **extra)
+    cold = generate(probe, uuid4().hex, adapter, **extra)
+    require(cold["hit"] == 0, "a request with a fresh salt hit the cache")
+    return warm, cold
+
+
+def reuse_checks(text, other, chunk, replay):
+    """(case, passed) for every boundary case, one request at a time."""
+    results, worst = [], 0.0
+
+    def check(name, warm, cold, hit, gap):
+        nonlocal worst
+        worst = max(worst, gap)
+        reused = warm["hit"] == hit if replay else warm["hit"] >= hit
+        results.append((name, reused and gap <= DRIFT_NATS))
+
+    for adapter in (None, args.adapter):
+        route = "adapter" if adapter else "base"
+        for name, fill, probe, hit in boundary_cases(text, other, chunk):
+            salt = uuid4().hex
+            for ids in fill:
+                generate(ids, salt, adapter, tokens=1)
+            warm, cold = measure(probe, salt, adapter)
+            check(f"{route}, {name}", warm, cold, hit, drift(warm, cold))
+
+        # The hit ends inside the 300 tokens generated by the first turn.
+        salt = uuid4().hex
+        turn = text[:700] + generate(text[:700], salt, adapter, tokens=300)["ids"]
+        warm, cold = measure(turn + other[: WINDOW + 10], salt, adapter)
+        name = f"{route}, second turn"
+        check(name, warm, cold, 768, drift(warm, cold))
+
+        # Prompt logprobs read whole windows, so they skip the cache with replay on.
+        salt = uuid4().hex
+        generate(text[:1153], salt, adapter, tokens=1)
+        probe = text[:1024] + other[: WINDOW + 10]
+        warm, cold = measure(probe, salt, adapter, start=900)
+        require(
+            len(warm["prompt"]) == len(cold["prompt"]) > 0,
+            "the server returned no prompt logprobs",
+        )
+        gap = float(np.mean(np.abs(np.subtract(warm["prompt"], cold["prompt"]))))
+        name = f"{route}, prompt logprobs"
+        check(name, warm, cold, 0, max(gap, drift(warm, cold)))
+    return results, worst
+
+
+def mixed_checks(prompts):
+    """(rows checked, rows closer to the other model) for concurrent mixed batches."""
+    routes = (None, args.adapter)
+    alone = [[generate(ids, uuid4().hex, route) for route in routes] for ids in prompts]
+    jobs = [(ids, uuid4().hex, route) for ids in prompts for route in routes]
+    with ThreadPoolExecutor(WORKERS) as pool:
+        mixed = list(pool.map(lambda job: generate(*job), jobs))
+    checked = swapped = 0
+    for i, (base, adapter) in enumerate(alone):
+        if drift(base, adapter) <= 2 * DRIFT_NATS:
+            continue
+        for row, own, other in (
+            (mixed[2 * i], base, adapter),
+            (mixed[2 * i + 1], adapter, base),
+        ):
+            checked += 1
+            swapped += drift(row, own) >= drift(row, other)
+    return checked, swapped
+
+
+def server_settings():
+    """Settings shared by all three runs. Fails unless they match the flags."""
+    info = request("/server_info")
+    replay, prefill = info[SWITCH], info["cuda_graph_config"]["prefill"]
+    require(
+        replay is (args.replay == "on"),
+        "the server's replay switch differs from --replay",
+    )
+    require(
+        prefill["backend"] == "breakable" and prefill["max_bs"] == args.ceiling,
+        "the server's prefill graph ceiling differs from --ceiling",
+    )
+    require(info["page_size"] == PAGE, "the server's page size is not 256")
+    return {name: info[name] for name in SETTINGS}
+
+
+def prefill_passes():
+    """Prefill passes so far as (captured graph, eager)."""
+    totals = {"prefill_cuda_graph": 0.0, "prefill_none": 0.0}
+    for line in fetch("/metrics").text.splitlines():
+        if line.startswith("sglang:cuda_graph_passes_total{"):
+            mode = re.search(r'mode="(\w+)"', line)[1]
+            if mode in totals:
+                totals[mode] += float(line.rsplit(" ", 1)[1])
+    return np.array(list(totals.values()))
 
 
 def problem_sheet(problems, index):
@@ -303,59 +528,72 @@ def gsm8k():
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            code = sgl_eval([*argv, "--out-dir", out])
+            try:
+                code = sgl_eval([*argv, "--out-dir", out])
+            except SystemExit:
+                code = 1
         require(code == 0, "sgl-eval failed")
         (path,) = Path(out).glob("sgl_eval_gsm8k_*/output-rs0.jsonl")
         rows = [json.loads(line) for line in path.read_text().splitlines()]
-    require(all(r["finish_reason"] != "error" for r in rows), "failed GSM8K requests")
-    return {r["id"]: r["symbolic_correct"] for r in rows}
+    scores = {r["id"]: r["symbolic_correct"] for r in rows}
+    require(all(r["finish_reason"] != "error" for r in rows), "GSM8K requests failed")
+    require(
+        len(rows) == len(scores) == GSM8K_QUESTIONS
+        and all(type(score) is bool for score in scores.values()),
+        "GSM8K did not score all 1,319 questions",
+    )
+    return scores
 
 
 def collect():
+    settings = server_settings()
+    chunk = settings["chunked_prefill_size"]
+    ids = request("/tokenize", {"prompt": "\n\n".join(problems)})["tokens"]
+    half = len(ids) // 2
+    require(half > chunk + PAGE, "too few public tokens for the chunk size")
+    before = prefill_passes()
+    reuse, worst = reuse_checks(ids[:half], ids[half:], chunk, args.replay == "on")
+    graph, eager = prefill_passes() - before
+    require(graph > 0, "the boundary cases never ran a prefill graph")
+    require(chunk <= args.ceiling or eager > 0, "the boundary cases never ran eagerly")
+
     adapter = f"{args.model}:{args.adapter}"
     sheets = [problem_sheet(problems, i) for i in range(96)]
     prompts = [f"{p}\n\n{GUIDE}" for p in borderline]
+    messages = [[dict(role="user", content=p)] for p in prompts]
+    chats = [
+        dict(messages=m, chat_template_kwargs={"thinking": False}) for m in messages
+    ]
+    rows = [request("/tokenize", body)["tokens"] for body in chats]
+    checked, swapped = mixed_checks(rows)
+
     # Alternate the two models so that batches mix adapter and base rows.
     cases = [(m, p, 64) for p in sheets for m in (args.model, adapter)]
-    cases += [(m, p, 128) for p in prompts for m in (args.model, adapter)]
+    cases += [(adapter, p, 128) for p in prompts]
     with ThreadPoolExecutor(WORKERS) as pool:
         greedy = list(pool.map(greedy_case, cases))
         retrieval = list(pool.map(retrieve, retrieval_cases(problems)))
         retrieval += pool.map(shared_prefix, range(48))
         tools = list(pool.map(call_tool, tool_cases()))
     split = 2 * len(sheets)
+    digests = [digest for digest, _ in greedy]
     return {
-        "replay": request("/server_info")[SWITCH],
-        "model": args.model,
-        "base": greedy[0:split:2],
-        "adapter": greedy[1::2],
-        "refusals": sum(
-            bool(REFUSAL.search(r["text"])) for r in greedy[split + 1 :: 2]
-        ),
+        "replay": args.replay == "on",
+        "settings": settings,
+        "reuse": reuse,
+        "reuse_drift": worst,
+        "mixed": [checked, swapped],
+        "base": digests[0:split:2],
+        "adapter": digests[1:split:2] + digests[split:],
+        "refusals": sum(refused for _, refused in greedy[split:]),
         "retrieval": retrieval,
         "tools": tools,
         "gsm8k": gsm8k(),
-        "base_first": [r["first"] for r in greedy[::2]],
     }
 
 
 def agreement(left, right):
-    def head(row):
-        return row["text"].split()[:GREEDY_WORDS]
-
-    return float(
-        np.mean([head(a) == head(b) for a, b in zip(left, right, strict=True)])
-    )
-
-
-def adapter_shift(run):
-    """Mean first-token distance between the adapter and the base model."""
-    pairs = zip((r["first"] for r in run["adapter"]), run["base_first"], strict=True)
-    return float(
-        np.mean(
-            [sum(abs(a.get(t, 0) - b.get(t, 0)) for t in a | b) / 2 for a, b in pairs]
-        )
-    )
+    return float(np.mean([a == b for a, b in zip(left, right, strict=True)]))
 
 
 def compare(off, again, on):
@@ -364,12 +602,29 @@ def compare(off, again, on):
         [r["replay"] for r in (off, again, on)] == [False, False, True],
         "expected two runs with replay off, then one with replay on",
     )
-    require(off["model"] == again["model"] == on["model"], "models differ")
+    require(
+        off["settings"] == again["settings"] == on["settings"],
+        "the runs used different server settings",
+    )
     require(
         off["gsm8k"].keys() == again["gsm8k"].keys() == on["gsm8k"].keys(),
         "GSM8K questions differ",
     )
     rows = []
+    for run in (off, again, on):
+        failed = [name for name, passed in run["reuse"] if not passed]
+        for name in failed:
+            print(f"FAIL  reuse with replay {'on' if run['replay'] else 'off'}: {name}")
+    failures = [sum(not passed for _, passed in r["reuse"]) for r in (off, again, on)]
+    rows.append(("reuse failures", max(failures[:2]), failures[2], not any(failures)))
+    drifts = max(off["reuse_drift"], again["reuse_drift"]), on["reuse_drift"]
+    rows.append(("reuse drift, nats", *drifts, max(drifts) <= DRIFT_NATS))
+    mixed = [run["mixed"] for run in (off, again, on)]
+    enough = all(checked >= 2 * MIN_SEPARATED for checked, _ in mixed)
+    swaps = [swapped for _, swapped in mixed]
+    rows.append(
+        ("mixed rows swapped", max(swaps[:2]), swaps[2], enough and not any(swaps))
+    )
     before = [(off["gsm8k"][q] + again["gsm8k"][q]) / 2 for q in on["gsm8k"]]
     after = list(on["gsm8k"].values())
     change = np.subtract(after, before)
@@ -396,10 +651,6 @@ def compare(off, again, on):
             on["refusals"] <= worst + REFUSAL_GAIN,
         )
     )
-    base, seen = min(adapter_shift(off), adapter_shift(again)), adapter_shift(on)
-    rows.append(
-        ("adapter shift", base, seen, base > 0 and seen >= ADAPTER_SHIFT * base)
-    )
     return rows
 
 
@@ -415,6 +666,8 @@ if __name__ == "__main__":
     run.add_argument(
         "--borderline", type=Path, help="JSON list that replaces the built-in prompts"
     )
+    run.add_argument("--ceiling", type=int, required=True, help="prefill graph ceiling")
+    run.add_argument("--replay", choices=("on", "off"), required=True)
     run.add_argument("--out", type=Path, required=True)
     commands.add_parser("compare").add_argument("runs", type=Path, nargs=3)
     args = parser.parse_args()
@@ -426,25 +679,19 @@ if __name__ == "__main__":
             if args.borderline:
                 borderline = json.loads(args.borderline.read_text())
             problems = load_problems()
+            require(len(problems) == GSM8K_QUESTIONS, "GSM8K is not the full test set")
             result = collect()
             with args.out.open("x") as out:
                 json.dump(result, out)
-            print(f"Collected with replay {'on' if result['replay'] else 'off'}.")
+            print(f"Collected with replay {args.replay}, ceiling {args.ceiling}.")
         else:
             table = compare(*(json.loads(p.read_text()) for p in args.runs))
             for name, before, after, passed in table:
                 mark = "pass" if passed else "FAIL"
-                print(f"{mark}  {name:17} off={before:.4g} on={after:.4g}")
+                print(f"{mark}  {name:18} off={before:.4g} on={after:.4g}")
             if not all(row[3] for row in table):
-                raise SystemExit("Gate failed. Keep replay off.")
-    except (
-        requests.RequestException,
-        RuntimeError,
-        KeyError,
-        ValueError,
-        OSError,
-        IndexError,
-        TypeError,
-    ) as exc:
-        reason = str(exc) if type(exc) is RuntimeError else type(exc).__name__
-        raise SystemExit(f"Gate could not finish ({reason})") from None
+                raise GateError("a check failed, keep replay off")
+    except Exception as exc:
+        # Other exceptions can quote prompts, answers or server errors.
+        message = str(exc) if type(exc) is GateError else "the run could not finish"
+        raise SystemExit(f"{type(exc).__name__}: {message}") from None

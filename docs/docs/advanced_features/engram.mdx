@@ -201,6 +201,19 @@ all-reduce.
 - `--engram-config` applies to DeepSeek-V4.1 only; a DeepSeek-V4 checkpoint without Engram layers
   rejects it.
 
+## Private CPU table startup
+
+For `cpu_private`, `SGLANG_ENGRAM_DROP_PAGE_CACHE=auto` retains the verified
+safetensors cache when host and visible cgroup headroom cover the checkpoint,
+all TP shards and a 10 GiB reserve. Missing sizing information selects eviction.
+Use `always` for legacy eviction or `never` to skip explicit eviction even before
+huge-page collapse. Linux can reclaim cached pages under pressure.
+
+`SGLANG_ENGRAM_PREFAULT_THREADS` defaults to 4 workers per rank for prefault
+and CPU row copies. Set it to 1 for serial loading. Startup logs report elapsed
+seconds, logical shard bytes, process storage reads, page fault deltas and ending
+RSS. Concurrent and nested stages share process counters.
+
 ## Removed environment variables
 
 Earlier releases chose the placement with environment variables. SGLang 1.0 removed them: a server

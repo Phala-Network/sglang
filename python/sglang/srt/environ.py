@@ -2365,6 +2365,8 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
+    SGLANG_ENGRAM_DROP_PAGE_CACHE = EnvStr("auto")
+    SGLANG_ENGRAM_PREFAULT_THREADS = EnvInt(4)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

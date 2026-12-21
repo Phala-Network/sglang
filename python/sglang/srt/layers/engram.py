@@ -57,6 +57,7 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
 from sglang.srt.distributed.parallel_state import inplace_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+from sglang.srt.layers import engram_startup
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
     dp_gather_replicate,
@@ -736,15 +737,20 @@ def _unmap_pages(t: torch.Tensor) -> None:
         )
 
 
-_page_cache_dropped = False
+_drop_cache: Optional[bool] = None
+
+
+def _checkpoint_path() -> str:
+    try:
+        return get_model().model_path
+    except (ValueError, AttributeError):
+        return ""
 
 
 def drop_checkpoint_page_cache() -> tuple[int, int]:
     """posix_fadvise(DONTNEED) on the checkpoint files; returns (files, bytes)."""
-    try:
-        model_path = get_model().model_path
-    except (ValueError, AttributeError):
-        # No published runtime context (unit tests, offline tools): nothing to drop.
+    model_path = _checkpoint_path()
+    if not model_path:
         return 0, 0
     files, nbytes = 0, 0
     for f in sorted(glob.glob(os.path.join(model_path, "*.safetensors"))):
@@ -761,17 +767,21 @@ def drop_checkpoint_page_cache() -> tuple[int, int]:
     return files, nbytes
 
 
-def _drop_page_cache_once(reason: str) -> None:
-    global _page_cache_dropped
-    if _page_cache_dropped:
+def _prepare_page_cache_once(table_bytes: Optional[int] = None) -> None:
+    global _drop_cache
+    if _drop_cache is not None:
         return
-    _page_cache_dropped = True
-    files, nbytes = drop_checkpoint_page_cache()
+    _drop_cache = table_bytes is None or engram_startup.should_drop_cache(
+        envs.SGLANG_ENGRAM_DROP_PAGE_CACHE.get(), _checkpoint_path(), table_bytes
+    )
+    if not _drop_cache:
+        return
+    with engram_startup.load_stage("engram_drop_cache"):
+        files, nbytes = drop_checkpoint_page_cache()
     logger.info(
-        "engram host table: dropped the page cache of %d checkpoint files (%.0f GiB) %s",
+        "engram host table: dropped the page cache of %d checkpoint files (%.0f GiB)",
         files,
         nbytes / 2**30,
-        reason,
     )
 
 
@@ -866,10 +876,11 @@ class _HostTable:
         self.mm.madvise(mmap.MADV_HUGEPAGE)
         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
         if not per_node:
-            # Cached checkpoint pages, left by a previous server or by the loader,
-            # make the 512 MiB huge-page faults fall back, so empty them first.
-            _drop_page_cache_once("before pre-faulting the per-rank shard")
-            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+            _prepare_page_cache_once()
+            if group is None:  # cpu_private passes no registration group.
+                engram_startup.prefault(self.mm)
+            else:
+                np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         if per_node:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
@@ -932,7 +943,8 @@ class _HostTable:
         if not per_node and huge_kb < mapped_kb * 0.98:
             # The loader's own reads refilled the page cache; empty it again so the
             # collapse can find contiguous memory.
-            drop_checkpoint_page_cache()
+            if _drop_cache:
+                drop_checkpoint_page_cache()
             self._collapse()
             mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
         pct = 100.0 * huge_kb / mapped_kb if mapped_kb else 0.0
@@ -1439,6 +1451,10 @@ class EngramEmbedding(nn.Module):
         self.private_static: Optional[torch.Tensor] = None
         self.private_records: Optional[torch.Tensor] = None
         config = resolve_engram_config(len(column_bounds) - 1)
+        if config.placement == EngramPlacement.CPU_PRIVATE:
+            record_bytes = self.row_bytes + dim // FP8_BLOCK_SIZE
+            total_rows = sum(layout.num_embeddings) if layout is not None else 0
+            _prepare_page_cache_once(total_rows * record_bytes)
         int8_storage = storage is not None
         if int8_storage:
             if mxfp4:
@@ -1683,11 +1699,9 @@ class EngramEmbedding(nn.Module):
             f"{dst.dtype} {tuple(dst.shape)}; an MXFP4 table needs "
             "quantization_config.engram_embed_quant = 'mxfp4'"
         )
-        if self.records is not None and not _in_checkpoint_mapping(src):
-            # Bound temporary storage for a strided cast into interleaved records.
-            step = max(1, _HOST_LOAD_CHUNK_BYTES // max(1, dst[0].nbytes))
-            for begin in range(0, self.rows, step):
-                dst[begin : begin + step].copy_(src[begin : begin + step])
+        if self.records is not None:
+            unmap = _unmap_pages if _in_checkpoint_mapping(src) else None
+            engram_startup.copy_rows(dst, src, unmap)
         elif self.host_table is None or not _in_checkpoint_mapping(src):
             dst.copy_(src)
         else:

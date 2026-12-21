@@ -1,0 +1,87 @@
+{
+  "source_commit": "2fde87d7e76f0fc13776c9e25c9995921de92ff0",
+  "source_tree": "c1b1a9fc0d7c0250b45ef0700d258894682e32aa",
+  "manifest_sha256": "307e9e9ce15b485ca05bbb3a21832d490588e2988e14b0bec0f56fd4e6af5aa7",
+  "canary_approval": {
+    "tag": "sglang-v1.0.1-phala-r1",
+    "operator": "user",
+    "approved_on": "2026-12-21",
+    "gpu_qualification": "pending production canaries",
+    "deepseek": "usw27 bridge",
+    "kimi": "one replica",
+    "rollback": "r12/r13"
+  },
+  "cpu": {
+    "deepseek": {
+      "passed": 418,
+      "subtests_passed": 840,
+      "cuda_skipped": 9
+    },
+    "kimi": {
+      "passed": 60,
+      "subtests_passed": 79
+    },
+    "model_preparation_passed": 4,
+    "installed_files_verified": 157,
+    "swa_checkpoint_passed": 46,
+    "swa_checkpoint_subtests_passed": 14,
+    "offline_argument_checks_passed": [
+      "DeepSeek Flash-1214 TP2 EP2 normal-8k",
+      "DeepSeek Flash-1214 TP2 EP2 fast",
+      "DeepSeek Flash-1214 TP2 EP2 fast-32k",
+      "DeepSeek Flash-1214 TP2 EP2 fast-replay",
+      "DeepSeek Flash-1214 TP2 EP2 all-off",
+      "DeepSeek Flash-1214 TP2 EP2 off-lora_v2",
+      "DeepSeek Flash-1214 TP2 EP2 off-async_readback",
+      "Kimi K3.1 TP8 HiCache output LoRA DFLASH ReplaySSM"
+    ]
+  },
+  "pending_deepseek_canary": {
+    "default_profile": "normal-8k",
+    "profiles": {
+      "normal-8k": {
+        "ceiling": 8192,
+        "bounded_replay": false
+      },
+      "fast": {
+        "ceiling": 32768,
+        "bounded_replay": true
+      },
+      "fast-32k": {
+        "ceiling": 32768,
+        "bounded_replay": false
+      },
+      "fast-replay": {
+        "ceiling": 8192,
+        "bounded_replay": true
+      }
+    },
+    "rank_consensus": true,
+    "greedy_batch_sizes": [
+      1,
+      16,
+      64
+    ],
+    "required_checks": [
+      "greedy logprobs with SM103 mix and early PDL independently off and on",
+      "greedy logprobs with SGLANG_ENABLE_FP8_SMALL_M_W8A16 off and on",
+      "identical repeated greedy outputs per batch size",
+      "DSPARK acceptance length against fallback",
+      "C4 and C128 compressor PDL ordering",
+      "TP2 adapter loading on both ranks",
+      "capture peak and free memory after capture and long-prefix bucket switches at both ceilings",
+      "large then small and small then large prefills must match eager output at both ceilings"
+    ]
+  },
+  "approval_effective_only_on_merge": true,
+  "review_status": "Freeze review and Kimi owner check in progress at binding",
+  "bounded_replay": {
+    "approved": false,
+    "quality_gate_approved": false,
+    "production_enabled": false,
+    "requirements": [
+      "gate review",
+      "GPU comparison at the same ceiling with replay disabled"
+    ]
+  }
+}

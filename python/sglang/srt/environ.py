@@ -830,6 +830,10 @@ class Envs:
     # with a kernel launch. Under Confidential Computing async_h2d otherwise copies
     # from pageable memory and waits for all work queued on the stream.
     SGLANG_OPT_H2D_INTS_BY_KERNEL = EnvBool(False)
+    # Copy a prefill's input ids on a stream of their own. A pageable copy
+    # (Confidential Computing) can wait for its stream, and the forward stream
+    # still runs the previous forward.
+    SGLANG_OPT_PREFILL_IDS_SIDE_STREAM = EnvBool(False)
     # PP: skip output send/recv when the entire batch consists of non-final chunked prefill requests,
     # since process_batch_result_prefill discards next_token_ids for those anyway.
     SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM = EnvBool(False)

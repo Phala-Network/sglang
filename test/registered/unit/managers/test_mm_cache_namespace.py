@@ -66,10 +66,10 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
         first, second = _image(1, 0, 8), _image(1, 0, 8)
         first.embedding_cache_salt = "a"
         second.embedding_cache_salt = "b"
-        self.assertNotEqual(first.cache_key, second.cache_key)
+        self.assertNotEqual(first.embedding_cache_key, second.embedding_cache_key)
         self.assertEqual(first.padding_sequence(8), second.padding_sequence(8))
         second.embedding_cache_salt = "a"
-        self.assertEqual(first.cache_key, second.cache_key)
+        self.assertEqual(first.embedding_cache_key, second.embedding_cache_key)
 
     def test_page_must_cover_entire_proof(self):
         # A lookup ending on the first touched page must have seen the complete identity.

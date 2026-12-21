@@ -356,7 +356,7 @@ class Session:
             new_req.shares_history = bool(session_params.share_history)
         else:
             self.last_active_time = time.monotonic()
-            self.turns[req.rid] = new_req
+            self.turns[new_req.session_turn_id] = new_req
 
         return new_req
 
@@ -373,7 +373,7 @@ class Session:
         req_factory: Callable[..., Req],
         dllm_config=None,
     ) -> Req:
-        return req_factory(
+        result = req_factory(
             rid=req.rid,
             origin_input_text=None,
             origin_input_ids=input_ids,
@@ -409,6 +409,8 @@ class Session:
             time_stats=req.time_stats,
             filler_seed=req.filler_seed,
         )
+        result.session_turn_id = req.client_rid or req.rid
+        return result
 
     def _fork_point(self, session_params) -> int:
         """Where in the session's tokens a fork continues from: ``-offset`` tokens
@@ -420,7 +422,7 @@ class Session:
             raise ValueError("Session has no finished turn to fork from.")
         [last_req] = self.turns.values()
         rid = session_params.rid
-        turn = self._turn_outputs.get(last_req.rid if rid is None else rid)
+        turn = self._turn_outputs.get(last_req.session_turn_id if rid is None else rid)
         if turn is None:
             raise ValueError(f"Session has no finished turn {rid} to fork from.")
         out_start, out_end = turn
@@ -571,13 +573,13 @@ class Session:
             [prev_req] = self.turns.values()
             prev_req.session = None
             self.turns.clear()
-        self.turns[req.rid] = req
+        self.turns[req.session_turn_id] = req
         # Confirm this req's token arrays as the session's rollback point.
         self.committed_origin_len = len(req.origin_input_ids)
         self.committed_unpadded_len = len(req.origin_input_ids_unpadded)
         self.committed_fill_len = len(req.full_untruncated_fill_ids)
         # The share path takes the same output tail into the next turn.
-        self._turn_outputs[req.rid] = (
+        self._turn_outputs[req.session_turn_id] = (
             self.committed_origin_len,
             self.committed_origin_len + len(self._visible_output_ids(req)),
         )

@@ -124,7 +124,7 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
         items = [
             it
             for it in items
-            if it.hash is not None and it.cache_key not in self._by_key
+            if it.hash is not None and it.embedding_cache_key not in self._by_key
         ]
         if not items or any(it.feature is None or not it.offsets for it in items):
             return
@@ -159,9 +159,9 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
             if emb.shape[0] != _token_count(it):
                 continue
             emb.record_stream(forward_stream)
-            self._by_key[it.cache_key] = emb
+            self._by_key[it.embedding_cache_key] = emb
             self._bytes += emb.numel() * emb.element_size()
-            owned.append(it.cache_key)
+            owned.append(it.embedding_cache_key)
         self._owned[rid] = owned
 
     def release(self, rid: str) -> None:

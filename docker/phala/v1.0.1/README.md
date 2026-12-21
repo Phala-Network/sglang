@@ -9,6 +9,7 @@ with the verified model metadata and output adapter.
 
 Use `ds-canary.env` as the container env file for every optimized origin with
 `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 8192 --lora-backend triton_v2`.
+Both arms pass --boundary-reduction rs+rsv for the target and draft.
 The fallback uses `ds-fallback.env` and
 `--cuda-graph-backend-prefill disabled --lora-backend triton`.
 Omitting flags permits automatic dual graphs and enables both SM103 switches and
@@ -26,7 +27,9 @@ Startup logs free memory after capture and checks the remaining C4 reserve.
 Check actual headroom after decode capture and during a full eager chunk on the
 canary. Other activations and graph pools also consume device memory.
 
-Set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0` for Kimi to retain r13 draft cache behavior.
+Set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0` and pass
+`--dsa-prefill-backend flashmla_kv --dsa-decode-backend flashmla_kv`
+for Kimi to retain r13 draft cache behavior and KV numerics.
 
 ## Production canary acceptance
 

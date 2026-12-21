@@ -58,6 +58,10 @@ def check_kimi(base, draft, adapter):
         "2",
         "--mem-fraction-static",
         "0.92",
+        "--dsa-prefill-backend",
+        "flashmla_kv",
+        "--dsa-decode-backend",
+        "flashmla_kv",
         "--kv-cache-dtype",
         "fp8_e4m3",
         "--page-size",
@@ -163,6 +167,7 @@ def check_kimi(base, draft, adapter):
         assert envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
         assert envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
         assert not envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get()
+        assert cfg.dsa_prefill_backend == cfg.dsa_decode_backend == "flashmla_kv"
         assert cfg.speculative_algorithm == "DFLASH"
         assert cfg.speculative_dflash_block_size == 4
         assert cfg.speculative_draft_attention_backend == "cutedsl_mla"

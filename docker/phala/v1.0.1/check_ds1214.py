@@ -45,6 +45,8 @@ argv = [
     '{"placement":"cpu_private"}',
     "--model-loader-extra-config",
     '{"enable_multithread_load":true,"num_threads":12}',
+    "--boundary-reduction",
+    "rs+rsv",
     "--no-enable-decoder-swa-bounded-replay",
     "--mem-fraction-static",
     "0.75",
@@ -146,6 +148,7 @@ with (
     hf = model_config.hf_config
     assert hf.model_type == "deepseek_v41" and checkpoint_bundles_dspark_draft(hf)
     assert not cfg.enable_request_time_stats_logging and not cfg.allow_local_media_files
+    assert cfg.boundary_reduction == cfg.speculative_boundary_reduction == "rs+rsv"
     assert cfg.device == "cuda" and cfg.tp_size == cfg.ep_size == 2
     assert cfg.attention_backend == "dsv4" and cfg.dsv4_attn_backend == "flashmla"
     assert cfg.page_size == 256 and not cfg.enable_hierarchical_cache

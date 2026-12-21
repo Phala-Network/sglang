@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from array import array
 from collections import deque
 from contextlib import aclosing, nullcontext
@@ -135,6 +136,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
+    ReleaseAbortAliasReq,
     RequestOutputStats,
     ScaleElasticEPReqInput,
     ScaleElasticEPReqOutput,
@@ -151,6 +153,7 @@ from sglang.srt.managers.io_struct import (
     flat_top_logprobs_layout,
     row_output_ids,
     sock_send,
+    tokenized_requests,
     unwrap_from_pickle,
     unwrap_object_fields_from_pickle,
 )
@@ -366,6 +369,7 @@ class ReqState:
     request_stats: Optional[RequestOutputStats] = None
     ttft_observed: bool = False
 
+    engine_rid: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
     dispatched: bool = False
     # The DP rank the request counts toward in ``unsent_to_ranks`` until it is
     # sent (None: not counted, or no longer), and the input ids it counted.
@@ -1060,9 +1064,57 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 unsent_counts_path(port_args.instance_id), num_dp_ranks
             )
 
+    def _engine_request(self, obj):
+        # Keep public IDs local for HTTP response ownership. A copy matters for
+        # parallel sampling, which reuses the tokenized prompt after enqueue.
+        requests = tokenized_requests(obj)
+        if requests:
+            rows = []
+            for request in requests:
+                state = self.rid_to_state[request.rid]
+                self._engine_owners[state.engine_rid] = state
+                rows.append(
+                    msgspec.structs.replace(
+                        request,
+                        rid=state.engine_rid,
+                        client_rid=request.rid
+                        if not is_health_check_request(request.rid)
+                        and (
+                            self.tokenizer_ipc_name is not None
+                            or getattr(request, "session_params", None)
+                        )
+                        else None,
+                    )
+                )
+            if isinstance(
+                obj, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+            ):
+                return msgspec.structs.replace(obj, batch=rows)
+            return rows[0]
+        if isinstance(obj, AbortReq) and not obj.abort_all and not obj.from_non_owner:
+            return msgspec.structs.replace(
+                obj, rid=self.rid_to_state[obj.rid].engine_rid
+            )
+        return obj
+
+    def _engine_owner(self, engine_rid, *, finished):
+        state = self._engine_owners.get(engine_rid)
+        if state is None or self.rid_to_state.get(state.obj.rid) is not state:
+            return None
+        if finished:
+            del self._engine_owners[engine_rid]
+            if self.tokenizer_ipc_name is not None and not is_health_check_request(
+                engine_rid
+            ):
+                self._dispatch_to_scheduler(
+                    ReleaseAbortAliasReq(rid=engine_rid, client_rid=state.obj.rid)
+                )
+        return state
+
     def _dispatch_to_scheduler(self, obj: Any) -> Optional[asyncio.Future]:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
+        obj = self._engine_request(obj)
         with self._counted_send(obj) as counted:
             future = sock_send(self.send_to_scheduler, obj)
         if counted:
@@ -1086,6 +1138,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def init_running_status(self):
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
+        self._engine_owners = weakref.WeakValueDictionary()
         self._health_check_rids = HealthCheckRids()
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
@@ -3657,6 +3710,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             logger.warning("Ignore abort_request with empty rid and abort_all=False")
             return
         state = None if abort_all else self.rid_to_state.get(rid)
+        if not abort_all and state is None:
+            target = AbortReq(rid=rid)
+            children = [key for key in self.rid_to_state if target.matches(key)]
+            if children:
+                for child in children:
+                    self.abort_request(child)
+                return
         if not abort_all:
             if state is not None:
                 if state.abort_sent:
@@ -3966,11 +4026,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 recv_obj,
                 (BatchStrOutput, BatchEmbeddingOutput, BatchTokenIDOutput),
             ):
-                await self._handle_batch_output(recv_obj)
+                await self._handle_batch_output(recv_obj, engine_ids=True)
+            elif isinstance(recv_obj, AbortReq):
+                self._handle_engine_abort(recv_obj)
             else:
                 self._result_dispatcher(recv_obj)
             self.last_receive_tstamp = real_time()
             self.soft_watchdog.feed()
+
+    def _handle_engine_abort(self, recv_obj: AbortReq):
+        state = self._engine_owner(recv_obj.rid, finished=True)
+        if state is not None:
+            recv_obj.rid = state.obj.rid
+            self._handle_abort_req(recv_obj)
 
     async def _handle_batch_output(
         self,
@@ -3979,6 +4047,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             BatchEmbeddingOutput,
             BatchTokenIDOutput,
         ],
+        *,
+        engine_ids=False,
     ):
         if isinstance(recv_obj, (BatchStrOutput, BatchTokenIDOutput)):
             customized_info = unwrap_from_pickle(recv_obj.customized_info)
@@ -3987,7 +4057,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         pending_notify: dict[str, ReqState] = {}
         batch_notify_size = get_serving().batch_notify_size
         for i, rid in enumerate(recv_obj.rids):
-            state = self.rid_to_state.get(rid, None)
+            if engine_ids:
+                state = self._engine_owner(
+                    rid, finished=recv_obj.finished_reasons[i] is not None
+                )
+                if state is not None:
+                    rid = state.obj.rid
+            else:
+                state = self.rid_to_state.get(rid)
             if state is None:
                 # Known race: /health_generate pops its rid as soon as ANY message bumps last_receive_tstamp.
                 if rid.startswith(HEALTH_CHECK_RID_PREFIX):
@@ -5549,8 +5626,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         for rid, sub_obj, bootstrap_room in items:
             time_stats = APIServerReqTimeStats(disagg_mode=self.disaggregation_mode)
             state = ReqState([], False, asyncio.Event(), sub_obj, time_stats)
+            if is_health_check_request(rid):
+                state.engine_rid = rid
             if self.enable_trace:
-                time_stats.init_trace_ctx(rid, bootstrap_room, external_trace_header)
+                time_stats.init_trace_ctx(
+                    state.engine_rid, bootstrap_room, external_trace_header
+                )
             time_stats.set_created_time(created_time)
             if received_ts is not None:
                 # Never negative: a prefill clock ahead of this one must not make
@@ -5587,7 +5668,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 dispatch_ready.set()
 
     def _forward_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
-        if error.rid in self.rid_to_state:
+        if self._engine_owner(error.rid, finished=False) is not None:
             self._dispatch_to_scheduler(error)
 
     def _schedule_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
@@ -5644,8 +5725,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         if state is not None:
                             time_stats_json = state.time_stats.encode_json()
 
+                    state = self.rid_to_state[obj.rid]
                     dispatch_ready = self.mm_receiver.send_encode_request(
-                        obj,
+                        dataclasses.replace(obj, rid=state.engine_rid),
                         time_stats_json=time_stats_json,
                         on_dispatch_error=self._schedule_encoder_dispatch_error,
                     )
@@ -5684,9 +5766,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
         # Request identifiers
-        span_attrs[SpanAttributes.GEN_AI_REQUEST_ID] = (
-            str(state.obj.rid) if state.obj.rid else None
-        )
+        span_attrs[SpanAttributes.GEN_AI_REQUEST_ID] = state.engine_rid
 
         # Sampling parameters
         sampling_params = state.obj.sampling_params or {}

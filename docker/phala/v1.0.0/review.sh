@@ -1,6 +1,6 @@
 # Invoked with Bash by the tag workflow.
 set -euo pipefail
-maintenance=codex/sglang-v1.0.0-maintenance
+maintenance=phala/v1.0.0-deepseek-v4.1-tp2
 [[ $(git rev-parse 'HEAD^{commit}') == "$GITHUB_SHA" ]]
 git fetch --no-tags origin "refs/heads/$maintenance:refs/remotes/origin/$maintenance"
 git merge-base --is-ancestor 168f85b3a1d85935da845cef2dd7fdd777329db1 "$GITHUB_SHA"

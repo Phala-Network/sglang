@@ -231,9 +231,6 @@ class SamplingParamsPool:
             return SamplingRows.empty(self.table.values.device)
         top_ks = self.top_ks_host[slots]
         lo, hi = int(top_ks.min()), int(top_ks.max())
-        uses_top_p = self.uses_top_p_host[slots]
-        uses_min_p = self.uses_min_p_host[slots]
-        truncated = (top_ks != TOP_K_ALL) | uses_top_p | uses_min_p
         # Each row of the [rows, bs] result is a contiguous [bs] tensor.
         values = self.table.values.index_select(1, req_pool_indices)
         floats = values.view(torch.float32)
@@ -250,9 +247,8 @@ class SamplingParamsPool:
             facts=SamplingFacts.from_top_ks(
                 lo,
                 hi,
-                need_top_p=bool(uses_top_p.any()),
-                need_min_p=bool(uses_min_p.any()),
-                sampled_rows_untruncated=not (truncated & (top_ks > 1)).any(),
+                need_top_p=bool(self.uses_top_p_host[slots].any()),
+                need_min_p=bool(self.uses_min_p_host[slots].any()),
             ),
             sampling_seeds=seeds,
             penalties=PenaltyRows.build(

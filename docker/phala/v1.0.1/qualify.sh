@@ -180,10 +180,7 @@ ds_tests=(
     function_call/test_deepseekv41_detector.py::TestDeepSeekV41ParameterGrammar::test_parallel_and_named_choice_limit_calls
     managers/scheduler_components/test_shm_tag_exchange.py
     model_executor/test_cuda_graph_buffer_registry.py
-    spec/test_draft_model_calls_scoped.py
     spec/test_dspark_accept_tail.py
-    spec/test_dspark_blockwise_rejection.py
-    spec/test_dspark_draft_block.py
     spec/test_dspark_step_inputs_once.py
     speculative/test_dspark_engram_commit_in_graph.py
     spec/test_simulated_acc_len_ranks.py

@@ -217,7 +217,7 @@ class TestStepLogitsActivation(CustomTestCase):
         self.assertTrue(torch.equal(block.draft_tokens, logits.float().argmax(-1)))
 
 
-def _admit(pool, slot, *, temperature, top_k, top_p=1.0, min_p=0.0):
+def _admit(pool, slot, *, temperature, top_k):
     with patch.object(sp_pool, "_deterministic", return_value=False):
         pool.write(
             [
@@ -225,9 +225,9 @@ def _admit(pool, slot, *, temperature, top_k, top_p=1.0, min_p=0.0):
                     kv=SimpleNamespace(req_pool_idx=slot),
                     sampling_params=SimpleNamespace(
                         temperature=temperature,
-                        top_p=top_p,
+                        top_p=1.0,
                         top_k=top_k,
-                        min_p=min_p,
+                        min_p=0.0,
                         sampling_seed=None,
                         logit_bias=None,
                     ),
@@ -287,26 +287,6 @@ class TestDraftParamsBySlot(CustomTestCase):
         self.assertEqual(drafted(), [[1.0, 1.0], [True, True], [0.0, 0.0]])
         force_greedy.set(False)
         self.assertEqual(drafted(), [[f32(0.9), 0.5], [False, True], [f32(0.9), 0.0]])
-
-    def test_a_greedy_rows_params_do_not_truncate_its_batch(self):
-        """A sampled accept without a truncated law may serve greedy rows of any
-        top-p beside whole-vocabulary rows, but no row that samples truncated."""
-        with patch.object(sp_pool, "num_watermark_fields", return_value=0):
-            pool = SamplingParamsPool(num_rows=6, vocab_size=1, device="cpu")
-        _admit(pool, 0, temperature=1.0, top_k=sp_pool.TOP_K_ALL)
-        _admit(pool, 1, temperature=1.0, top_k=1, top_p=0.9)
-        _admit(pool, 2, temperature=1.0, top_k=20)
-        _admit(pool, 3, temperature=1.0, top_k=sp_pool.TOP_K_ALL, top_p=0.9)
-        _admit(pool, 4, temperature=1.0, top_k=sp_pool.TOP_K_ALL, min_p=0.1)
-
-        def untruncated(*slots):
-            rows = torch.tensor(slots)
-            with patch.object(sp_pool, "_deterministic", return_value=False):
-                return pool.gather(rows, rows).facts.sampled_rows_untruncated
-
-        self.assertTrue(untruncated(0, 1))
-        for slot in (2, 3, 4):
-            self.assertFalse(untruncated(0, 1, slot), slot)
 
 
 if __name__ == "__main__":

@@ -6,23 +6,13 @@ from unittest.mock import Mock
 import msgspec
 import torch
 
-from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
-    make_rejection_noise,
-)
 from sglang.srt.environ import envs
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
-from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.speculative.dspark_components.dspark_draft import (
-    DraftAcceptInputs,
-    DraftBlockResult,
-    make_draft_params,
-)
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
-    SampledAcceptFold,
     TargetVerifyExecutor,
-    accept_draft_tokens,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 from sglang.test.ci.ci_register import (
@@ -180,93 +170,6 @@ class TestAcceptTailParity(CustomTestCase):
                         None if simulated is None else torch.tensor([simulated])
                     )
                     self._run(simulated_num_correct_drafts, verify_lens)
-
-
-class TestSampledAcceptFold(CustomTestCase):
-    def test_mixed_batch_folds_to_the_eager_accept(self):
-        """In a padded graph the sampled rows draw what the eager block-wise accept
-        draws, and the greedy rows, whose step logits are stale, stay greedy."""
-        bs, max_bs, vocab = 4, 6, 12
-        gen = torch.Generator().manual_seed(3)
-        params = make_draft_params(max_bs=max_bs, device="cpu")
-        params.temperatures[:bs] = torch.tensor([1.0, 0.7, 1.0, 1.3])
-        params.greedy_mask[:bs] = torch.tensor([True, False, True, False])
-        step_logits = torch.randn(max_bs, STRIDE - 1, vocab, generator=gen) * 2
-        step_logits[params.greedy_mask] = float("nan")
-        noise = make_rejection_noise(0, "cpu")
-        epilogue = DsparkVerifyEpilogue(
-            max_bs=max_bs,
-            verify_num_draft_tokens=STRIDE,
-            device="cpu",
-            tp_sync=_RecordingTpSync(),
-            sampled_accept=SampledAcceptFold(
-                inputs=DraftAcceptInputs(step_logits=step_logits, params=params),
-                noise=noise,
-            ),
-        )
-        sampling_info = SamplingBatchInfo(
-            temperatures=params.temperatures[:bs].view(-1, 1),
-            top_ps=torch.ones(bs),
-            top_ks=torch.tensor([1, TOP_K_ALL, 1, TOP_K_ALL], dtype=torch.int32),
-            min_ps=torch.zeros(bs),
-            vocab_size=vocab,
-            facts=SamplingFacts(any_greedy=True, sampled_rows_untruncated=True),
-        )
-        self.assertTrue(epilogue.folds_accept(sampling_info.facts))
-
-        lens = set()
-        for step in range(8):
-            candidates = torch.randint(0, vocab, (bs, STRIDE), generator=gen)
-            logits = torch.randn(bs * STRIDE, vocab, generator=gen) * 2
-            # Row 0 accepts greedily through its second draft.
-            logits[torch.arange(2), candidates[0, 1:3]] = 100.0
-            noise.counter.fill_(step)
-            epilogue._accept(
-                candidates=candidates,
-                logits=logits,
-                draft_tokens=candidates[:, 1:].contiguous(),
-                seq_lens=torch.full((bs,), 7),
-            )
-            folded = epilogue.read_accept(bs)
-            noise.counter.fill_(step)
-            correct_len, bonus, _ = accept_draft_tokens(
-                candidates=candidates,
-                target_logits=logits,
-                draft_block=DraftBlockResult(
-                    draft_tokens=candidates[:, 1:],
-                    corrected_logits=step_logits[:bs],
-                    greedy_mask=params.greedy_mask[:bs],
-                    temperatures=params.temperatures[:bs],
-                    greedy_draft=False,
-                ),
-                sampling_info=sampling_info,
-                draft_input=None,
-                gamma=STRIDE - 1,
-                verify_num_draft_tokens=STRIDE,
-                rejection_noise=noise,
-            )
-            self.assertEqual(folded.num_correct_drafts.tolist(), correct_len.tolist())
-            self.assertEqual(folded.bonus_tokens.tolist(), bonus.tolist())
-            self.assertGreaterEqual(int(correct_len[0]), 2)
-            lens.update(correct_len[[1, 3]].tolist())
-        self.assertGreater(len(lens), 1)
-
-    def test_truncated_or_unknown_sampling_stays_eager(self):
-        def epilogue(sampled_accept):
-            return DsparkVerifyEpilogue(
-                max_bs=1,
-                verify_num_draft_tokens=STRIDE,
-                device="cpu",
-                tp_sync=_RecordingTpSync(),
-                sampled_accept=sampled_accept,
-            )
-
-        off = epilogue(None)
-        on = epilogue(SampledAcceptFold(inputs=None, noise=None))
-        plain = SamplingFacts(sampled_rows_untruncated=True)
-        self.assertFalse(off.folds_accept(plain))
-        self.assertTrue(on.folds_accept(plain))
-        self.assertFalse(on.folds_accept(SamplingFacts()))
 
 
 class TestNativeStaticCommit(CustomTestCase):

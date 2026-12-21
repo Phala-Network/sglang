@@ -126,23 +126,6 @@ class DraftParams(NamedTuple):
     step_temperatures: torch.Tensor
 
 
-class DraftAcceptInputs(msgspec.Struct, frozen=True):
-    """What the draft graph writes for the verify graph's sampled accept. The target
-    captures first, so the worker allocates them ahead of both graphs."""
-
-    # [max_bs, gamma, vocab] pre-temperature logits; greedy rows may be stale.
-    step_logits: torch.Tensor
-    params: DraftParams
-
-
-def make_draft_params(*, max_bs: int, device) -> DraftParams:
-    return DraftParams(
-        temperatures=torch.ones((max_bs,), dtype=torch.float32, device=device),
-        greedy_mask=torch.ones((max_bs,), dtype=torch.bool, device=device),
-        step_temperatures=torch.zeros((max_bs,), dtype=torch.float32, device=device),
-    )
-
-
 @functools.cache
 def _zero(device: torch.device) -> torch.Tensor:
     return torch.zeros((), dtype=torch.float32, device=device)

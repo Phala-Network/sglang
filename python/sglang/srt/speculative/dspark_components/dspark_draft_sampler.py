@@ -9,7 +9,6 @@ import torch
 
 from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
-from sglang.srt.configs.model_execution import in_draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
@@ -20,11 +19,10 @@ from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator impo
     block_accept_estimate_enabled,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import (
-    DraftAcceptInputs,
     DraftNoise,
+    DraftParams,
     ForceGreedy,
     draft_markov_block,
-    make_draft_params,
     resolve_draft_params_by_slot,
     select_draft_hidden_without_anchor,
     step_logits_width,
@@ -65,7 +63,6 @@ class DsparkDraftSampler:
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         markov_walker: Optional[MarkovWalker] = None,
         base_logits_layout: Optional[DraftParallelLayout] = None,
-        accept_inputs: Optional[DraftAcceptInputs] = None,
     ):
         self.model = model
         self._base_logits_layout = base_logits_layout
@@ -116,10 +113,12 @@ class DsparkDraftSampler:
         self.sampling_params_table = sampling_params_table
         self._force_greedy = ForceGreedy(device)
         # Written by the graph from the batch's slots; the proposer reads them after.
-        self.params = (
-            make_draft_params(max_bs=self.max_bs, device=device)
-            if accept_inputs is None
-            else accept_inputs.params
+        self.params = DraftParams(
+            temperatures=torch.ones((self.max_bs,), dtype=torch.float32, device=device),
+            greedy_mask=torch.ones((self.max_bs,), dtype=torch.bool, device=device),
+            step_temperatures=torch.zeros(
+                (self.max_bs,), dtype=torch.float32, device=device
+            ),
         )
         # [max_bs, gamma, vocab] step logits for sampling accept. The stock path
         # sizes it on first use; a bound specialized path may allocate it now.
@@ -146,9 +145,6 @@ class DsparkDraftSampler:
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits = bound_strategy.step_logits
-        if accept_inputs is not None:
-            assert self.step_logits is None and markov_walker is None
-            self.step_logits = accept_inputs.step_logits
         self._markov_walker = markov_walker
         if markov_walker is not None:
             self._init_markov_walker(markov_walker)
@@ -289,21 +285,6 @@ def _step_logits_width(model, sharded_accept: bool) -> int:
     return step_logits_width(model.markov_head, int(model.lm_head.org_vocab_size))
 
 
-@in_draft_model_scope
-def make_draft_accept_inputs(
-    *, draft_model, gamma: int, max_bs: int, device
-) -> DraftAcceptInputs:
-    """The stock sampler's step logits and params buffers, made ahead of it."""
-    return DraftAcceptInputs(
-        step_logits=torch.zeros(
-            (max_bs, gamma, _step_logits_width(draft_model, sharded_accept=False)),
-            dtype=draft_model.markov_head.step_logits_dtype(torch.bfloat16),
-            device=device,
-        ),
-        params=make_draft_params(max_bs=max_bs, device=device),
-    )
-
-
 def maybe_build_draft_sampler(
     *,
     draft_model,
@@ -319,7 +300,6 @@ def maybe_build_draft_sampler(
     out=None,
     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
     base_logits_layout: Optional[DraftParallelLayout] = None,
-    accept_inputs: Optional[DraftAcceptInputs] = None,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
     proposal must stay eager."""
@@ -359,7 +339,6 @@ def maybe_build_draft_sampler(
         acceptance_estimator=acceptance_estimator,
         markov_walker=markov_walker,
         base_logits_layout=base_logits_layout,
-        accept_inputs=accept_inputs,
     )
     if tp_rank == 0:
         logger.info(

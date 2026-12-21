@@ -5378,7 +5378,8 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                 "message": "oom",
             },
         )
-        for name, failure in (("abort", abort), ("exception", RuntimeError("died"))):
+        sentinel = "private-stream-failure-sentinel"
+        for name, failure in (("abort", abort), ("exception", RuntimeError(sentinel))):
             with self.subTest(failure=name):
                 req = self._req(n=2)
                 self._engine(
@@ -5398,9 +5399,17 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                         )
                     ]
 
-                frames = self._frames(
-                    get_or_create_event_loop().run_until_complete(_run())
-                )
+                if name == "exception":
+                    with self.assertLogs(
+                        "sglang.srt.entrypoints.openai.serving_chat", level="WARNING"
+                    ) as logs:
+                        chunks = get_or_create_event_loop().run_until_complete(_run())
+                    self.assertIn("RuntimeError", "\n".join(logs.output))
+                    self.assertNotIn(sentinel, "\n".join(logs.output))
+                    self.assertTrue(all(r.exc_info is None for r in logs.records))
+                else:
+                    chunks = get_or_create_event_loop().run_until_complete(_run())
+                frames = self._frames(chunks)
                 ends = {
                     f["choices"][0]["index"]: f["choices"][0]["finish_reason"]
                     for f in frames

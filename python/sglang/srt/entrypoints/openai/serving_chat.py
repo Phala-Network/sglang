@@ -166,6 +166,7 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_in_grammar,
     set_request_reasoning_open,
 )
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.json_response import ORJSONResponse, model_json_response
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
 
@@ -3526,8 +3527,7 @@ class OpenAIServingChat(OpenAIServingBase):
             if wire.errors_end_choices:
                 logger.warning(
                     "Stream failed mid-response, ending its open choices: %s",
-                    e,
-                    exc_info=not isinstance(e, ValueError),
+                    safe_exception_type(e),
                 )
                 for chunk in end_frames(close_open_choices=True):
                     yield chunk

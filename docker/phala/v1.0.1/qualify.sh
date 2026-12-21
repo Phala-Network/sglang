@@ -69,6 +69,7 @@ unit=test/registered/unit
 ds_tests=(
     distributed/test_symm_workspace_finalize_order.py
     constrained/test_grammar_log_privacy.py
+    entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_mid_stream_failure_ends_every_open_choice
     constrained/test_grammar_manager.py
     layers/test_engram_startup.py
     mem_cache/test_host_memory.py

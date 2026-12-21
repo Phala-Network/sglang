@@ -6,7 +6,10 @@ import pytest
 from sglang.srt.constrained import llguidance_backend as guidance
 from sglang.srt.constrained import xgrammar_backend as xgrammar
 from sglang.srt.constrained.base_grammar_backend import InvalidGrammarObject
+from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.environ import envs
 from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
+from sglang.srt.function_call.zyphra_xml_detector import ZyphraXmlDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -66,3 +69,14 @@ def test_invalid_tool_argument(caplog):
     assert value == SENTINEL
     assert "integer" in caplog.text
     assert SENTINEL not in caplog.text
+
+
+def test_undeclared_zyphra_tool_name(caplog):
+    text = f"<zyphra_tool_call><function={SENTINEL}></function></zyphra_tool_call>"
+    tools = [Tool(type="function", function={"name": "declared"})]
+    with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(False):
+        result = ZyphraXmlDetector().detect_and_parse(text, tools)
+    assert not result.calls
+    assert "Dropping undeclared or invalid tool call" in caplog.text
+    assert SENTINEL not in caplog.text
+    assert SENTINEL not in repr(caplog.records[-1].args)

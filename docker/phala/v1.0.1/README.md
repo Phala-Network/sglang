@@ -1,5 +1,7 @@
 # Unified r1 qualification
 
+See the [patch inventory and next rebase procedure](PATCHES.md).
+
 Run `bash docker/phala/v1.0.1/qualify.sh` from the committed checkout. The script
 checks the installed overlay, the DeepSeek Flash-1214 TP2 EP2 profiles, and both
 CPU suites. Run the [offline Kimi TP8 argument check](kimi/README.md) separately
@@ -20,12 +22,11 @@ All profiles keep rank consensus enabled, including eager recovery.
 Disable dual graphs with legacy LoRA. Disable only async D2H for readback recovery. Its worker performs process-group collectives
 and terminates the server on divergence.
 
-The default normal-8k profile and all recovery profiles explicitly disable
-bounded replay with `--no-enable-decoder-swa-bounded-replay`. On the usw27
-bridge qualify fast with ceiling 32768 and `--enable-decoder-swa-bounded-replay`.
-For isolation, fast-32k changes only the ceiling and fast-replay changes only
-bounded replay from normal-8k. The scheduler chunk stays at 32768. Batches
-above the graph ceiling run eagerly.
+The default normal-8k profile, fast-32k and all recovery profiles explicitly
+pass `--no-enable-decoder-swa-bounded-replay`. Fast-32k changes only the
+ceiling to 32768. The scheduler chunk stays at 32768. Batches above the graph
+ceiling run eagerly. Both models size KV before capture. The checks assert
+that the post-capture sizing plan is off.
 
 Flash-1214 has compression ratios 0, 1 and 2. Its B300 TP2 graph shares one
 padded BF16 query allocation (0.5 GiB at 8192, 2 GiB at 32768). Startup checks
@@ -45,13 +46,15 @@ selection and small-M FP8 disabled until the Kimi canary matches r13.
 
 ## Decoder bounded replay
 
-Replay is approximate, because the late layers compute only the last 128 prompt
-tokens. Leaving both flags out turns it on with `triton_v2`, so keep the explicit
-`--no-` form wherever it must stay off. Before `fast` or `fast-replay` takes more
-than canary traffic, run `replay_gate.py` against the matching profile without
-replay: `fast-32k` for `fast`, `normal-8k` for `fast-replay`. The script header
-lists the steps and pass thresholds. The late layers run on at most 8192 rows per
-graph (64 requests of 128 tokens), so graphs up to 8192 tokens get no shorter.
+**The quality gate is under review. Bounded replay must not be enabled in
+production until the gate passes review and a GPU run.**
+
+Replay is approximate because the late layers compute only the last 128 prompt
+tokens. Omitting the flag can enable it automatically with `triton_v2`.
+The offline tests exercise `--enable-decoder-swa-bounded-replay` for fast
+(32768) and fast-replay (8192). For GPU qualification compare fast with
+fast-32k and fast-replay with normal-8k using `replay_gate.py`. The late
+layers run on at most 8192 rows per graph (64 requests of 128 tokens).
 
 ## Production canary acceptance
 

@@ -203,8 +203,9 @@ kimi_tests=(
 )
 files=("${ds_tests[@]%%::*}" "${kimi_tests[@]%%::*}" entrypoints/openai/utils.py
        mem_cache/kv/test_declared_parts.py
-       mem_cache/unified_radix_cache/test_unified_radix_cache_core.py)
-git archive "$rev" "${files[@]/#/$unit/}" \
+       mem_cache/unified_radix_cache/test_unified_radix_cache_core.py
+       mem_cache/unified_radix_cache/test_decoder_replay_gate.py)
+git archive "$rev" "${files[@]/#/$unit/}" "$recipe/replay_gate.py" \
   "$recipe/dsv41-models/test_prepare_models.py" "$recipe/kimi" | tar -x -C "$tmp"
 model=deepseek-ai/DeepSeek-V4.1-Flash-1017
 tokenizer_rev=1bae0e1088993b9b82de08f59de5be5a34e42170
@@ -221,6 +222,10 @@ printf 'Two B300s are required for live serve validation, CUDA-private Engram, D
 "${run[@]}" "${cpu_env[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" \
   -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider \
   mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k 'swa_branch_checkpoint_keeps or cache_salt_and_extra_key_form_independent_namespaces or DecoderReplayKeepsOwnWindow'
+# The gate test finds replay_gate.py by its place in the repository.
+"${run[@]}" "${cpu_env[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/test:/repo/test:ro" \
+  -v "$tmp/docker:/repo/docker:ro" -w /repo --entrypoint python "$image" \
+  -m pytest -q -rs -p no:cacheprovider "$unit/mem_cache/unified_radix_cache/test_decoder_replay_gate.py"
 "${run[@]}" "${cpu_env[@]}" -e TRITON_INTERPRET=1 -v "$tmp/$unit:/checks:ro" \
   -v "$tmp/$recipe/kimi:/kimi:ro" -w /checks --entrypoint python "$image" \
   -m pytest -q -rs -p no:cacheprovider "${kimi_tests[@]}" /kimi/test_accept.py

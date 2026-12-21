@@ -137,6 +137,7 @@ PY
 # Mount only Git-exported tests. Runtime imports must come from the image.
 unit=test/registered/unit
 ds_tests=(
+    distributed/test_symm_workspace_finalize_order.py
     layers/test_engram_private.py
     layers/test_engram_group_shards.py
     layers/test_dsv41_prefill_request_rows.py

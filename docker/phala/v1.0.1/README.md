@@ -150,9 +150,9 @@ in an all-reduce.
 
 ## Prefill graph work that is off until checked on B300
 
-**SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS is not approved: do not enable.**
-All profiles pin it to zero. Padded rows can read KV addresses belonging to the
-last live request. The checks below require a reviewed fix first.
+All profiles pin `SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS=0`.
+The reviewed fix sets padded compressed KV indices to `-1` before each layer
+attends. GPU accuracy, speed and memory measurements are still pending.
 
 - Compare greedy tokens and first-token logprobs with the switch at 0 and 1024, for
   fresh lengths 1, 17, 500, 1000 and 1024, cold and on 8K and 200K cached prefixes,

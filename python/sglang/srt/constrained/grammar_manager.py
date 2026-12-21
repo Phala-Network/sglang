@@ -27,6 +27,7 @@ from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_in_grammar,
     get_request_reasoning_open,
 )
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
@@ -120,10 +121,7 @@ class GrammarManager:
         try:
             grammar_obj = req.grammar.result()
         except Exception as e:
-            logger.error(
-                f"Grammar compilation raised an exception: {e}, "
-                f"grammar_key={req.grammar_key}"
-            )
+            logger.error("Grammar compilation failed (%s)", safe_exception_type(e))
             grammar_obj = InvalidGrammarObject(f"Grammar compilation failed: {e}")
             outcome = (grammar_obj, grammar_obj.error_message, False)
         else:
@@ -481,8 +479,7 @@ class GrammarManager:
                     req.grammar = req.grammar.result()
                 except Exception as e:
                     logger.error(
-                        f"Grammar compilation raised an exception: {e}, "
-                        f"grammar_key={req.grammar_key}"
+                        "Grammar compilation failed (%s)", safe_exception_type(e)
                     )
                     req.grammar = InvalidGrammarObject(
                         f"Grammar compilation failed: {e}"

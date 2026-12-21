@@ -48,7 +48,10 @@ from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
-from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
+from sglang.srt.speculative.dspark_components.dspark_draft import (
+    DraftAcceptInputs,
+    DraftBlockResult,
+)
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
 )
@@ -628,6 +631,13 @@ class CommitInjectCtx(msgspec.Struct):
     resolve_engram_hasher: Optional[object] = None
 
 
+class SampledAcceptFold(msgspec.Struct, frozen=True):
+    """The static epilogue's sampled accept (SGLANG_DSPARK_ENABLE_SAMPLED_ACCEPT_FOLD)."""
+
+    inputs: DraftAcceptInputs
+    noise: RejectionNoise
+
+
 class DsparkVerifyEpilogue:
     _sim_greedy_bs: Optional[int] = None
     _sim_temp_ref: Optional[torch.Tensor] = None
@@ -645,8 +655,10 @@ class DsparkVerifyEpilogue:
         simulate_fold: bool = False,
         post_fold: bool = False,
         sim_seed_buf: Optional[torch.Tensor] = None,
+        sampled_accept: Optional[SampledAcceptFold] = None,
     ) -> None:
         self.max_bs = int(max_bs)
+        self._sampled_accept = sampled_accept
         # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
         # and the bonus into the FutureMap's slots; built at the first warmup.
         self._post_fold = bool(post_fold)
@@ -732,6 +744,12 @@ class DsparkVerifyEpilogue:
             seq_lens=forward_batch.seq_lens,
             req_pool_indices=forward_batch.req_pool_indices,
             bs=forward_batch.batch_size,
+        )
+
+    def folds_accept(self, facts: SamplingFacts) -> bool:
+        """Whether the in-graph accept serves rows with these sampling facts."""
+        return facts.all_greedy or (
+            self._sampled_accept is not None and facts.sampled_rows_untruncated
         )
 
     def begin_step(self, verify_lens, armed: bool) -> None:
@@ -1043,6 +1061,12 @@ class DsparkVerifyEpilogue:
             verify_num_draft_tokens=self.stride,
             cutoff_verify_lens=cutoff_verify_lens,
         )
+        if self._sampled_accept is not None:
+            correct_len, bonus, cap_trim_lens = self._select_sampled(
+                candidates=candidates,
+                logits=logits,
+                greedy=(correct_len, bonus, cap_trim_lens),
+            )
         if self.simulate_fold:
             # Before the TP broadcast in build_block_accept: every rank commits rank 0's draw.
             bonus = self.sim_bonus(logits, bs).to(bonus.dtype).view_as(bonus)
@@ -1062,6 +1086,31 @@ class DsparkVerifyEpilogue:
             block_accept_lens_out=self.read_block_accept_lens(bs),
         )
         return accept.accept_lens
+
+    def _select_sampled(self, *, candidates, logits, greedy) -> tuple:
+        """The sampled rows' block-wise rejection beside the greedy rows' accept."""
+        bs = candidates.shape[0]
+        inputs = self._sampled_accept.inputs
+        temperatures = inputs.params.temperatures[:bs]
+        sampling_len, sampling_bonus, sampling_trim = BlockwiseRejection.execute(
+            candidates=candidates,
+            target_logits=logits,
+            draft_logits=inputs.step_logits[:bs],
+            target_temperatures=temperatures,
+            draft_temperatures=temperatures,
+            noise=self._sampled_accept.noise,
+        )
+        greedy_len, greedy_bonus, greedy_trim = greedy
+        selected = SelectMixedAccept.execute(
+            greedy_mask=inputs.params.greedy_mask[:bs],
+            greedy_len=greedy_len,
+            greedy_bonus=greedy_bonus,
+            greedy_trim=greedy_trim,
+            sampling_len=sampling_len,
+            sampling_bonus=sampling_bonus,
+            sampling_trim=sampling_trim,
+        )
+        return selected.correct_len, selected.bonus, selected.cap_trim_lens
 
     def _commit_inject(
         self, accept_lens, verify_lens, seq_lens, req_pool_indices, bs: int

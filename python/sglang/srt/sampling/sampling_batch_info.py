@@ -49,6 +49,9 @@ class SamplingFacts(msgspec.Struct, frozen=True):
     need_top_k: bool = False
     need_top_p: bool = False
     need_min_p: bool = False
+    # Every row that samples does so over the whole vocabulary. Greedy rows never
+    # count, whatever their top-p; False when unknown.
+    sampled_rows_untruncated: bool = False
     # Whether torch_npu.npu_top_k_top_p takes every row.
     npu_top_k_top_p_eligible: bool = False
     # The largest top_k, or None when some row samples from the whole vocabulary.
@@ -67,7 +70,13 @@ class SamplingFacts(msgspec.Struct, frozen=True):
 
     @classmethod
     def from_top_ks(
-        cls, lo: int, hi: int, *, need_top_p: bool, need_min_p: bool
+        cls,
+        lo: int,
+        hi: int,
+        *,
+        need_top_p: bool,
+        need_min_p: bool,
+        sampled_rows_untruncated: bool = False,
     ) -> SamplingFacts:
         """The param facts of rows whose top_ks span [lo, hi]."""
         return cls(
@@ -76,6 +85,7 @@ class SamplingFacts(msgspec.Struct, frozen=True):
             need_top_p=need_top_p,
             need_top_k=(lo, hi) != (TOP_K_ALL, TOP_K_ALL),
             need_min_p=need_min_p,
+            sampled_rows_untruncated=sampled_rows_untruncated,
             npu_top_k_top_p_eligible=lo >= 1 and hi <= 1024,
             max_top_k=hi if lo >= 1 and hi < TOP_K_ALL else None,
         )

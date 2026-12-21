@@ -11,6 +11,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
@@ -57,10 +58,12 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     resolve_runtime_config,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import (
+    DraftAcceptInputs,
     DraftBlockProposer,
     make_next_draft_input,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
+    make_draft_accept_inputs,
     maybe_build_draft_sampler,
 )
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
@@ -79,6 +82,7 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
+    SampledAcceptFold,
     TargetVerifyExecutor,
     draft_folds_static_commit,
     target_model_type,
@@ -489,6 +493,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             if is_cuda() and envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
             else None
         )
+        self._draft_accept_inputs: Optional[DraftAcceptInputs] = None
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         static_mode = (
             self._verify_planner.mode_value == "static"
@@ -514,6 +519,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             and (is_cuda() or _is_npu or (is_cuda_alike() and target_is_dsv41))
         ):
             max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
+            sampled_accept = (
+                self._build_sampled_accept(max_bs=max_bs) if dsv41_static else None
+            )
             self._verify_epilogue = DsparkVerifyEpilogue(
                 max_bs=max_bs,
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
@@ -521,6 +529,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 tp_sync=self._tp_sync,
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
                 sim_seed_buf=self._sim_seed_buf,
+                sampled_accept=sampled_accept,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 post_fold=(
                     static_epilogue_supported
@@ -635,6 +644,35 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.capture_tail_hooks.append(
                 self._verify_epilogue.capture_hook
             )
+
+    def _build_sampled_accept(self, *, max_bs: int) -> Optional[SampledAcceptFold]:
+        if not (
+            is_cuda()
+            and envs.SGLANG_DSPARK_ENABLE_SAMPLED_ACCEPT_FOLD.get()
+            and envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get()
+            and not envs.SGLANG_DSPARK_OPT_INT8_MARKOV_WALK.get()
+            and self.draft_model.markov_head is not None
+            and megakernel_draft_sampler(self.draft_model) is None
+            and not self._greedy_draft
+            and self._simulated_num_correct_drafts is None
+            and not get_spec().speculative_use_block_verification
+        ):
+            return None
+        self._draft_accept_inputs = make_draft_accept_inputs(
+            draft_model=self.draft_model,
+            gamma=self.gamma,
+            max_bs=max_bs,
+            device=self.device,
+        )
+        log_info_on_rank0(
+            logger, "DSpark: temperature-only sampled accepts run in the verify graph."
+        )
+        return SampledAcceptFold(
+            inputs=self._draft_accept_inputs,
+            # Shared with the eager block-wise accept, so no draw repeats.
+            noise=self._rejection_noise
+            or make_rejection_noise(self.target_worker.random_seed, self.device),
+        )
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
@@ -824,6 +862,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             ),
             acceptance_estimator=self._acceptance_estimator,
             base_logits_layout=self._proposer.base_logits_layout,
+            accept_inputs=self._draft_accept_inputs,
         )
 
     def clear_cache_pool(self):
@@ -1191,15 +1230,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
             and proposal.folded
-            # The epilogue's in-graph accept is greedy (AcceptGreedy);
-            # sampling batches must take the eager accept path even when the
-            # draft proposal itself folded.
-            and sampling_info.facts.all_greedy
+            # The other sampling batches take the eager accept path even when
+            # the draft proposal itself folded.
+            and self._verify_executor.verify_epilogue.folds_accept(sampling_info.facts)
             # A live grammar forces the eager path: the folded epilogue accepts inside
             # the cuda graph off its own buffers, where the mask below never lands.
             and not facts.edits_logits
-            # The graph accept is greedy: a sampled simulated bonus stays in the graph
-            # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
+            # A sampled simulated bonus stays in the graph only when the epilogue draws
+            # it there (SGLANG_DSPARK_SIMULATE_FOLD).
             and (
                 simulate_bonus_sampling_info is None
                 or self._verify_executor.verify_epilogue.simulate_fold

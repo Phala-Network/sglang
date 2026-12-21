@@ -672,6 +672,9 @@ class Envs:
     # the plan-time load already copied from the same tensors. Idle DP ranks and
     # targets with private Engram records pre-plan.
     SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(True)
+    # DSpark static verify: accept temperature-only sampled rows inside the verify graph
+    # with block-wise rejection, so sampled and mixed batches fold like greedy ones.
+    SGLANG_DSPARK_ENABLE_SAMPLED_ACCEPT_FOLD = EnvBool(False)
     # DSpark: reuse host scratch buffers for match-expected simulated acceptance draws
     # instead of allocating per-step CPU tensors.
     SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN = EnvBool(

@@ -242,29 +242,41 @@ def bucket_of(timed_pass: dict) -> int:
     return next(iter(timed_pass.values()))["bucket"]
 
 
+def fits(bucket: int, fresh: int) -> bool:
+    """Whether a pass over ``fresh`` tokens, or up to a page more after a cache hit
+    rounded down, uses this bucket. Buckets are at most 512 apart."""
+    return fresh <= bucket <= (1024 if fresh <= 1024 else fresh + 512)
+
+
 def match_passes(passes: list, requests: list, ceiling: int) -> list:
     """The pass of each request, or None where it ran eagerly or the log does not
-    show its markers and passes back to back."""
+    show exactly its markers and passes, on every rank, up to the next marker."""
     buckets = [bucket_of(timed) for timed in passes]
+    ranks = max(map(len, passes), default=0)
+    # Markers repeat after 8 rounds of at least 3 passes per case; a match half
+    # that far ahead belongs to a later round.
+    window = len(ROUND_MARKERS) * len(CASES) * 3 // 2
     matched = []
     position = 0
     for request in requests:
         markers = request["markers"]
-        graphed = [size for size in request["fresh"] if size <= ceiling]
-        length = len(markers) + len(graphed)
         found = None
-        for start in range(position, len(buckets) - length + 1):
-            block = buckets[start : start + length]
-            if block[: len(markers)] != markers:
+        for start in range(position, min(position + window, len(buckets))):
+            body = start + len(markers)
+            if buckets[start:body] != markers:
                 continue
-            # Markers repeat after 8 rounds of at least 3 passes per case; a match
-            # half that far ahead belongs to a later round.
-            if start - position > len(ROUND_MARKERS) * len(CASES) * 3 // 2:
-                break
-            position = start + len(markers)
-            fits = all(b >= g for b, g in zip(block[len(markers) :], graphed))
-            if fits and request["fresh"][-1] <= ceiling:
-                found = passes[start + length - 1]
+            end = body
+            while end < len(buckets) and buckets[end] not in CASE_MARKERS:
+                end += 1
+            graphed = [size for size in request["fresh"] if size <= ceiling]
+            if (
+                request["fresh"][-1] <= ceiling
+                and end - body == len(graphed)
+                and all(map(fits, buckets[body:end], graphed))
+                and len(passes[end - 1]) == ranks
+            ):
+                found = passes[end - 1]
+            position = body
             break
         matched.append(found)
     return matched

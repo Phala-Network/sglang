@@ -9,11 +9,10 @@ import shutil
 import stat
 from pathlib import Path
 
-# Generated from `git ls-tree -r` at the two revisions in the lock after
-# `git fsck --strict`. Rows are [payload bytes, SHA-256]. For LFS blobs the
-# size and SHA-256 are taken from the authenticated pointer; other blobs are
-# hashed directly. Pinning the entire inventory also detects deleted rows.
-LOCK_SHA256 = "e3cb59693bd0b639380355c34f79c426c4ed259d87325edef8bb6e0a4c19541c"
+# Each pinned snapshot lists payload bytes and SHA-256 for every path.
+# The Flash-1214 deployment checksums match the revision's LFS pointers.
+# Pinning the entire inventory also detects deleted rows.
+LOCK_SHA256 = "929f7eb7d3368827ea2630acb3f80579e3f053ec93e63dce3247ba16d7db4d50"
 
 
 def inventory():

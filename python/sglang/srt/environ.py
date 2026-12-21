@@ -2423,6 +2423,9 @@ class Envs:
     # DeepSeek-V4.1 sparse prefill: layers that read the same index source's top-k
     # share one combined top-k and SWA index table instead of rebuilding it.
     SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES = EnvBool(True)
+    # DeepSeek-V4.1 prefill graph: pad the candidate source's rows before building its
+    # block table and DeepGEMM schedule, instead of building both twice.
+    SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)

@@ -253,6 +253,7 @@ with (
         (envs.SGLANG_ENABLE_SM103_MHC_MIX, optimized),
         (envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS, optimized),
         (envs.SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING, optimized),
+        (envs.SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD, optimized),
         (envs.SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES, optimized),
         (envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST, optimized),
         (envs.SGLANG_ENABLE_LORA_DUAL_GRAPH, lora_v2),

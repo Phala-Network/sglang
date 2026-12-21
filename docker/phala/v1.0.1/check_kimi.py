@@ -52,18 +52,20 @@ def check_kimi(base, draft, adapter):
         "16",
         "--schedule-policy",
         "shortest-prefill-first",
-        "--shortest-prefill-aging-factor",
-        "0.25",
         "--prefill-decode-interval",
-        "2",
+        "4",
         "--mem-fraction-static",
-        "0.92",
+        "0.90",
+        "--dsa-prefill-backend",
+        "flashmla_kv",
+        "--dsa-decode-backend",
+        "flashmla_kv",
         "--kv-cache-dtype",
         "fp8_e4m3",
         "--page-size",
         "64",
         "--mamba-full-memory-ratio",
-        "0.17",
+        "0.20",
         "--mamba-ssm-dtype",
         "float32",
         "--mamba-radix-cache-strategy",
@@ -142,8 +144,10 @@ def check_kimi(base, draft, adapter):
         assert cfg.device == "cuda" and cfg.tp_size == 8 and cfg.dcp_size == 1
         assert cfg.context_length == 1048576 and cfg.max_running_requests == 16
         assert cfg.schedule_policy == "shortest-prefill-first"
-        assert cfg.shortest_prefill_aging_factor == 0.25
-        assert cfg.prefill_decode_interval == 2
+        assert cfg.shortest_prefill_aging_factor == 0
+        assert cfg.prefill_decode_interval == 4
+        assert cfg.mem_fraction_static == 0.90
+        assert cfg.mamba_full_memory_ratio == 0.20
         graph = cfg.cuda_graph_config
         assert graph.decode.max_bs == 16
         assert graph.prefill.backend == "breakable" and graph.prefill.max_bs == 8192
@@ -162,7 +166,13 @@ def check_kimi(base, draft, adapter):
         assert not envs.SGLANG_K3_AR_FUSION.get()
         assert envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
         assert envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
-        assert not envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get()
+        for switch, expected in (
+            (envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING, False),
+            (envs.SGLANG_DISABLE_DFLASH2_FUSED_SELECT, True),
+            (envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16, False),
+        ):
+            assert switch.is_set() and switch.get() == expected
+        assert cfg.dsa_prefill_backend == cfg.dsa_decode_backend == "flashmla_kv"
         assert cfg.speculative_algorithm == "DFLASH"
         assert cfg.speculative_dflash_block_size == 4
         assert cfg.speculative_draft_attention_backend == "cutedsl_mla"
@@ -180,6 +190,8 @@ if __name__ == "__main__":
     # Apply before SGLang imports so import-time environment reads match startup.
     os.environ.update(
         SGLANG_ENABLE_DFLASH_DRAFT_KV_RING="0",
+        SGLANG_DISABLE_DFLASH2_FUSED_SELECT="1",
+        SGLANG_ENABLE_FP8_SMALL_M_W8A16="0",
         SGLANG_NUMA_BIND_V2="0",
         SGLANG_AUTO_NUMA_BIND="0",
         SGLANG_K3_AR_FUSION="0",

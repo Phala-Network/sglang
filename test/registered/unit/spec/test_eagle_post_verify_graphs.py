@@ -741,6 +741,7 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
             copy_stream_ctx=torch.cuda.stream(copy_stream),
             enable_async_d2h_copy=True,
             async_d2h_worker=worker,
+            _fwd_to_copy_event=torch.cuda.Event(),
         )
         eagle_batch = SimpleNamespace(
             return_logprob=False,

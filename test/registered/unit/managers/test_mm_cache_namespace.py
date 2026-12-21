@@ -66,10 +66,10 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
         first, second = _image(1, 0, 8), _image(1, 0, 8)
         first.embedding_cache_salt = "a"
         second.embedding_cache_salt = "b"
-        self.assertNotEqual(first.cache_key, second.cache_key)
+        self.assertNotEqual(first.embedding_cache_key, second.embedding_cache_key)
         self.assertEqual(first.padding_sequence(8), second.padding_sequence(8))
         second.embedding_cache_salt = "a"
-        self.assertEqual(first.cache_key, second.cache_key)
+        self.assertEqual(first.embedding_cache_key, second.embedding_cache_key)
 
     def test_page_must_cover_entire_proof(self):
         # A lookup ending on the first touched page must have seen the complete identity.
@@ -179,7 +179,9 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
             "sglang.test.kits.unified_radix_cache.fixtures.get_device",
             return_value="cpu",
         ):
-            cache, allocator, _ = build_fixture(cfg, tree_core_backend="rust")
+            cache, allocator, _ = build_fixture(
+                cfg, tree_core_backend="rust", use_inspector=False
+            )
         first = _request([_image(1, 16, 16)])
         key = RadixKey.from_req(first, first.origin_input_ids)
         cache.insert(InsertParams(key=key, value=allocator.alloc(len(key))))
@@ -223,7 +225,7 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
                 return_value="cpu",
             ):
                 cache, allocator, pool = build_fixture(
-                    self.cfg, tree_core_backend=backend
+                    self.cfg, tree_core_backend=backend, use_inspector=False
                 )
             first = _request([_image(1, 16, 16)], page_size=0)
             self._insert(

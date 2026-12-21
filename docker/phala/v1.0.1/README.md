@@ -7,26 +7,40 @@ with the verified model metadata and output adapter.
 
 ## DeepSeek profiles
 
-Use `ds-canary.env` as the container env file for every optimized origin with
+Use `ds-canary.env` as the container env file for the default normal-8k profile with
 `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 8192 --lora-backend triton_v2`.
+All profiles pass --boundary-reduction rs+rsv for the target and draft.
 The fallback uses `ds-fallback.env` and
 `--cuda-graph-backend-prefill disabled --lora-backend triton`.
-Omitting flags permits automatic dual graphs and enables both SM103 switches and
+Set `SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS` and
+`SGLANG_ENABLE_FP8_SMALL_M_W8A16` to 1 in optimized profiles and 0 in all-off. Omitting flags permits automatic dual graphs and enables both SM103 switches and
 asynchronous DSPARK readback by default. Keep the explicit zeroes for rollback.
-All four profiles keep rank consensus enabled, including eager recovery.
+All profiles keep rank consensus enabled, including eager recovery.
 Disable dual graphs with legacy LoRA. Disable only async D2H for readback recovery. Its worker performs process-group collectives
 and terminates the server on divergence.
 
-The 32768-token scheduler chunk is independent of capture. Larger batches run
-eagerly. For a 1048576-token context the C4 indexer scores at most 262144 keys
-per row. Its aligned fp32 logits matrix at 8192 rows takes 8 GiB before chunking.
-The 288 GiB profile with a 0.75 static fraction and 0.2 scratch fraction has a
-14.4 GiB static logits budget. Capture can pin scratch in the graph pool.
-Startup logs free memory after capture and checks the remaining C4 reserve.
-Check actual headroom after decode capture and during a full eager chunk on the
-canary. Other activations and graph pools also consume device memory.
+The default normal-8k profile and all recovery profiles explicitly disable
+bounded replay with `--no-enable-decoder-swa-bounded-replay`. On the usw27
+bridge qualify fast with ceiling 32768 and `--enable-decoder-swa-bounded-replay`.
+For isolation, fast-32k changes only the ceiling and fast-replay changes only
+bounded replay from normal-8k. The scheduler chunk stays at 32768. Batches
+above the graph ceiling run eagerly.
 
-Set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0` for Kimi to retain r13 draft cache behavior.
+Flash-1214 has compression ratios 0, 1 and 2. Its B300 TP2 graph shares one
+padded BF16 query allocation (0.5 GiB at 8192, 2 GiB at 32768). Startup checks
+that allocation, projections, index and candidate buffers, tail storage and
+replay headroom for long prefixes. Only pools with ratio 4 incur C4 scratch.
+Startup logs peak reserved growth and free memory after capture, then checks
+replay headroom again after decode graph initialization.
+
+## Kimi profile
+
+Use the `kimi-k3-1-pro/2026-12-21` profile with 16 running requests, prefill
+interval 4, static fraction 0.90, Mamba ratio 0.20 and no aging flag. Pin
+`--dsa-prefill-backend flashmla_kv --dsa-decode-backend flashmla_kv`,
+`SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0`, `SGLANG_DISABLE_DFLASH2_FUSED_SELECT=1`
+and `SGLANG_ENABLE_FP8_SMALL_M_W8A16=0` for comparison with r13. Keep fused
+selection and small-M FP8 disabled until the Kimi canary matches r13.
 
 ## Production canary acceptance
 
@@ -37,10 +51,14 @@ timings can identify requests even when request IDs are suppressed.
 
 Before expanding DeepSeek traffic, record the following for this digest.
 
+- Compare large then small and small then large prefills against eager at both
+  ceilings. Require identical greedy output in both orders. Record capture peak,
+  free memory after capture and long-prefix bucket switches, and test a full
+  scheduler chunk on each profile.
 - Run the compressor PDL ordering regression and both TP2 adapter loading cases
   on B300. Exercise mixed base and unc requests, including a base-only reference.
 - Compare greedy token logprobs on the same prompts and batch order with
-  `SGLANG_ENABLE_SM103_MHC_MIX` and `SGLANG_OPT_USE_EARLY_PDL_MHC_POST` toggled
+  `SGLANG_ENABLE_FP8_SMALL_M_W8A16`, `SGLANG_ENABLE_SM103_MHC_MIX` and `SGLANG_OPT_USE_EARLY_PDL_MHC_POST` toggled
   independently. Review changes before rollout. SM103 mix drops the low BF16
   term. The post kernel assumes the residual was ready before the dependency wait.
 - Repeat greedy runs at batch sizes 1, 16 and 64. Require identical generated

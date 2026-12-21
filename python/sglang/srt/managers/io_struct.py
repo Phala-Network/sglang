@@ -1283,6 +1283,7 @@ class GenerateReqInput:
 
 
 class TokenizedGenerateReqInput(BaseReq, kw_only=True):
+    client_rid: Optional[str] = None
     input_text: Optional[Union[str, List[Union[str, List[str]]]]]
     # The input token ids
     input_ids: Optional[array]  # Optional[array[int]]
@@ -1790,6 +1791,7 @@ class EmbeddingReqInput:
 
 
 class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
+    client_rid: Optional[str] = None
     input_text: Optional[Union[str, List[Union[str, List[str]]]]]
     # The input token ids
     input_ids: Optional[array]  # array[int]
@@ -2359,6 +2361,12 @@ class ContinueGenerationReqInput(BaseReq, kw_only=True):
     # False to skip the empty_cache call.
     torch_empty_cache: bool = True
     control_id: Optional[str] = None
+
+
+class ReleaseAbortAliasReq(BaseReq, kw_only=True):
+    """An owner has received the terminal output for this internal ID."""
+
+    client_rid: str
 
 
 class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):

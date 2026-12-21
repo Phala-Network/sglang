@@ -91,7 +91,7 @@ then
   exit 1
 fi
 test ! -s "$tmp/native.log" || { echo "Unexpected native grammar diagnostics" >&2; exit 1; }
-for profile in normal-8k all-off off-lora_v2 off-async_readback; do
+for profile in normal-8k fast fast-32k fast-replay all-off off-lora_v2 off-async_readback; do
   switches=(--env-file "$recipe/ds-canary.env")
   case "$profile" in
     all-off) switches=(--env-file "$recipe/ds-fallback.env") ;;
@@ -117,6 +117,8 @@ ds_tests=(
     managers/test_deferred_output.py
     managers/test_incremental_detokenize.py
     managers/test_mm_cache_namespace.py
+    managers/test_tokenizer_manager_rid_cleanup.py::TestPendingAbortReplay
+    mem_cache/test_radix_cache_unit.py::TestRadixCache::test_cache_salt_isolation_is_independent_of_extra_key
     managers/scheduler_components/test_request_retirer.py::TestTakeOutWithoutRelease
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_stream_upstream_error_envelope_is_forwarded
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_stream_pre_first_chunk_value_error_emits_envelope
@@ -142,7 +144,7 @@ ds_tests=(
     lora/test_mem_pool_ep_unit.py
     lora/test_lora_moe_runner_default.py
     managers/test_dspark_readback.py
-    managers/test_async_d2h_copy_worker.py::TestConfidentialComputeDetection
+    managers/test_async_d2h_copy_worker.py
     layers/test_engram_private.py
     layers/test_engram_group_shards.py
     layers/test_dsv41_prefill_request_rows.py
@@ -171,9 +173,14 @@ ds_tests=(
     function_call/test_deepseekv41_detector.py::TestDeepSeekV41ConstrainedDecoding
     function_call/test_deepseekv41_detector.py::TestDeepSeekV41ParameterGrammar::test_parallel_and_named_choice_limit_calls
     spec/test_dspark_accept_tail.py
+    spec/test_simulated_acc_len_ranks.py
+    test_environ.py::TestEnvField::test_remaining_nv_mega_children_follow_master
+    disaggregation/test_prefill_result_polling.py
+    spec/test_eagle_post_verify_graphs.py::TestPostVerifyGraphs
     parser/test_deepseek_recipe_renderer.py::TestPreNormalize
     lora/test_deepseek_v4_adapter_loading.py::test_checkpoint_aliases_and_indexer_namespace
     mem_cache/test_mem_pool_host.py::TestLazyHostPoolRelease::test_reallocated_prefixes_form_one_run
+    mem_cache/test_rust_tree_core_integration.py::test_cache_salt_is_supported_by_all_key_entry_points
     mem_cache/test_rust_tree_core_integration.py::test_hicache_min_prefix_keeps_kv_chain_and_filters_short_states
     mem_cache/test_hybrid_pool_assembler.py::TestMambaSwaStackMatchesOtherStacks
     layers/test_engram_checkpoint_mapping.py
@@ -210,7 +217,7 @@ printf 'Two B300s are required for live serve validation, CUDA-private Engram, D
 # the vendor platform, where importing the encoder needs no CPU-only kernels.
 "${run[@]}" "${cpu_env[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" \
   -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider \
-  mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k swa_branch_checkpoint_keeps
+  mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k 'swa_branch_checkpoint_keeps or cache_salt_and_extra_key_form_independent_namespaces'
 "${run[@]}" "${cpu_env[@]}" -e TRITON_INTERPRET=1 -v "$tmp/$unit:/checks:ro" \
   -v "$tmp/$recipe/kimi:/kimi:ro" -w /checks --entrypoint python "$image" \
   -m pytest -q -rs -p no:cacheprovider "${kimi_tests[@]}" /kimi/test_accept.py

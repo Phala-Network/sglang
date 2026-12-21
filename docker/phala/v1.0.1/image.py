@@ -204,15 +204,24 @@ def check_qualification(tag, record):
         ):
             raise ValueError("Invalid unified r1 canary approval")
         if record.get("pending_deepseek_canary") != {
-            "prefill_ceiling": 8192,
+            "default_profile": "normal-8k",
+            "profiles": {
+                "normal-8k": {"ceiling": 8192, "bounded_replay": False},
+                "fast": {"ceiling": 32768, "bounded_replay": True},
+                "fast-32k": {"ceiling": 32768, "bounded_replay": False},
+                "fast-replay": {"ceiling": 8192, "bounded_replay": True},
+            },
             "rank_consensus": True,
             "greedy_batch_sizes": [1, 16, 64],
             "required_checks": [
                 "greedy logprobs with SM103 mix and early PDL independently off and on",
+                "greedy logprobs with SGLANG_ENABLE_FP8_SMALL_M_W8A16 off and on",
                 "identical repeated greedy outputs per batch size",
                 "DSPARK acceptance length against fallback",
                 "C4 and C128 compressor PDL ordering",
                 "TP2 adapter loading on both ranks",
+                "capture peak and free memory after capture and long-prefix bucket switches at both ceilings",
+                "large then small and small then large prefills must match eager output at both ceilings",
             ],
         }:
             raise ValueError("Missing DeepSeek canary requirements")

@@ -17,7 +17,12 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.speculative.dspark_components.dspark_verify import DsparkVerifyEpilogue
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    DsparkVerifyEpilogue,
+    TargetVerifyExecutor,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import rank_consensus_checker
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -50,6 +55,7 @@ class TestDSparkReadback(CustomTestCase):
                 wait_stream=waits.append, wait_event=waits.append
             ),
             copy_stream_ctx=nullcontext(),
+            _fwd_to_copy_event=None,
             enable_async_d2h_copy=True,
             async_d2h_worker=worker,
         )
@@ -125,6 +131,64 @@ class TestDSparkReadback(CustomTestCase):
         for private in ("987654321", "private-adapter", "private-salt", "match_prefix"):
             self.assertIn(private, event)
             self.assertNotIn(private, output)
+
+    def test_verify_metadata_is_planned_once_and_before_a_host_wait(self):
+        """Private Engram staging waits for the draft inside the target forward, so
+        planning must precede it; otherwise only the forward may plan."""
+        for waits, planned in ((True, ["plan", "forward"]), (False, ["forward"])):
+            with self.subTest(forward_waits_for_ids=waits):
+                order, ready = [], []
+                forward_batch = SimpleNamespace(
+                    forward_metadata_ready=False,
+                    mark_forward_metadata_ready=lambda: setattr(
+                        forward_batch, "forward_metadata_ready", True
+                    ),
+                )
+
+                def forward(batch, forward_batch, is_verify):
+                    order.append("forward")
+                    ready.append(forward_batch.forward_metadata_ready)
+                    return SimpleNamespace(logits_output=None, can_run_cuda_graph=True)
+
+                graph_runner = SimpleNamespace(
+                    can_run_graph=lambda fb: True,
+                    load_batch=lambda fb: order.append("plan"),
+                )
+                worker = SimpleNamespace(
+                    model_runner=SimpleNamespace(
+                        model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
+                        decode_cuda_graph_runner=graph_runner,
+                        ngram_embedding_manager=SimpleNamespace(
+                            engram_stager=SimpleNamespace(forward_waits_for_ids=waits)
+                        ),
+                    ),
+                    forward_batch_generation=forward,
+                )
+                executor = TargetVerifyExecutor(
+                    target_worker=worker,
+                    gamma=1,
+                    verify_num_draft_tokens=2,
+                    model_runner=worker.model_runner,
+                    tp_sync=Mock(),
+                )
+                verify_input = DFlashVerifyInput(
+                    draft_token=torch.tensor([1, 2]),
+                    positions=torch.tensor([3, 4]),
+                    draft_token_num=2,
+                )
+                batch = SimpleNamespace(forward_mode=ForwardMode.IDLE)
+                with patch(
+                    "sglang.srt.speculative.dflash_info.ForwardBatch.init_new",
+                    return_value=forward_batch,
+                ):
+                    executor._forward_prepared_verify(
+                        batch=batch,
+                        verify_input=verify_input,
+                        seq_lens_cpu_backup=None,
+                        seq_lens_sum_backup=None,
+                    )
+                self.assertEqual(order, planned)
+                self.assertEqual(ready, [waits])
 
     def test_rank_checker_distinguishes_different_accept_lengths(self):
         events = queue.Queue()

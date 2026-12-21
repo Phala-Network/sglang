@@ -292,9 +292,15 @@ class TestFusedLowRatioCompress(CustomTestCase):
         override.install()
         cls.addClassCleanup(override.restore)
 
-    def _check_step(self, t, ratio: int, compressor_ops=None):
+    def _check_step(self, t, ratio: int, compressor_ops=None, *, extend_offsets=None):
         DeepseekV4AttnBackend._low_ratio_compress_fused(
-            t.backend, t.layer, t.x, t.req, t.pos, compressor_ops=compressor_ops
+            t.backend,
+            t.layer,
+            t.x,
+            t.req,
+            t.pos,
+            compressor_ops=compressor_ops,
+            extend_offsets=extend_offsets,
         )
         ref_kv, ref_index = _reference(t, ratio)
         torch.cuda.synchronize()
@@ -361,6 +367,28 @@ class TestFusedLowRatioCompress(CustomTestCase):
         t.x.normal_()
         self._check_step(t, 2)
         self.assertTrue(torch.equal(state, expected_state))
+
+    def test_extend_with_bucket_metadata(self):
+        for ratio in (1, 2):
+            for live, bucket in ((193, 208), (5, 8), (8, 8)):
+                with self.subTest(ratio=ratio, live=live, bucket=bucket):
+                    t = _build(live, ratio, seed=200 + ratio)
+                    core = t.backend.forward_metadata.core_metadata
+                    padding = (0, bucket - live)
+                    core.raw_out_loc = F.pad(core.raw_out_loc, padding)
+                    core.c1_out_loc = F.pad(core.c1_out_loc, padding)
+                    core.c2_out_loc = F.pad(core.c2_out_loc, padding)
+                    original = vars(core).copy()
+                    snapshots = {k: v.clone() for k, v in original.items()}
+
+                    # One live token per request, as in the unfused reference.
+                    starts = t.req.int()
+                    self._check_step(
+                        t, ratio, extend_offsets=(starts, torch.ones_like(starts))
+                    )
+                    for name, loc in original.items():
+                        self.assertIs(getattr(core, name), loc)
+                        self.assertTrue(torch.equal(loc, snapshots[name]))
 
     def test_padded_rows_publish_nothing(self):
         """A padded graph suffix carries raw_out_loc == 0 and out_loc == 0, which

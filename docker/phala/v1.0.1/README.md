@@ -74,20 +74,26 @@ One diagnostic server start separates launch cost, GPU idle time and rank waits 
 the breakable prefill graph. Use it on the usw27 bridge with no other traffic.
 
 1. Add `SGLANG_LOG_PREFILL_GRAPH_TIMING=1` to the fast-32k profile. At ceiling 8192
-   a 32768-token prompt runs eagerly and logs no pass. Repeat on normal-8k only for
-   the other cases. Keep request logging off.
-2. Inside the engine container, fetch the public prompt text named by `PROMPT_URL`
-   in `test/manual/perf/prefill_graph_timing.py` and run `send`, which checks its
-   SHA-256. It sends token windows of 1024, 8192 and 32768 tokens, cold and with a
-   cached prefix that leaves 512 or 768 fresh tokens, one at a time with one output
-   token. Three warmup rounds are dropped and 20 measured, interleaved.
-3. Collect the server log of every rank and `requests.jsonl`, then run `report`.
+   a 32768-token prompt runs eagerly and logs no pass. For another ceiling, pass
+   `--ceiling` to `report`. Keep request logging off.
+2. From any machine, fetch the public prompt text named by `PROMPT_URL` in
+   `test/manual/perf/prefill_graph_timing.py` and run `send` against the HTTPS
+   endpoint. It checks the text's SHA-256 and sends token windows of 1024, 8192 and
+   32768 tokens, cold and with a cached prefix that leaves 512 or 768 fresh tokens.
+   Requests run one at a time with one output token. Three warmup rounds are dropped
+   and 20 measured, interleaved.
+3. Export the `Prefill graph marks:` lines of both ranks for exactly that run as
+   text, CSV or JSON, in any order, and run `report` on them with `requests.jsonl`.
    `--detail` lists each segment and break. Cold cases must show 0 cached tokens.
-4. Restart with the variable unset and run `send` again. The difference in time to
-   first token is the overhead of the timing.
+
+The log lines carry no request ids. Two short marker prompts before each case have
+bucket sizes that name the case and the round, and `report` uses a pass only where it
+follows its markers directly. Other traffic or lost lines reduce the matched count
+instead of shifting the results. Passes below 48 tokens are ignored as health probes.
 
 Unset the variable for speed comparisons. It adds one timed device event per segment
-and break, only to graph passes, so it biases a comparison with eager prefill.
+and break, only to graph passes, so it biases a comparison with eager prefill. The
+report shows the host cost of these events; their device cost is not measured.
 
 - Launch cost: host time of a segment that found the device idle. The confidential
   computing share needs the same run on a machine with it off.
@@ -97,5 +103,5 @@ and break, only to graph passes, so it biases a comparison with eager prefill.
   ends between ranks bounds its error.
 
 The timing does not see eager passes, decode, work before the pass starts or after
-it ends, which kernel inside a segment or break is slow, or link time that both
+it ends (use the server's queue and time to first token metrics for the run), which kernel inside a segment or break is slow, or link time that both
 ranks spend equally in an all-reduce.

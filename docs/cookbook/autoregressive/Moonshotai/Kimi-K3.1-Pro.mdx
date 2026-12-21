@@ -173,6 +173,7 @@ Kimi K3.1 Pro always thinks; set the depth with the top-level `reasoning_effort`
 - **PP prefill.** Keep `SGLANG_PP_LAYER_PARTITION=24,24,24,21` and `CUDA_MODULE_LOADING=EAGER` (both in the High-Throughput prefill cell).
 - **HiCache.** Use `--hicache-io-backend direct --hicache-mem-layout page_first_direct` with `--mamba-max-states-per-path 1` (the HiCache overlay adds them).
   With direct I/O, you can also select `--hicache-mem-layout layer_first` to combine contiguous KV copies per layer. KDA state slots still use `page_first_direct`.
+  Starting with r12, HiCache sorts free host slots on merge so restores can coalesce adjacent pages after eviction.
 
 <a id="amd-tips" />
 

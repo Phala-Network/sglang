@@ -196,6 +196,8 @@ kimi_tests=(
     entrypoints/openai/test_serving_responses.py::test_responses_alias_without_output_adapter
     entrypoints/openai/test_serving_responses.py::test_ollama_adapter_routes
     spec/test_dflash_config.py
+    spec/test_dflash_aux_graph_runner.py
+    entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_excluded_reasoning_hides_overlapping_internal_ids
     layers/attention/linear/test_kda_fused_accept_rows.py
 )
 files=("${ds_tests[@]%%::*}" "${kimi_tests[@]%%::*}" entrypoints/openai/utils.py

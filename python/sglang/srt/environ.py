@@ -2049,6 +2049,8 @@ class Envs:
     # Kill switch for the DFlash2 fused selection (speculative/dflash_fused_select.py),
     # on by default wherever it is supported.
     SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
+    # Keep auxiliary target-hidden appends eager, including their side stream.
+    SGLANG_DISABLE_DFLASH_AUX_GRAPH = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit, unless set explicitly.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)

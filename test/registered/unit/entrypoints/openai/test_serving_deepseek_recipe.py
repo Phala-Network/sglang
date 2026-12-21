@@ -245,9 +245,13 @@ class TestHandlerRequestSemantics(CustomTestCase):
                     return_hidden_states=True,
                     return_routed_experts=True,
                     stream=streaming,
-                    stream_options={"include_usage": True} if streaming else None,
+                    stream_options={
+                        "include_usage": True,
+                        "include_internal_content": True,
+                    },
                     **visibility,
                 )
+                self.assertFalse(req.stream_options.include_internal_content)
                 adapted, req = chat._convert_to_internal_request(req, headers)
                 self.assertFalse(adapted.return_logprob)
                 if streaming:
@@ -276,6 +280,7 @@ class TestHandlerRequestSemantics(CustomTestCase):
                     for choice in frame["choices"]:
                         for field in (
                             "logprobs",
+                            "internal_content",
                             "response_token_ids",
                             "matched_stop",
                             "meta_info",

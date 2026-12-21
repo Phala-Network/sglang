@@ -1367,6 +1367,10 @@ class ChatCompletionRequest(PDRoutingFields):
             request.logprobs = False
             request.top_logprobs = None
             request.return_token_ids = False
+            if request.stream_options is not None:
+                request.stream_options = request.stream_options.model_copy(
+                    update={"include_internal_content": False}
+                )
             request.return_output_ids_in_sglext = False
             request.return_meta_info = False
             request.return_flat_raw_output_top_logprobs = False

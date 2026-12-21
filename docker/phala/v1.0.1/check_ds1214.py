@@ -11,6 +11,7 @@ import torch
 import sglang
 from sglang.srt.arg_groups.engram_config import EngramPlacement, cols_per_rank
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+from sglang.srt.arg_groups.overrides import post_capture_kv_sizing_plan
 from sglang.srt.environ import envs
 from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
@@ -156,12 +157,14 @@ with (
     args.resolve_once()
     args.check_server_args()
     cfg = resolving_view(args)
+    assert not post_capture_kv_sizing_plan(args)
 
     model_config = model_config_of(args)
     hf = model_config.hf_config
     assert hf.model_type == "deepseek_v41" and checkpoint_bundles_dspark_draft(hf)
     assert not cfg.enable_request_time_stats_logging and not cfg.allow_local_media_files
     assert cfg.boundary_reduction == cfg.speculative_boundary_reduction == "rs+rsv"
+    assert cfg.mem_fraction_static == 0.75
     assert cfg.device == "cuda" and cfg.tp_size == cfg.ep_size == 2
     assert cfg.attention_backend == "dsv4" and cfg.dsv4_attn_backend == "flashmla"
     assert cfg.page_size == 256 and not cfg.enable_hierarchical_cache

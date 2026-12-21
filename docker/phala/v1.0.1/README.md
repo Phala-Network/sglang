@@ -38,8 +38,8 @@ replay headroom again after decode graph initialization.
 Use the `kimi-k3-1-pro/2026-12-21` profile with 16 running requests, prefill
 interval 4, static fraction 0.90, Mamba ratio 0.20 and no aging flag. Pin
 `--dsa-prefill-backend flashmla_kv --dsa-decode-backend flashmla_kv`,
-`SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0`, `SGLANG_DISABLE_DFLASH2_FUSED_SELECT=1`
-and `SGLANG_ENABLE_FP8_SMALL_M_W8A16=0` for comparison with r13. Keep fused
+`SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0`, `SGLANG_DISABLE_DFLASH2_FUSED_SELECT=1`,
+`SGLANG_DISABLE_DFLASH_AUX_GRAPH=1` and `SGLANG_ENABLE_FP8_SMALL_M_W8A16=0` for comparison with r13. Keep fused
 selection and small-M FP8 disabled until the Kimi canary matches r13.
 
 ## Production canary acceptance

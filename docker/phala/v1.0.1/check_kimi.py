@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 def check_kimi(base, draft, adapter):
     from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import post_capture_kv_sizing_plan
     from sglang.srt.environ import envs
     from sglang.srt.mem_cache.pool_host.common import (
         HostTensorAllocator,
@@ -140,6 +141,7 @@ def check_kimi(base, draft, adapter):
         args.resolve_once()
         args.check_server_args()
         cfg = resolving_view(args)
+        assert not post_capture_kv_sizing_plan(args)
         assert not cfg.enable_request_time_stats_logging
         assert cfg.device == "cuda" and cfg.tp_size == 8 and cfg.dcp_size == 1
         assert cfg.context_length == 1048576 and cfg.max_running_requests == 16
@@ -169,6 +171,7 @@ def check_kimi(base, draft, adapter):
         for switch, expected in (
             (envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING, False),
             (envs.SGLANG_DISABLE_DFLASH2_FUSED_SELECT, True),
+            (envs.SGLANG_DISABLE_DFLASH_AUX_GRAPH, True),
             (envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16, False),
         ):
             assert switch.is_set() and switch.get() == expected
@@ -191,6 +194,7 @@ if __name__ == "__main__":
     os.environ.update(
         SGLANG_ENABLE_DFLASH_DRAFT_KV_RING="0",
         SGLANG_DISABLE_DFLASH2_FUSED_SELECT="1",
+        SGLANG_DISABLE_DFLASH_AUX_GRAPH="1",
         SGLANG_ENABLE_FP8_SMALL_M_W8A16="0",
         SGLANG_NUMA_BIND_V2="0",
         SGLANG_AUTO_NUMA_BIND="0",

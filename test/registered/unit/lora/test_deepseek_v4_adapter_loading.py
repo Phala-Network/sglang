@@ -21,7 +21,7 @@ from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
-from sglang.srt.lora.utils import get_normalized_target_modules
+from sglang.srt.lora.utils import get_hidden_dim, get_normalized_target_modules
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -40,6 +40,9 @@ def _model(group):
     model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(
+        model_type="deepseek_v41",
+        intermediate_size=16,
+        first_k_dense_replace=0,
         num_hidden_layers=1,
         hidden_size=16,
         q_lora_rank=12,
@@ -84,27 +87,35 @@ def test_pinned_adapter_loads_into_rank_local_buffers(tmp_path, rank):
     manager.lora_added_tokens_size = None
     manager.lora_backend = TritonLoRABackend(1, torch.device("cuda"))
     manager.init_lora_shapes()
-    targets = {"wq_b", "down_proj", "wkv", "wo_b", "wq_a"}
+    targets = {
+        "self_attn.wq_b",
+        "down_proj",
+        "self_attn.wkv",
+        "self_attn.wo_b",
+        "self_attn.wq_a",
+    }
     assert manager.target_modules == targets
     assert manager.max_lora_rank == 45
     manager.init_lora_modules()
-    assert {n.rsplit(".", 1)[-1] for n in manager.lora_modules[0]} == targets
+    assert {n.rsplit(".", 1)[-1] for n in manager.lora_modules[0]} == {
+        target.split(".")[-1] for target in targets
+    }
     assert len(manager.lora_modules[0]) == len(targets)
     assert isinstance(model.model.layers[0].self_attn.indexer.wq_b, ReplicatedLinear)
 
     weights = {}
     reference = {}
     for target in sorted(targets):
-        width, out = model.get_hidden_dim(target, 0)
+        width, out = get_hidden_dim(target, model.config, model, 0)
         path = "mlp.shared_experts" if target == "down_proj" else "attn"
-        prefix = f"base_model.model.layers.0.{path}.{target}"
+        prefix = f"base_model.model.layers.0.{path}.{target.split('.')[-1]}"
         a = torch.arange(45 * width, dtype=torch.float32).reshape(45, width)
         b = torch.arange(out * 45, dtype=torch.float32).reshape(out, 45)
         weights[f"{prefix}.lora_A.weight"] = a
         weights[f"{prefix}.lora_B.weight"] = b
         reference[target] = (
-            a.chunk(2, dim=1)[rank] if target == "wo_b" else a,
-            b.chunk(2, dim=0)[rank] if target == "wq_b" else b,
+            a.chunk(2, dim=1)[rank] if target == "self_attn.wo_b" else a,
+            b.chunk(2, dim=0)[rank] if target == "self_attn.wq_b" else b,
         )
     adapter = LoRAAdapter(
         "unc",
@@ -165,14 +176,16 @@ def test_pinned_adapter_loads_into_rank_local_buffers(tmp_path, rank):
 
 
 def test_checkpoint_aliases_and_indexer_namespace():
+    config = SimpleNamespace(model_type="deepseek_v41")
     assert get_normalized_target_modules(
         ["mlp.shared_experts.w1", "mlp.shared_experts.w2", "mlp.shared_experts.w3"],
-        DeepseekV4ForCausalLM,
+        config,
     ) == {"gate_up_proj", "down_proj"}
-    assert get_normalized_target_modules(["wq_b", "indexer.wq_b", "attn.wq_b"]) == {
-        "indexer.wq_b",
-        "wq_b",
+    assert get_normalized_target_modules(["wq_b", "attn.wq_b"], config) == {
+        "self_attn.wq_b"
     }
+    with pytest.raises(ValueError, match="indexer.wq_b"):
+        get_normalized_target_modules(["indexer.wq_b"], config)
 
 
 if __name__ == "__main__":

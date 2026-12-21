@@ -68,8 +68,6 @@ def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
         or cfg.kv_cache_dtype != "fp8_e4m3"
         # MegaAttention pads each rank to a 64-head tile under attention TP.
         or (cfg.disaggregation_mode == "null" and _attention_is_tensor_parallel(cfg))
-        # MegaAttention reads wq_b and wo_a weights directly.
-        or _lora_requested(cfg)
         or (layout.is_set() and layout.get().lower() not in ("auto", "v41", "v41_new"))
     ):
         return "flashmla"
@@ -178,11 +176,35 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     run_post_process_pass(server_args, _deepseek_v4_kv_cache_dtype)
     _resolve_engram_config(server_args)
 
+    # Resolve before constructing the layers: fusion hides wq_a and wkv from
+    # LoRA's later module scan, and Mega packs the attention projections.
+    attention_lora = False
+    hf_config = model_config_of(server_args).hf_config
+    if hf_config.model_type == "deepseek_v41" and (
+        cfg.enable_lora or (cfg.enable_lora is None and cfg.lora_paths)
+    ):
+        from sglang.srt.arg_groups.lora_hook import resolve_lora_targets
+        from sglang.srt.lora.lora_config import DSV41_ATTN_LORA_NAMES
+
+        targets = resolve_lora_targets(cfg, hf_config)
+        attention_lora = "all" in targets or not targets.isdisjoint(
+            DSV41_ATTN_LORA_NAMES
+        )
+        declare_resolution(
+            server_args,
+            "apply_deepseek_v4_defaults",
+            dsv41_lora_can_fuse_wqa_wkv=targets.isdisjoint(
+                {"all", "self_attn.wq_a", "self_attn.wkv"}
+            ),
+        )
+
     if cfg.dsv4_attn_backend == "auto":
         declare_resolution(
             server_args,
             "apply_deepseek_v4_defaults",
-            dsv4_attn_backend=_default_dsv4_attention_backend(server_args),
+            dsv4_attn_backend="flashmla"
+            if attention_lora
+            else _default_dsv4_attention_backend(server_args),
         )
 
     if cfg.dsv4_attn_backend == "flashmla_mega":
@@ -193,7 +215,7 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
             and cfg.device == "cuda"
             and is_sm100_supported()
         ), "--dsv4-attn-backend flashmla_mega requires DeepSeek-V4.1 on SM100/SM103."
-        if _lora_requested(cfg):
+        if attention_lora:
             raise ValueError(
                 "--dsv4-attn-backend flashmla_mega does not support LoRA. Use flashmla."
             )
@@ -382,6 +404,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
             "disabled or breakable"
         )
+    # This hook runs before check_lora_server_args enables LoRA for --lora-paths.
+    lora = _lora_requested(cfg)
     if cfg.enable_encoder_swa_bounded_replay:
         incompatible = (
             (
@@ -415,7 +439,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.disaggregation_mode == "prefill" and get_platform().is_hip,
             ),
             ("mixed prefill/decode", cfg.enable_mixed_chunk),
-            ("LoRA", _lora_requested(cfg)),
+            ("LoRA", lora),
             ("radix sessions", cfg.enable_session_radix_cache),
         )
         for feature, enabled in incompatible:
@@ -478,8 +502,14 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     incompatible = (
-        # LoRA segments describe all extend rows, including rows trimmed by decoder replay.
-        ("LoRA", _lora_requested(cfg)),
+        (
+            "LoRA without --lora-backend triton_v2",
+            lora and cfg.lora_backend != "triton_v2",
+        ),
+        (
+            "LoRA with prefill CP",
+            lora and (cfg.enable_prefill_cp or cfg.attn_cp_size != 1),
+        ),
         (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)

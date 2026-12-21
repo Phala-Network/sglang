@@ -3,10 +3,9 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
-import re
 import time
 from array import array
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -143,11 +142,6 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
     lm_head_vp_group,
-)
-from sglang.srt.lora.layers import (
-    BaseLayerWithLoRA,
-    ColumnParallelLinearWithLoRA,
-    unwrap_lora_layer,
 )
 from sglang.srt.managers.mm_utils import (
     embed_mm_inputs,
@@ -1017,12 +1011,6 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 )
 
 
-def _fuse_wqa_wkv(requested: Optional[bool] = None) -> bool:
-    # Construction and checkpoint loading must agree on the two adapter targets.
-    fuse = envs.SGLANG_OPT_FUSE_WQA_WKV.get() if requested is None else requested
-    return fuse and not get_lora().enable_lora
-
-
 class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
@@ -1086,7 +1074,9 @@ class MqaAttentionBase(nn.Module):
         assert self.head_dim == config.head_dim
         assert config.num_key_value_heads == 1
 
-        fuse = _fuse_wqa_wkv(fuse_wqa_wkv)
+        fuse: bool = (
+            envs.SGLANG_OPT_FUSE_WQA_WKV.get() if fuse_wqa_wkv is None else fuse_wqa_wkv
+        )
         # Separate ModelSlim projections carry their own INT8 quantization
         # parameters, which the native weight/FP8-scale fusion cannot merge.
         if (
@@ -1095,6 +1085,12 @@ class MqaAttentionBase(nn.Module):
             and quant_config.get_name() == "modelslim"
             and add_prefix("wqkv_a.weight", prefix)
             not in quant_config.quant_description
+        ):
+            fuse = False
+        if (
+            self.is_dsv41
+            and get_lora().enable_lora
+            and not get_lora().dsv41_lora_can_fuse_wqa_wkv
         ):
             fuse = False
         fp8: bool = (
@@ -1333,8 +1329,6 @@ class MqaAttentionBase(nn.Module):
     ) -> Optional[torch.Tensor]:
         """Rope table when the fp8 unified_kv decode (aiter FlyDSL) should also
         do the inverse RoPE and the wo_a mxfp8 quant; else None."""
-        if isinstance(self.wo_a, ColumnParallelLinearWithLoRA):
-            return None  # The adapter needs the BF16 row after inverse RoPE.
         mode = forward_batch.forward_mode
         if q_rope is None or not (mode.is_decode() or mode.is_target_verify()):
             return None
@@ -1405,12 +1399,10 @@ class MqaAttentionBase(nn.Module):
         self, q: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
-        if isinstance(self.wq_b, BaseLayerWithLoRA):
-            q = self.q_norm(q)
-            return q, q
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
-        method = self.wq_b.quant_method
+        # A LoRA wrapper needs the BF16 input and quantizes inside its base layer.
+        method = getattr(self.wq_b, "quant_method", None)
         if (
             _is_cuda
             and self.is_dsv41
@@ -3117,11 +3109,6 @@ class MQALayer(MqaAttentionBase):
         return self._project_wo_b(o, defer_all_reduce)
 
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
-        grouped_lora = isinstance(self.wo_a, ColumnParallelLinearWithLoRA)
-        # wo_a's grouped delta reads the post-RoPE input. wo_b's row-parallel
-        # delta reads the combined BF16 result before the base GEMM quantizes it.
-        wo_a_base = unwrap_lora_layer(self.wo_a)
-        wo_b_needs_bf16 = grouped_lora or isinstance(self.wo_b, BaseLayerWithLoRA)
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
@@ -3134,7 +3121,6 @@ class MQALayer(MqaAttentionBase):
             self.wo_a_fp8
             and _wo_a_fp8_mxscale_fused_invrope is not None
             and not _is_npu
-            and not grouped_lora
         ):
             # ROCm gfx950 fused path: inverse-RoPE + per-token-group mxfp8 quant
             # in one aiter kernel on the pre-view [T,H,Dh] output, then the a8w8
@@ -3152,20 +3138,22 @@ class MQALayer(MqaAttentionBase):
                 self.wo_a.weight_scale_inv.data,
             )
         else:
+            # Grouped wo_a reads the weight directly, bypassing the linear
+            # wrapper. Its adapter needs the inverse-rotated input and BF16 output.
+            wo_a_lora = getattr(self.wo_a, "lora_active", False)
             fuse_mxfp8_quant = (
-                self.use_flashinfer_mxfp8_wo_b
+                not wo_a_lora
+                and self.use_flashinfer_mxfp8_wo_b
                 and not get_forward().sp_active
-                and not wo_b_needs_bf16
             )
             fuse_rope_wo_a = (
-                self.use_fused_wo_a
-                and not grouped_lora
+                not wo_a_lora
+                and self.use_fused_wo_a
                 and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
             )
 
             fuse_rope_quant = (
                 self.use_fused_rope_quant
-                and not grouped_lora
                 and not is_in_breakable_cuda_graph()
                 and inv_rope is None
                 and o.shape[-1] == 512
@@ -3194,7 +3182,6 @@ class MQALayer(MqaAttentionBase):
                 )
 
             o = o.view(o.shape[0], self.n_local_groups, -1)
-            wo_a_input = o
 
             if fuse_rope_wo_a:
                 wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
@@ -3212,12 +3199,12 @@ class MQALayer(MqaAttentionBase):
                 )
                 o = npu_matmul_ops.transpose_quant_batchmatmul(
                     o,
-                    wo_a_base.weight,
+                    self.wo_a.weight,
                     dtype=torch.bfloat16,
                     bias=None,
                     group_sizes=(0, 0, 32),
                     x1_scale=o_scale.view(torch.float8_e8m0fnu),
-                    x2_scale=wo_a_base.weight_scale_inv.view(torch.float8_e8m0fnu),
+                    x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
                     perm_x1=(1, 0, 2),
                     perm_x2=(0, 1, 2),
                     perm_y=(1, 0, 2),
@@ -3229,8 +3216,8 @@ class MQALayer(MqaAttentionBase):
                 T, G, D = o.shape
                 o = _wo_a_fp8_mxscale(
                     o,
-                    wo_a_base.weight.view(G, self.o_lora_rank, D),
-                    wo_a_base.weight_scale_inv.data,
+                    self.wo_a.weight.view(G, self.o_lora_rank, D),
+                    self.wo_a.weight_scale_inv.data,
                 )
             elif self.wo_a_fp8:
                 T, G, D = o.shape
@@ -3260,12 +3247,12 @@ class MQALayer(MqaAttentionBase):
                 o = _fp8_wo_a_einsum(
                     o_fp8,
                     o_s,
-                    wo_a_base.weight.view(G, R, D),
-                    wo_a_base.weight_scale_inv.data,
+                    self.wo_a.weight.view(G, R, D),
+                    self.wo_a.weight_scale_inv.data,
                     recipe=recipe,
                 )
             else:
-                wo_a_weight = getattr(wo_a_base, "weight", None)
+                wo_a_weight = getattr(self.wo_a, "weight", None)
                 if wo_a_weight is not None:
                     if (
                         _NPU_BF16_WO_A_GEMM
@@ -3281,6 +3268,12 @@ class MQALayer(MqaAttentionBase):
                         wo_a = wo_a_weight.view(
                             self.n_local_groups, self.o_lora_rank, -1
                         )
+                        if wo_a_lora:
+                            from sglang.srt.lora.dense import mla_correction
+
+                            correction = mla_correction.prepare_grouped_correction(
+                                self.wo_a, o
+                            )
                         o = _apply_wo_a_bf16_matmul(
                             o,
                             wo_a,
@@ -3289,22 +3282,19 @@ class MQALayer(MqaAttentionBase):
                             is_prefill=forward_batch.forward_mode.is_extend_without_speculative(),
                             fast_path=self.is_dsv41,
                             fuse_mxfp8_quant=fuse_mxfp8_quant,
-                            fp8_grid=_is_hip
-                            and not wo_b_needs_bf16
-                            and _hip.wo_a_emits_fp8_grid(self),
+                            fp8_grid=_is_hip and _hip.wo_a_emits_fp8_grid(self),
                             emit_fp8=_is_hip
-                            and not wo_b_needs_bf16
                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
                         )
+                        if wo_a_lora:
+                            mla_correction.apply_correction(correction, o)
                 else:
                     o = _apply_gguf_grouped_wo_a(
                         o,
-                        wo_a_base.qweight,
-                        wo_a_base.qweight_type.weight_type,
+                        self.wo_a.qweight,
+                        self.wo_a.qweight_type.weight_type,
                         self.o_lora_rank,
                     )
-            if grouped_lora:
-                o = self.wo_a.apply_grouped_lora(o, wo_a_input)
 
         return o
 
@@ -3318,7 +3308,7 @@ class MQALayer(MqaAttentionBase):
                 or (
                     self.attn_tp_size == get_parallel().tp_size
                     and self.wo_b.reduce_results
-                    and not unwrap_lora_layer(self.wo_b).use_decode_attn_tp
+                    and not self.wo_b.use_decode_attn_tp
                 )
             )
             and not should_skip_mlp_all_reduce()
@@ -4064,6 +4054,7 @@ class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level defaults for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
+    lora_bounded_replay = False
     engram_kv_stream = None
 
     def __init__(
@@ -4232,7 +4223,12 @@ class DeepseekV4Model(nn.Module):
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
         )
-        self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        # The standalone tail graph has no replay buffer for adapter slots.
+        self.lora_bounded_replay = (
+            self.late_layer_start is not None and get_lora().enable_lora
+        )
+        if not self.lora_bounded_replay:
+            self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4356,6 +4352,8 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        *,
+        lora_scope: Optional[ExitStack] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
@@ -4517,6 +4515,16 @@ class DeepseekV4Model(nn.Module):
                         return residual, pre, tail
                 else:
                     saved_full = attn_backend.enter_late_layer_tail(forward_batch)
+                if lora_scope is not None:
+                    # Keep source KV on the full mapping. Graph padding gathers
+                    # row zero but scatters past the current bucket.
+                    padding_mask = None
+                    if tail.scatter_indices is not None:
+                        padding_mask = tail.scatter_indices >= input_ids.shape[0]
+                    backend = attn_backend.model_runner.lora_manager.lora_backend
+                    lora_scope.enter_context(
+                        backend.use_token_rows(tail.rows, padding_mask=padding_mask)
+                    )
                 state = state.take_rows(tail.rows)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4906,15 +4914,23 @@ class DeepseekV4Model(nn.Module):
             # layer loop can free it once the first residual replaces it.
             layer_input = [hidden_states]
             del hidden_states
-            hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
-                positions,
-                layer_input.pop(),
-                forward_batch,
-                input_ids,
-                input_ids_global,
-                capture_dspark,
-                dspark_aux_hidden_states,
-            )
+            # Restore the original adapter rows before logits, also on errors.
+            with (
+                ExitStack()
+                if self.lora_bounded_replay
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                else nullcontext()
+            ) as lora_scope:
+                hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
+                    positions,
+                    layer_input.pop(),
+                    forward_batch,
+                    input_ids,
+                    input_ids_global,
+                    capture_dspark,
+                    dspark_aux_hidden_states,
+                    lora_scope=lora_scope,
+                )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
             # disabled here (each layer self-contained), so no trailing hc_post.
@@ -5067,39 +5083,6 @@ class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
-    grouped_lora_modules = frozenset({"wo_a"})
-    _lora_module_pattern = re.compile(
-        r"model\.layers\.\d+\.(?:self_attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b)"
-        r"|mlp\.shared_experts\.(?:gate_up_proj|down_proj))"
-    )
-
-    def should_apply_lora(self, module_name: str) -> bool:
-        # The indexer, compressor and Engram reuse wq_b and wkv leaf names.
-        return self._lora_module_pattern.fullmatch(module_name) is not None
-
-    @staticmethod
-    def get_lora_target_module_name(name: str) -> str:
-        parent, _, leaf = name.rpartition(".")
-        if parent.rsplit(".", 1)[-1] == "shared_experts":
-            return {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}.get(
-                leaf, name
-            )
-        return name
-
-    def get_hidden_dim(self, module_name: str, layer_idx: int) -> Tuple[int, int]:
-        config = self.config
-        head_width = config.num_attention_heads * config.head_dim
-        output_width = config.o_groups * config.o_lora_rank
-        shared_width = config.moe_intermediate_size * config.n_shared_experts
-        return {
-            "wq_a": (config.hidden_size, config.q_lora_rank),
-            "wq_b": (config.q_lora_rank, head_width),
-            "wkv": (config.hidden_size, config.head_dim),
-            "wo_a": (head_width // config.o_groups, output_width),
-            "wo_b": (output_width, config.hidden_size),
-            "gate_up_proj": (config.hidden_size, 2 * shared_width),
-            "down_proj": (shared_width, config.hidden_size),
-        }[module_name]
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:

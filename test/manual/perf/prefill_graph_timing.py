@@ -1,19 +1,22 @@
 """Per-pass budget of the breakable prefill CUDA graph on a live server.
 
-Start the server with SGLANG_LOG_PREFILL_GRAPH_TIMING=1 and no other traffic.
-Run ``send`` on the server's machine, then ``report`` on the server log:
+Start the server with SGLANG_LOG_PREFILL_GRAPH_TIMING=1 and no other traffic. Run
+``send`` anywhere that reaches it, export its log, then run ``report``:
 
     curl -sSfL -o prompts.mdx $PROMPT_URL
-    python3 prefill_graph_timing.py send --text prompts.mdx --out requests.jsonl
-    python3 prefill_graph_timing.py report --log server.log --requests requests.jsonl
+    API_KEY=... python3 prefill_graph_timing.py send --base-url https://HOST \\
+        --model NAME --text prompts.mdx --out requests.jsonl
+    python3 prefill_graph_timing.py report --log export.txt --requests requests.jsonl
 
-Standard library only. ``send`` needs the server's machine because requests are
-matched to passes by CLOCK_MONOTONIC.
+Standard library only, except ``--tokenizer`` for a host that does not route
+/v1/tokenize: it needs ``tokenizers`` and the model's tokenizer.json. The log holds no request ids, so ``report`` recognizes a
+request by its order and by the bucket sizes of the marker prompts sent before it.
 """
 
 import argparse
 import hashlib
 import json
+import os
 import statistics
 import time
 import urllib.request
@@ -38,69 +41,104 @@ CASES = (
     ("cached-32k", 32768, 32768 - 768),
 )
 WARMUP = 3
+# Two marker prompts precede each case: one bucket names the case, one the round.
+# Both are graph buckets, so they are not padded, and shorter than any case.
+CASE_MARKERS = tuple(48 + 16 * i for i in range(len(CASES)))
+ROUND_MARKERS = tuple(144 + 16 * i for i in range(8))
 # Each prompt starts at its own offset, so no two share a cached prefix.
 OFFSET_STEP = 37
 MARKS = "Prefill graph marks: "
+# Ranks log the same pass this close together; requests are further apart.
+SAME_PASS_SECONDS = 0.1
 
 
-def post(base_url: str, path: str, body: dict) -> dict:
-    request = urllib.request.Request(
-        base_url + path,
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(request, timeout=300) as response:
-        return json.load(response)
+class Client:
+    """One request at a time; every prompt is a fresh window of the text."""
 
+    def __init__(self, args) -> None:
+        self._base_url = args.base_url.rstrip("/")
+        self._model = args.model
+        self._gap = args.gap
+        self._offset = 0
+        with open(args.text, "rb") as file:
+            text = file.read()
+        if hashlib.sha256(text).hexdigest() != PROMPT_SHA256:
+            raise SystemExit("the prompt text differs from the pinned file")
+        if args.tokenizer:
+            from tokenizers import Tokenizer
 
-def generate(base_url: str, input_ids: list) -> dict:
-    start = time.monotonic()
-    reply = post(
-        base_url,
-        "/generate",
-        {
-            "input_ids": input_ids,
-            "sampling_params": {
+            tokenizer = Tokenizer.from_file(args.tokenizer)
+            self._tokens = tokenizer.encode(text.decode(), add_special_tokens=False).ids
+        else:
+            self._tokens = self._post(
+                "/v1/tokenize",
+                {
+                    "model": self._model,
+                    "prompt": text.decode(),
+                    "add_special_tokens": False,
+                },
+            )["tokens"]
+
+    def _post(self, path: str, body: dict) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if os.environ.get("API_KEY"):
+            headers["Authorization"] = "Bearer " + os.environ["API_KEY"]
+        request = urllib.request.Request(
+            self._base_url + path, data=json.dumps(body).encode(), headers=headers
+        )
+        with urllib.request.urlopen(request, timeout=300) as response:
+            return json.load(response)
+
+    def window(self, length: int) -> list:
+        prompt = self._tokens[self._offset : self._offset + length]
+        assert len(prompt) == length, "prompt text is too short"
+        self._offset += OFFSET_STEP
+        return prompt
+
+    def generate(self, prompt: list) -> tuple:
+        """Milliseconds to the reply and cached tokens, None if not reported."""
+        start = time.monotonic()
+        usage = self._post(
+            "/v1/completions",
+            {
+                "model": self._model,
+                "prompt": prompt,
+                "max_tokens": 1,
                 "temperature": 0,
-                "max_new_tokens": 1,
-                "ignore_eos": True,
             },
-        },
-    )
-    end = time.monotonic()
-    return {"start": start, "end": end, "cached": reply["meta_info"]["cached_tokens"]}
+        )["usage"]
+        latency = (time.monotonic() - start) * 1e3
+        time.sleep(self._gap)
+        details = usage.get("prompt_tokens_details") or {}
+        return latency, details.get("cached_tokens")
 
 
 def send(args) -> None:
-    with open(args.text, "rb") as file:
-        text = file.read()
-    if hashlib.sha256(text).hexdigest() != PROMPT_SHA256:
-        raise SystemExit("the prompt text differs from the pinned file")
-    tokens = post(
-        args.base_url,
-        "/tokenize",
-        {"prompt": text.decode(), "add_special_tokens": False},
-    )["tokens"]
-    offset = 0
+    client = Client(args)
     with open(args.out, "w") as out:
         # Interleaved, so a slow drift of the machine reaches every case alike.
-        for repeat in range(WARMUP + args.repeats):
-            for name, length, prefix in CASES:
-                prompt = tokens[offset : offset + length]
-                assert len(prompt) == length, "prompt text is too short"
-                offset += OFFSET_STEP
+        for number in range(WARMUP + args.repeats):
+            for (name, length, prefix), marker in zip(CASES, CASE_MARKERS):
+                markers = [marker, ROUND_MARKERS[number % len(ROUND_MARKERS)]]
+                for size in markers:
+                    client.generate(client.window(size))
+                prompt = client.window(length)
                 if prefix:
-                    generate(args.base_url, prompt[:prefix])
-                    time.sleep(args.gap)
-                row = generate(args.base_url, prompt)
-                row.update(case=name, length=length, warmup=repeat < WARMUP)
+                    client.generate(prompt[:prefix])
+                latency, cached = client.generate(prompt)
+                row = {
+                    "case": name,
+                    "warmup": number < WARMUP,
+                    "markers": markers,
+                    # Least tokens each pass after the markers computes.
+                    "fresh": [prefix, length - prefix] if prefix else [length],
+                    "latency_ms": latency,
+                    "cached": cached,
+                }
                 out.write(json.dumps(row) + "\n")
-                time.sleep(args.gap)
         # A pass is logged once a later one starts.
         for _ in range(2):
-            generate(args.base_url, tokens[offset : offset + 64])
-            offset += OFFSET_STEP
-            time.sleep(args.gap)
+            client.generate(client.window(CASE_MARKERS[0]))
 
 
 def intervals(timed: dict) -> list:
@@ -152,16 +190,99 @@ def rank_waits(ranks: dict) -> tuple:
     return waits, statistics.median(spreads)
 
 
+def logged_marks(value):
+    """Every marks object in a log export: plain lines, or JSON or JSON lines of any
+    shape (Loki API, logcli, Grafana, container logs), however deeply nested."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            yield from logged_marks(item)
+    elif isinstance(value, str) and MARKS in value:
+        try:
+            nested = json.loads(value)
+        except ValueError:
+            # Marks hold no quotes or empty strings of their own, so a wrapper's
+            # escaping (JSON inside a text line, or CSV) can be undone blindly.
+            plain = value.replace('\\"', '"').replace('""', '"')
+            for part in plain.split(MARKS)[1:]:
+                try:
+                    yield json.JSONDecoder().raw_decode(part)[0]
+                except ValueError:
+                    print("skipped a truncated marks line")
+        else:
+            yield from logged_marks(nested)
+
+
 def read_passes(path: str) -> list:
-    passes = []
+    """{rank: marks} per pass, oldest first whatever order the export has."""
     with open(path, errors="replace") as file:
-        for line in file:
-            if MARKS in line:
-                passes.append(json.loads(line.split(MARKS, 1)[1]))
-    return passes
+        text = file.read()
+    try:
+        logged = list(logged_marks(json.loads(text)))
+    except ValueError:
+        logged = [marks for line in text.splitlines() for marks in logged_marks(line)]
+    # Overlapping exports repeat lines.
+    unique = {(marks["rank"], marks["start"]): marks for marks in logged}
+    passes = []
+    for marks in sorted(unique.values(), key=lambda marks: marks["start"]):
+        if (
+            not passes
+            or marks["rank"] in passes[-1]
+            or marks["start"] - min(m["start"] for m in passes[-1].values())
+            > SAME_PASS_SECONDS
+        ):
+            passes.append({})
+        passes[-1][marks["rank"]] = marks
+    # Smaller passes are health probes.
+    return [p for p in passes if bucket_of(p) >= CASE_MARKERS[0]]
 
 
-def summarize(ranks: dict, request: dict) -> dict:
+def bucket_of(timed_pass: dict) -> int:
+    return next(iter(timed_pass.values()))["bucket"]
+
+
+def fits(bucket: int, fresh: int) -> bool:
+    """Whether a pass over ``fresh`` tokens, or up to a page more after a cache hit
+    rounded down, uses this bucket. Buckets are at most 512 apart."""
+    return fresh <= bucket <= (1024 if fresh <= 1024 else fresh + 512)
+
+
+def match_passes(passes: list, requests: list, ceiling: int) -> list:
+    """The pass of each request, or None where it ran eagerly or the log does not
+    show exactly its markers and passes, on every rank, up to the next marker."""
+    buckets = [bucket_of(timed) for timed in passes]
+    ranks = max(map(len, passes), default=0)
+    # Markers repeat after 8 rounds of at least 3 passes per case; a match half
+    # that far ahead belongs to a later round.
+    window = len(ROUND_MARKERS) * len(CASES) * 3 // 2
+    matched = []
+    position = 0
+    for request in requests:
+        markers = request["markers"]
+        found = None
+        for start in range(position, min(position + window, len(buckets))):
+            body = start + len(markers)
+            if buckets[start:body] != markers:
+                continue
+            end = body
+            while end < len(buckets) and buckets[end] not in CASE_MARKERS:
+                end += 1
+            graphed = [size for size in request["fresh"] if size <= ceiling]
+            if (
+                request["fresh"][-1] <= ceiling
+                and end - body == len(graphed)
+                and all(map(fits, buckets[body:end], graphed))
+                and len(passes[end - 1]) == ranks
+            ):
+                found = passes[end - 1]
+            position = body
+            break
+        matched.append(found)
+    return matched
+
+
+def summarize(ranks: dict) -> dict:
     """One request's pass: totals per interval name and overall, for rank 0."""
     rows = {rank: intervals(timed) for rank, timed in ranks.items()}
     waits, spread = rank_waits(rows)
@@ -181,9 +302,7 @@ def summarize(ranks: dict, request: dict) -> dict:
         "names": dict(names),
         "positions": by_position,
         "outside": {
-            "send to pass start": (timed["start"] - request["start"]) * 1e3,
-            "pass (device end)": (end - timed["start"]) * 1e3,
-            "pass end to reply": (request["end"] - end) * 1e3,
+            "pass start to device end": (end - timed["start"]) * 1e3,
             "timer record() cost": timed["record_ms"],
             "rank spread at segment ends": spread,
         },
@@ -242,33 +361,26 @@ def print_fixed_cost(passes: list) -> None:
 
 
 def report(args) -> None:
-    passes = read_passes(args.log)
     with open(args.requests) as file:
         requests = [json.loads(line) for line in file]
+    matched = match_passes(read_passes(args.log), requests, args.ceiling)
     cases = defaultdict(list)
-    for request in requests:
+    for request, timed_pass in zip(requests, matched):
         if not request["warmup"]:
-            cases[request["case"]].append(request)
+            cases[request["case"]].append((request, timed_pass))
     fit_results = []
     for name, rows in cases.items():
-        results = []
-        for request in rows:
-            ranks = {
-                timed["rank"]: timed
-                for timed in passes
-                if request["start"] <= timed["start"] <= request["end"]
-            }
-            if ranks:
-                results.append(summarize(ranks, request))
-        total = median([(r["end"] - r["start"]) * 1e3 for r in rows])
-        cached = sorted({row["cached"] for row in rows})
+        results = [summarize(timed_pass) for _, timed_pass in rows if timed_pass]
+        latency = median([request["latency_ms"] for request, _ in rows])
+        cached = sorted({str(request["cached"]) for request, _ in rows})
         buckets = sorted({result["bucket"] for result in results})
         print(
-            f"\n== {name}: {len(rows)} requests, {total} ms to first token, cached "
-            f"tokens {cached}, graph passes {len(results)}, buckets {buckets}"
+            f"\n== {name}: matched {len(results)} of {len(rows)} requests, cached "
+            f"tokens {', '.join(cached)}, buckets {buckets}, {latency} ms to the "
+            "reply including the network"
         )
         if not results:
-            print("no graph pass: above the graph ceiling this prompt runs eagerly")
+            print("no graph pass: eager above the ceiling, or missing from the log")
             continue
         print_case(name, results, args.detail)
         if name.startswith("cold"):
@@ -280,15 +392,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     sender = commands.add_parser("send")
-    sender.add_argument("--base-url", default="http://127.0.0.1:30000")
+    sender.add_argument("--base-url", required=True)
+    sender.add_argument("--model", default="default")
     sender.add_argument("--text", required=True)
+    sender.add_argument("--tokenizer")
     sender.add_argument("--out", required=True)
     sender.add_argument("--repeats", type=int, default=20)
-    sender.add_argument("--gap", type=float, default=0.3)
+    sender.add_argument("--gap", type=float, default=0.2)
     sender.set_defaults(run=send)
     reporter = commands.add_parser("report")
     reporter.add_argument("--log", required=True)
     reporter.add_argument("--requests", required=True)
+    reporter.add_argument("--ceiling", type=int, default=32768)
     reporter.add_argument("--detail", action="store_true")
     reporter.set_defaults(run=report)
     args = parser.parse_args()

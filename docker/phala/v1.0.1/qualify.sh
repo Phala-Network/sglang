@@ -196,6 +196,9 @@ ds_tests=(
     mem_cache/test_hybrid_pool_assembler.py::TestMambaSwaStackMatchesOtherStacks
     layers/test_engram_checkpoint_mapping.py
     layers/test_dsv41_prefill_graph_bucket_memory.py
+    layers/test_dsv41_prefill_candidate_build.py
+    layers/test_dsv41_prefill_graph_attention.py
+    layers/test_dsv41_prefill_combined_reuse.py
     model_executor/test_segment_timer.py
     model_executor/runner/test_decode_cuda_graph_runner.py::TestSkipPrefilledInputs
     spec/test_dspark_prefill_placement.py

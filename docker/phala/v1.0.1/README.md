@@ -15,7 +15,9 @@ All profiles pass --boundary-reduction rs+rsv for the target and draft.
 The fallback uses `ds-fallback.env` and
 `--cuda-graph-backend-prefill disabled --lora-backend triton`.
 Set `SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS`,
-`SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING` and
+`SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING`,
+`SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES`,
+`SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD` and
 `SGLANG_ENABLE_FP8_SMALL_M_W8A16` to 1 in optimized profiles and 0 in all-off. Omitting flags permits automatic dual graphs and enables both SM103 switches and
 asynchronous DSPARK readback by default. Keep the explicit zeroes for rollback.
 All profiles keep rank consensus enabled, including eager recovery.
@@ -95,6 +97,10 @@ Before expanding DeepSeek traffic, record the following for this digest.
   `SGLANG_ENABLE_FP8_SMALL_M_W8A16`, `SGLANG_ENABLE_SM103_MHC_MIX` and `SGLANG_OPT_USE_EARLY_PDL_MHC_POST` toggled
   independently. Review changes before rollout. SM103 mix drops the low BF16
   term. The post kernel assumes the residual was ready before the dependency wait.
+- Compare greedy token logprobs on graph prefills with
+  `SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES` and
+  `SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD` at 0 and 1. Neither may change
+  any value beyond what repeats with the same setting do.
 - Repeat greedy runs at batch sizes 1, 16 and 64. Require identical generated
   token sequences on repeats at each size. Record DSPARK acceptance length and
   compare with fallback. Investigate any regression before continuing.
@@ -109,20 +115,26 @@ One diagnostic server start separates launch cost, GPU idle time and rank waits 
 the breakable prefill graph. Use it on an isolated canary with no other traffic.
 
 1. Add `SGLANG_LOG_PREFILL_GRAPH_TIMING=1` to the fast-32k profile. At ceiling 8192
-   a 32768-token prompt runs eagerly and logs no pass. Repeat on normal-8k only for
-   the other cases. Keep request logging off.
-2. Inside the engine container, fetch the public prompt text named by `PROMPT_URL`
-   in `test/manual/perf/prefill_graph_timing.py` and run `send`, which checks its
-   SHA-256. It sends token windows of 1024, 8192 and 32768 tokens, cold and with a
-   cached prefix that leaves 512 or 768 fresh tokens, one at a time with one output
-   token. Three warmup rounds are dropped and 20 measured, interleaved.
-3. Collect the server log of every rank and `requests.jsonl`, then run `report`.
+   a 32768-token prompt runs eagerly and logs no pass. For another ceiling, pass
+   `--ceiling` to `report`. Keep request logging off.
+2. From any machine, fetch the public prompt text named by `PROMPT_URL` in
+   `test/manual/perf/prefill_graph_timing.py` and run `send` against the HTTPS
+   endpoint. It checks the text's SHA-256 and sends token windows of 1024, 8192 and
+   32768 tokens, cold and with a cached prefix that leaves 512 or 768 fresh tokens.
+   Requests run one at a time with one output token. Three warmup rounds are dropped
+   and 20 measured, interleaved.
+3. Export the `Prefill graph marks:` lines of both ranks for exactly that run as
+   text, CSV or JSON, in any order, and run `report` on them with `requests.jsonl`.
    `--detail` lists each segment and break. Cold cases must show 0 cached tokens.
-4. Restart with the variable unset and run `send` again. The difference in time to
-   first token is the overhead of the timing.
+
+The log lines carry no request ids. Two short marker prompts before each case have
+bucket sizes that name the case and the round, and `report` uses a pass only where it
+follows its markers directly. Other traffic or lost lines reduce the matched count
+instead of shifting the results. Passes below 48 tokens are ignored as health probes.
 
 Unset the variable for speed comparisons. It adds one timed device event per segment
-and break, only to graph passes, so it biases a comparison with eager prefill.
+and break, only to graph passes, so it biases a comparison with eager prefill. The
+report shows the host cost of these events; their device cost is not measured.
 
 - Launch cost: host time of a segment that found the device idle. The confidential
   computing share needs the same run on a machine with it off.
@@ -132,5 +144,40 @@ and break, only to graph passes, so it biases a comparison with eager prefill.
   ends between ranks bounds its error.
 
 The timing does not see eager passes, decode, work before the pass starts or after
-it ends, which kernel inside a segment or break is slow, or link time that both
-ranks spend equally in an all-reduce.
+it ends (use the server's queue and time to first token metrics for the run), which
+kernel inside a segment or break is slow, or link time that both ranks spend equally
+in an all-reduce.
+
+## Prefill graph work that is off until checked on B300
+
+`SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS=1024` runs attention inside the
+graph for buckets up to 1024 tokens, with the paged FlashMLA kernel that decode uses.
+The kernel, its split-KV plan and the padding rows differ from the sparse prefill
+kernel, so results can differ in the last bits. Before setting it in a profile:
+
+- Compare greedy tokens and first-token logprobs with the switch at 0 and 1024, for
+  fresh lengths 1, 17, 500, 1000 and 1024, cold and on 8K and 200K cached prefixes,
+  base and unc. Judge differences against the same comparison of graph and eager
+  prefill with the switch at 0. A short accuracy eval must not drop.
+- Send a long prompt, then a short one in the same bucket, then repeat the short one
+  alone. Its logprobs must be identical both times.
+- Repeat at batch sizes 1, 16 and 64, and with bounded replay on, where only the
+  layers before the tail are captured.
+- Check that startup passes the memory guard at ceilings 8192 and 32768 and compare
+  the logged peak growth.
+- Compare the prefill graph timing. `deepseek_v4_attention_with_output` must be gone
+  from the breaks of buckets up to 1024 tokens, and the pass must be faster.
+
+`SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS=1` runs the compressor and candidate
+indexer projections inside the graph over all bucket rows. GEMMs pick their algorithm
+by row count, so the projections can round differently from the eager ones, and the
+compressed KV and index keys they produce stay in the prefix cache. Before setting it:
+
+- Repeat the first two checks above with this switch alone, at lengths up to the
+  ceiling, and include LoRA and base requests in one batch.
+- Prefill a prompt whole, then again in chunks that end in different buckets. Compare
+  greedy tokens of a follow-up turn on each cached prefix, with the switch off and on.
+- Check the startup memory guard at 8192 and 32768: the graph pool may grow by up to
+  16 KiB per token of the ceiling, 512 MiB at 32768.
+- `_low_ratio_source_projections` must be gone from the timing report's breaks,
+  except in the late-layer tail with bounded replay on.

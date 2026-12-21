@@ -34,7 +34,7 @@ compressed branch becomes a no-op) and any ``compress_ratio >= 1``.
 
 import os
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 
@@ -126,6 +126,23 @@ class SparsePrefillKVBuffer:
         return self._buffer[:num_tokens]
 
 
+def low_ratio_index_sources(
+    compression_ratios: Sequence[int], index_source_layer_ids: Sequence[int]
+) -> Dict[int, int]:
+    """{layer: the layer whose indexer wrote the top-k it reads}, for ratio 1/2
+    layers. A ratio's layers read the nearest preceding index source of that ratio."""
+    sources = {}
+    latest: Dict[int, int] = {}
+    for layer_id, ratio in enumerate(compression_ratios):
+        if ratio not in (1, 2):
+            continue
+        if layer_id in index_source_layer_ids:
+            latest[ratio] = layer_id
+        if ratio in latest:
+            sources[layer_id] = latest[ratio]
+    return sources
+
+
 @dataclass
 class CompressedGather:
     """Positional layout of one compressed cache inside the workspace."""
@@ -147,9 +164,8 @@ class SparsePrefillChunkCache:
     """Cache prefill-chunk metadata shared across layers.
 
     Gather layouts depend on request/token mappings and compressed page tables.
-    Shared-source dequantization keys live only for this forward; per-layer
-    top-k combinations are recomputed into reused
-    buffers.
+    Shared-source dequantization keys live only for this forward; top-k
+    combinations are recomputed into reused buffers when the top-k changes.
     """
 
     # Geometry computed once per chunk.
@@ -188,6 +204,8 @@ class SparsePrefillChunkCache:
     # Per-layer scratch only: combine overwrites all entries before attention.
     # c0/c128 are cached across layers and must retain separate storage.
     low_ratio_combined: dict = field(default_factory=dict)
+    # Index-source layer whose top-k low_ratio_combined holds; None if unknown.
+    low_ratio_combined_source: Optional[int] = None
     swa_indices: Optional[torch.Tensor] = None
     swa_lengths: Optional[torch.Tensor] = None
     # Host lengths avoid a device synchronization when sizing ragged gathers.
@@ -302,11 +320,14 @@ class SparsePrefillChunkCache:
         compress_ratio: int,
         core_attn_metadata,
         c_page_size: int,
+        *,
+        layer_id: Optional[int] = None,
+        index_source: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(flat_token_ids, combined_indices, combined_lens)`` for one compressed
         layer. c128 gathers every block and combines once per chunk; a top-k ratio
-        gathers from the page table once and combines per layer from the indexer's
-        raw top-k."""
+        gathers from the page table once and combines from the indexer's raw top-k,
+        again in every layer unless ``index_source`` names the layer that wrote it."""
         if compress_ratio == 128:
             page_indices = core_attn_metadata.sparse_page_indices(128)
             assert page_indices is not None
@@ -320,9 +341,19 @@ class SparsePrefillChunkCache:
         gather = self.ensure_compressed(
             compress_ratio, core_attn_metadata.page_table, c_page_size
         )
+        # A captured indexer rewrites raw_indices unseen by the host, so validity
+        # follows from the layer; the source itself has always just written them.
+        if (
+            index_source is not None
+            and layer_id != index_source
+            and self.low_ratio_combined_source == index_source
+        ):
+            return gather.flat_token_ids, gather.combined_indices, gather.combined_lens
         combined_indices, combined_lens = self.combine_compressed(
             compress_ratio, raw_indices[: self.num_qo_tokens]
         )
+        if compress_ratio in (1, 2):
+            self.low_ratio_combined_source = index_source
         return gather.flat_token_ids, combined_indices, combined_lens
 
     def ensure_c128(self, c128_page_indices: torch.Tensor) -> CompressedGather:

@@ -543,6 +543,8 @@ def _prefill_memory_bytes(
     page_size: int,
     attn_tp: int,
     c4_budget: int,
+    graph_attention_rows: int = 0,
+    graph_projections: bool = False,
 ) -> tuple[int, int]:
     """Shared capture allocations and transient replay headroom per CUDA rank."""
     from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_row_bytes
@@ -572,6 +574,16 @@ def _prefill_memory_bytes(
     padded_heads = 64 if local_heads <= 64 else config.num_attention_heads
     if attn_tp > 1 and padded_heads != local_heads:
         shared += rows * padded_heads * config.head_dim * 2
+    if graph_attention_rows:
+        # Padding flags, SWA indices and lengths, then one layer's BF16 output and
+        # FP32 LSE; the graph pool reuses the latter two from layer to layer.
+        attention_rows = min(rows, graph_attention_rows)
+        shared += rows + attention_rows * (config.sliding_window + 1) * 4
+        shared += attention_rows * padded_heads * (config.head_dim * 2 + 4)
+    if graph_projections:
+        # Padding flags, then one layer's queries before and after RoPE; the graph
+        # pool reuses those from layer to layer.
+        shared += rows + 2 * rows * config.index_n_heads * config.index_head_dim * 2
     for ratio in low:
         qw = config.index_n_heads * (config.index_head_dim + 1) * 2
         kv = config.head_dim * (2 if ratio == 1 else 8)
@@ -872,6 +884,8 @@ def capture_prefill_graph(
             c4_budget=mqa_logits_static_budget_bytes(device_index=model_runner.gpu_id)
             if 4 in ratios
             else 0,
+            graph_attention_rows=envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS.get(),
+            graph_projections=envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS.get(),
         )
         _check_prefill_memory("before capture", before_mem, shared + replay_reserve)
         torch.cuda.reset_peak_memory_stats(model_runner.gpu_id)

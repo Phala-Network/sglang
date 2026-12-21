@@ -203,7 +203,7 @@ with (
         assert cfg.context_length == 1048576
         assert set(text.compress_ratios) == {0, 1, 2}
 
-        def budget(ratios, rows):
+        def budget(ratios, rows, **kwargs):
             return _prefill_memory_bytes(
                 text,
                 ratios,
@@ -213,8 +213,16 @@ with (
                 page_size=cfg.page_size,
                 attn_tp=cfg.tp_size,
                 c4_budget=14 << 30,
+                **kwargs,
             )
 
+        assert budget(text.compress_ratios, ceiling, graph_attention_rows=1024)[
+            0
+        ] < budget(text.compress_ratios, ceiling)[0] + (80 << 20)
+        assert (
+            budget(text.compress_ratios, ceiling, graph_projections=True)[0]
+            <= budget(text.compress_ratios, ceiling)[0] + ceiling * (16 << 10) + ceiling
+        )
         shared, reserve = budget(text.compress_ratios, ceiling)
         assert shared > ceiling * 64 * 512 * 2 and reserve >= 2 << 30
         _check_prefill_memory("before capture", 14, shared + reserve)
@@ -272,6 +280,8 @@ with (
         (envs.SGLANG_ENABLE_SM103_MHC_MIX, optimized),
         (envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS, optimized),
         (envs.SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING, optimized),
+        (envs.SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD, optimized),
+        (envs.SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES, optimized),
         (envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST, optimized),
         (envs.SGLANG_ENABLE_LORA_DUAL_GRAPH, lora_v2),
         (
@@ -282,6 +292,9 @@ with (
         (envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION, False),
     ):
         assert switch.is_set() and switch.get() == expected
+    # Off until the GPU checks in README.md pass.
+    assert not envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS.get()
+    assert not envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS.get()
     assert envs.SGLANG_ENGRAM_DROP_PAGE_CACHE.get() == (
         "auto" if optimized else "always"
     )

@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
     sparse_logits,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 from sglang.srt.utils.device import async_h2d
 
@@ -128,8 +129,13 @@ class SparseTableBackend:
         self._retired_cached_row_ids: list = []
         # per layer, newest first; graphs captured on older ones keep reading them
         self._graph_tables: dict = {}
+        self._single_graph_build = (
+            envs.SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD.get()
+        )
 
-    def publish_prefill(self, inputs: PrefillInputs):
+    def publish_prefill(
+        self, inputs: PrefillInputs, *, padded_rows: Optional[int] = None
+    ):
         inputs.reset_outputs()
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
@@ -153,6 +159,7 @@ class SparseTableBackend:
             out_positions=inputs.out_raw_indices[: data.num_rows],
             selector=self.selector,
             row_shard=inputs.row_shard,
+            padded_rows=padded_rows,
         )
         data.write_page_indices(inputs)
         return table
@@ -247,13 +254,12 @@ class SparseTableBackend:
         """Writes the candidate source's table into ``table``, padded to ``num_rows``
         rows by repeating the last live row; allocates new buffers for the layer when
         ``table`` is None."""
-        published = self.publish_prefill(inputs)
-        assert published is not None, "candidate source published no sparse table"
-        live = published.blocks.shape[0]
-        rows = torch.arange(num_rows, device=published.blocks.device).clamp_max(
-            live - 1
+        out = self.publish_prefill(
+            inputs, padded_rows=num_rows if self._single_graph_build else None
         )
-        out = published.gather_rows(rows)
+        assert out is not None, "candidate source published no sparse table"
+        if not self._single_graph_build:
+            out = out.gather_rows(_padded_row_indices(out.blocks, num_rows))
         fields = (out.blocks, out.schedule, out.phys_blocks, out.valid_lens)
         if table is None:
             table = tuple(torch.empty_like(t) for t in fields)
@@ -479,6 +485,11 @@ def _build_prefill_table(
     )
 
 
+def _padded_row_indices(rows: torch.Tensor, num_rows: int) -> torch.Tensor:
+    """Indices that pad ``rows`` to ``num_rows`` by repeating the last one."""
+    return torch.arange(num_rows, device=rows.device).clamp_max(rows.shape[0] - 1)
+
+
 def _row_pair_ids(rows_per_request: List[int], *, device: torch.device) -> torch.Tensor:
     """[rows] int32: one id per consecutive row pair of a request, never across two.
     DeepGEMM's schedule walks back over equal ids to a row's request start once per
@@ -536,12 +547,14 @@ def publish_prefill_table(
     out_positions: torch.Tensor,
     selector: TopKSelector,
     row_shard: Optional[RowShard] = None,
+    padded_rows: Optional[int] = None,
 ) -> _SparsePrefillTable:
     """The source's own top-k into ``out_positions`` (request-local compressed
     positions) and the chunk's table, from one pass over its dense scores;
     ``index_page_table`` is at ``index_page_size`` slots. With ``row_shard`` the
     scores are this rank's share and the selections are all-gathered; the table
-    is then built over every row, because its schedule cannot be sliced."""
+    is then built over every row, because its schedule cannot be sliced.
+    ``padded_rows`` pads the table, not the scores, by repeating the last row."""
     rows = data.num_rows
     device = data.q_fp4.device
     nblocks, valid_lens = candidate_row_lens(data.compress_lens, topk_blocks)
@@ -570,13 +583,23 @@ def publish_prefill_table(
         )
         out_positions.copy_(row_shard.gather(local_positions, rows))
         blocks = row_shard.gather(local_blocks, rows).contiguous()
+    compress_lens = data.compress_lens
+    request_ids = _row_pair_ids(data.rows_per_request, device=device)
+    rows_per_request = data.rows_per_request
+    if padded_rows is not None and padded_rows != rows:
+        padded = _padded_row_indices(blocks, padded_rows)
+        blocks, compress_lens, index_page_table, request_ids, valid_lens = (
+            t[padded].contiguous()
+            for t in (blocks, compress_lens, index_page_table, request_ids, valid_lens)
+        )
+        rows_per_request = None
     return _build_prefill_table(
         blocks=blocks,
-        compress_lens=data.compress_lens,
+        compress_lens=compress_lens,
         page_table=index_page_table,
         page_size=index_page_size,
-        request_ids=_row_pair_ids(data.rows_per_request, device=device),
-        rows_per_request=data.rows_per_request,
+        request_ids=request_ids,
+        rows_per_request=rows_per_request,
         q_dtype=data.q_fp4.dtype,
         valid_lens=valid_lens,
     )

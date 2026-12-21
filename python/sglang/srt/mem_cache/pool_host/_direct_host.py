@@ -1,7 +1,11 @@
 """Stream-ordered host work for fragmented layer-first CUDA transfers."""
 
-import logging
-from functools import cache
+import hashlib
+import importlib.util
+import os
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 
@@ -77,29 +81,71 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 """
 
 
-@cache
+def _build_name(source, torch_version, cuda_version):
+    inputs = (source, torch_version, cuda_version, sys.implementation.cache_tag)
+    digest = hashlib.sha256(repr(inputs).encode()).hexdigest()
+    return f"hicache_direct_{digest}"
+
+
+def _receipt(name, data):
+    return hashlib.sha256(name.encode() + data).digest()
+
+
+def _load_verified(name, cache, build):
+    from sglang.srt.utils.cpp_extension_loader import _extension_build_lock
+
+    # The persistent JIT volume cannot authenticate its own digest. Keep this
+    # small extension and its receipt in private container-local storage. TP
+    # workers share a build, but never load a file directly from the cache.
+    cache.mkdir(mode=0o700, exist_ok=True)
+    info = cache.lstat()
+    if cache.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise PermissionError(f"Unsafe HiCache build directory: {cache}")
+    with _extension_build_lock(cache / name), TemporaryDirectory(dir=cache) as tmp:
+        binary = cache / f"{name}.so"
+        receipt = cache / f"{name}.sha256"
+        if binary.is_file() and receipt.is_file():
+            data = binary.read_bytes()
+            if _receipt(name, data) == receipt.read_bytes():
+                snapshot = Path(tmp) / binary.name
+                snapshot.write_bytes(data)
+                spec = importlib.util.spec_from_file_location(name, snapshot)
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"No extension loader for {name}")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+        # Fresh directory also excludes stale ninja inputs and object files.
+        module = build(tmp)
+        artifact = Path(module.__file__)
+        digest = _receipt(name, artifact.read_bytes())
+        artifact.replace(binary)
+        stamp = Path(tmp) / receipt.name
+        stamp.write_bytes(digest)
+        stamp.replace(receipt)
+        return module
+
+
 def host_copy():
-    try:
-        return _compile()
-    except (ImportError, OSError, RuntimeError) as exc:
-        logging.getLogger(__name__).warning(
-            "HiCache host helper unavailable, using per-run direct copies: %s", exc
-        )
-        return None
-
-
-def _compile():
     from torch.utils.cpp_extension import CUDA_HOME, load_inline
 
     cuda = CUDA_HOME is not None and torch.version.cuda is not None
     if torch.cuda.is_available() and not cuda:
         raise RuntimeError("CUDA runtime headers are required for staged copies")
-    return load_inline(
-        name="hicache_direct_host_copy",
-        cpp_sources=_HOST_COPY,
-        no_implicit_headers=True,
-        extra_cflags=["-DUSE_CUDA_RUNTIME"] if cuda else [],
-        extra_include_paths=[f"{CUDA_HOME}/include"] if cuda else [],
-        extra_ldflags=[f"-L{CUDA_HOME}/lib64", "-lcudart"] if cuda else [],
-        with_cuda=False,
+    name = _build_name(
+        _HOST_COPY, torch.__version__, torch.version.cuda if cuda else None
     )
+
+    def build(directory):
+        return load_inline(
+            name=name,
+            build_directory=directory,
+            cpp_sources=_HOST_COPY,
+            no_implicit_headers=True,
+            extra_cflags=["-DUSE_CUDA_RUNTIME"] if cuda else [],
+            extra_include_paths=[f"{CUDA_HOME}/include"] if cuda else [],
+            extra_ldflags=[f"-L{CUDA_HOME}/lib64", "-lcudart"] if cuda else [],
+            with_cuda=False,
+        )
+
+    return _load_verified(name, Path(f"/tmp/sglang-hicache-{os.geteuid()}"), build)

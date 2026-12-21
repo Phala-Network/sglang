@@ -197,11 +197,11 @@ class DSAIndexerPoolHost(HostKVCache):
     def destroy(self):
         if self._destroyed:
             return
+        super().destroy()
         if not self._is_dummy and self.pin_memory and (_is_cuda or _is_hip):
             _cuda_host_unregister(self.index_k_with_scale_buffer)
         self.index_k_with_scale_buffer = None
         self.index_k_data_refs = []
-        super().destroy()
 
     def _is_device_layer_sharded(self, device_pool=None) -> bool:
         return self._layer_sharded

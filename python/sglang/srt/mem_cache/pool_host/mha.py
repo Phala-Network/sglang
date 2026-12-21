@@ -1048,11 +1048,11 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
     def destroy(self):
         if self._destroyed:
             return
+        super().destroy()
         if self.pin_memory and (_is_cuda or _is_hip):
             _cuda_host_unregister(self.k_buffer)
         self.k_buffer = None
         self.k_data_refs = []
-        super().destroy()
 
     def get_size_per_token(self):
         return self.head_dim * self.head_num * self.layer_num * self.dtype.itemsize

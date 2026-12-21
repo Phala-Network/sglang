@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     device_uses_allocator,
     get_allocator_from_storage,
 )
+from sglang.srt.mem_cache.pool_host.direct import synchronize_direct_transfers
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     HUGEPAGE_MODE_OFF,
@@ -550,6 +551,8 @@ class HostKVCache(abc.ABC):
         """
         if getattr(self, "_destroyed", False):
             return
+        # Queued host callbacks hold raw pointers, including for unpinned pools.
+        synchronize_direct_transfers()
         self._destroyed = True
         buffers = getattr(self, "kv_buffer", None)
         if buffers is not None and self.pin_memory and (_is_cuda or _is_hip):

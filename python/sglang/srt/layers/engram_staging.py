@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Optional
+from concurrent.futures import ThreadPoolExecutor, wait
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 import torch
@@ -26,6 +26,8 @@ from sglang.srt.layers.engram import (
     EngramEmbedding,
     EngramHasher,
 )
+from sglang.srt.layers.engram_native import load_engram_native
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.encoder_swa_replay import replay_len
 from sglang.srt.runtime_context import (
     get_exec,
@@ -241,9 +243,38 @@ class EngramPrivateStager(EngramRowStager):
         # forward own separate buffers. Fence each H2D before reusing its source.
         self._host = {}
         self._copied = {}
+        self.native = (
+            self._native_stager()
+            if envs.SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING.get()
+            else None
+        )
         for e in embeds:
             e.staged_by_scheduler = True
             e.private_records = e.private_static = self.static
+
+    def _native_stager(self) -> Optional[Any]:
+        """The GIL-free hash and gather, or None to keep the torch path."""
+        hasher = self.hasher
+        try:
+            module = load_engram_native()
+        except Exception:
+            logger.warning(
+                "Engram native staging failed to build; using the torch path",
+                exc_info=True,
+            )
+            return None
+        params = (hasher.token_map, hasher.multipliers, hasher.primes, hasher.offsets)
+        image = hasher.image_token_id
+        return module.Stager(
+            *(p.cpu().contiguous().numpy() for p in params),
+            [e.records.numpy() for e in self.embeds],
+            [e.row_start for e in self.embeds],
+            self.col_lo,
+            self.cols,
+            hasher.pad_id,
+            -1 if image is None else image,
+            MM_PAD_SHIFT_VALUE,
+        )
 
     def _shape(self, count: int) -> tuple[int, int, int, int]:
         return count, len(self.embeds), self.cols, self.record
@@ -275,16 +306,34 @@ class EngramPrivateStager(EngramRowStager):
             for future in [self.pool.submit(chunk, lo) for lo in starts]:
                 future.result()
 
-    def _gather_host(self, purpose: str, ids: torch.Tensor) -> torch.Tensor:
-        n = ids.shape[0]
-        local = self.local_ids(ids).cpu()
+    def _gather_native(
+        self, tokens: torch.Tensor, blocked: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        n = tokens.shape[0]
+        step = max(64, -(-n // self.threads))
+        args = tokens.contiguous().numpy(), blocked.contiguous().numpy(), out.numpy()
+        chunks = [
+            self.pool.submit(self.native.stage, *args, lo, min(lo + step, n))
+            for lo in range(0, n, step)
+        ]
+        # Join every worker before raising, so none still writes the host buffer.
+        wait(chunks)
+        for chunk in chunks:
+            chunk.result()
+
+    def _host_rows(self, purpose: str, n: int) -> torch.Tensor:
+        """The purpose's host buffer, once its previous copy no longer reads it."""
         if purpose in self._copied:
             self._copied[purpose].synchronize()
         host = self._host.get(purpose)
         if host is None or host.shape[0] < n:
             host = torch.empty(self._shape(n), dtype=torch.uint8, device="cpu")
             self._host[purpose] = host
-        host = host[:n]
+        return host[:n]
+
+    def _gather_host(self, purpose: str, ids: torch.Tensor) -> torch.Tensor:
+        local = self.local_ids(ids).cpu()
+        host = self._host_rows(purpose, ids.shape[0])
         self.gather(local, host)
         return host
 
@@ -294,8 +343,12 @@ class EngramPrivateStager(EngramRowStager):
         windows = self._windows(batch)
         if windows is None:
             return None
-        ids, _ = self.hasher.hash_windows(*windows)
-        host = self._gather_host("extend", ids)
+        if self.native is not None:
+            host = self._host_rows("extend", windows[0].shape[0])
+            self._gather_native(*windows, host)
+        else:
+            ids, _ = self.hasher.hash_windows(*windows)
+            host = self._gather_host("extend", ids)
         with torch.cuda.stream(self.copy_stream):
             records = host.to(self.device, non_blocking=True)
             copied = self.copy_stream.record_event()

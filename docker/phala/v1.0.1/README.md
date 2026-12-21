@@ -12,7 +12,8 @@ Use `ds-canary.env` as the container env file for the default normal-8k profile 
 All profiles pass --boundary-reduction rs+rsv for the target and draft.
 The fallback uses `ds-fallback.env` and
 `--cuda-graph-backend-prefill disabled --lora-backend triton`.
-Set `SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS` and
+Set `SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS`,
+`SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING` and
 `SGLANG_ENABLE_FP8_SMALL_M_W8A16` to 1 in optimized profiles and 0 in all-off. Omitting flags permits automatic dual graphs and enables both SM103 switches and
 asynchronous DSPARK readback by default. Keep the explicit zeroes for rollback.
 All profiles keep rank consensus enabled, including eager recovery.

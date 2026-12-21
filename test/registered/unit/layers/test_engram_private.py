@@ -1,7 +1,11 @@
 """CPU tests for TD-private Engram table loading, shard ownership and history."""
 
 import mmap
+import random
+import threading
 import unittest
+from array import array
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -12,8 +16,11 @@ from transformers import PreTrainedTokenizerFast
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.arg_groups.engram_config import EngramConfig
+from sglang.srt.environ import envs
+from sglang.srt.layers import engram_staging
 from sglang.srt.layers.engram import EngramEmbedding, EngramHasher, EngramLayout
 from sglang.srt.layers.engram_staging import EngramPrivateStager
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -76,6 +83,42 @@ def load_tables(mxfp4):
     return embeds, tables
 
 
+def private_stager(embeds, *, native, image_token_id=None):
+    hasher = tiny_hasher("cpu")
+    hasher.image_token_id = image_token_id
+    with (
+        patch.object(torch.cuda, "Stream"),
+        envs.SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING.override(native),
+    ):
+        stager = EngramPrivateStager(hasher, embeds, torch.device("cpu"), 1)
+    return stager
+
+
+def stage_rows(stager, batch):
+    with patch.object(torch.cuda, "stream", return_value=nullcontext()):
+        records, _ = stager.stage(batch)
+    return records.clone()  # On the CPU the staged rows alias the host buffer.
+
+
+def extend_batch(rows, *, vocab, seed=0):
+    """One request per (prefix, extend) pair, over tokens drawn from ``vocab``."""
+    draw = random.Random(seed)
+    return SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        encoder_swa_reset=None,
+        prefix_lens=[prefix for prefix, _ in rows],
+        extend_lens=[extend for _, extend in rows],
+        reqs=[
+            SimpleNamespace(
+                full_untruncated_fill_ids=array(
+                    "q", draw.choices(vocab, k=prefix + extend)
+                )
+            )
+            for prefix, extend in rows
+        ],
+    )
+
+
 class TestEngramPrivate(CustomTestCase):
     def test_placement_and_collective(self):
         private = {"placement": "cpu_private"}
@@ -136,6 +179,75 @@ class TestEngramPrivate(CustomTestCase):
                                 ids[:, i, stager.col_lo : stager.col_lo + stager.cols]
                             ]
                             self.assertTrue(torch.equal(out[:, i], want))
+
+    @unittest.skipUnless(hasattr(mmap, "MADV_HUGEPAGE"), "Linux anonymous mappings")
+    def test_native_staging_matches_the_torch_path(self):
+        text = list(range(16))
+        # Image pads clamp to the image token and cut every older predecessor.
+        media = [*text, 9, 9, MM_PAD_SHIFT_VALUE, MM_PAD_SHIFT_VALUE + 77]
+        cases = [
+            ([(0, 1)], None, text),
+            ([(1, 2), (2, 63), (300, 1), (5, 64), (0, 700)], None, text),
+            ([(0, 3), (2, 900), (17, 300)], 9, media),
+        ]
+        for rank in (0, 1):
+            with published_topology(tp_size=2, ranks={"world_rank": rank}):
+                for mxfp4 in (False, True):
+                    embeds, _ = load_tables(mxfp4)
+                    for rows, image, vocab in cases:
+                        batch = extend_batch(rows, vocab=vocab)
+                        native, plain = (
+                            private_stager(embeds, native=on, image_token_id=image)
+                            for on in (True, False)
+                        )
+                        self.assertIsNotNone(native.native)
+                        self.assertIsNone(plain.native)
+                        with self.subTest(rank=rank, mxfp4=mxfp4, rows=rows):
+                            want = stage_rows(plain, batch)
+                            self.assertEqual(want.shape[0], sum(n for _, n in rows))
+                            self.assertTrue(
+                                torch.equal(stage_rows(native, batch), want)
+                            )
+
+    @unittest.skipUnless(hasattr(mmap, "MADV_HUGEPAGE"), "Linux anonymous mappings")
+    def test_native_staging_owns_the_host_buffer_while_writing(self):
+        """No worker writes before the previous copy ends or after stage raises."""
+        with published_topology(tp_size=2, ranks={"world_rank": 0}):
+            embeds, _ = load_tables(False)
+            stager = private_stager(embeds, native=True)
+            batch = extend_batch([(0, 256)], vocab=list(range(16)))
+            steps, late_worker = [], threading.Event()
+
+            def stage(tokens, blocked, out, lo, hi):
+                if lo == 0:
+                    late_worker.set()
+                    raise RuntimeError("worker failed")
+                late_worker.wait(5)
+                threading.Event().wait(0.05)
+                steps.append("write")
+
+            stager.native = SimpleNamespace(stage=stage)
+            stager._copied["extend"] = SimpleNamespace(
+                synchronize=lambda: steps.append("fence")
+            )
+            with self.assertRaisesRegex(RuntimeError, "worker failed"):
+                stage_rows(stager, batch)
+            self.assertEqual(steps, ["fence", "write", "write", "write"])
+
+    @unittest.skipUnless(hasattr(mmap, "MADV_HUGEPAGE"), "Linux anonymous mappings")
+    def test_native_build_failure_keeps_the_torch_path(self):
+        with published_topology(tp_size=2, ranks={"world_rank": 0}):
+            embeds, _ = load_tables(False)
+            with (
+                patch.object(
+                    engram_staging, "load_engram_native", side_effect=OSError("no g++")
+                ),
+                self.assertLogs(engram_staging.logger, "WARNING"),
+            ):
+                stager = private_stager(embeds, native=True)
+            self.assertIsNone(stager.native)
+            batch = extend_batch([(0, 70)], vocab=list(range(16)))
+            self.assertEqual(stage_rows(stager, batch).shape[0], 70)
 
     def test_private_rows_rebuilt_after_retraction(self):
         from sglang.srt.model_executor.model_runner_components.ngram_embedding_manager import (

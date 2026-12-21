@@ -191,6 +191,7 @@ ds_tests=(
     layers/test_engram_checkpoint_mapping.py
     layers/test_dsv41_prefill_graph_bucket_memory.py
     model_executor/test_segment_timer.py
+    model_executor/runner/test_decode_cuda_graph_runner.py::TestSkipPrefilledInputs
     spec/test_dspark_prefill_placement.py
 )
 kimi_tests=(

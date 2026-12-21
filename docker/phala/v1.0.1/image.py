@@ -44,6 +44,7 @@ BUILD_FILES = {
             "image.py",
             "build_xgrammar.sh",
             "README.md",
+            "PATCHES.md",
             "ds-canary.env",
             "ds-fallback.env",
             "test_image.py",

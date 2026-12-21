@@ -58,7 +58,7 @@ layers run on at most 8192 rows per graph (64 requests of 128 tokens).
 
 ## Production canary acceptance
 
-The operator authorized GPU qualification on the DeepSeek usw27 bridge and one
+Run GPU qualification on a DeepSeek canary and one
 Kimi replica. Use the exact attested digest. Keep request logging, crash dumps and
 `--enable-request-time-stats-logging` off on both profiles. Lengths and wall-clock
 timings can identify requests even when request IDs are suppressed.
@@ -83,8 +83,10 @@ Before expanding DeepSeek traffic, record the following for this digest.
 
 ## Prefill graph timing
 
+Keep `SGLANG_LOG_PREFILL_GRAPH_TIMING` unset or set to `0` in every serving profile.
+
 One diagnostic server start separates launch cost, GPU idle time and rank waits in
-the breakable prefill graph. Use it on the usw27 bridge with no other traffic.
+the breakable prefill graph. Use it on an isolated canary with no other traffic.
 
 1. Add `SGLANG_LOG_PREFILL_GRAPH_TIMING=1` to the fast-32k profile. At ceiling 8192
    a 32768-token prompt runs eagerly and logs no pass. Repeat on normal-8k only for

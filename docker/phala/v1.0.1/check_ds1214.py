@@ -158,6 +158,7 @@ with (
     args.check_server_args()
     cfg = resolving_view(args)
     assert not post_capture_kv_sizing_plan(args)
+    assert not envs.SGLANG_LOG_PREFILL_GRAPH_TIMING.get()
 
     model_config = model_config_of(args)
     hf = model_config.hf_config

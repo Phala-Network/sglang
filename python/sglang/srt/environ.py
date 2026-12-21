@@ -1982,6 +1982,9 @@ class Envs:
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Spec v2 with an in-graph relay (DSpark static verify): gather the committed lengths
+    # and the bonus tokens for the next step in one launch behind the publish event.
+    SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER = EnvBool(False)
     # Let an unchanged top-k-1 EAGLE round read the previous round's top-1 and hidden
     # rows where the draft-extend graph left them instead of relaying copies.
     SGLANG_OPT_SPEC_RELAY_IN_PLACE = EnvBool(

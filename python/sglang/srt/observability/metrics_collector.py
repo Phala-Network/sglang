@@ -2536,9 +2536,11 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
     ) -> None:
         # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
         from prometheus_client import Counter as _PromCounter
+        from prometheus_client import Gauge as _PromGauge
         from prometheus_client import Histogram as _PromHistogram
 
         Counter = self._counter_cls or _PromCounter
+        Gauge = self._gauge_cls or _PromGauge
         Histogram = self._histogram_cls or _PromHistogram
 
         self.labels = labels
@@ -2637,6 +2639,19 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
         )
 
+        self.hicache_staged_transfer_enabled = Gauge(
+            name="sglang:hicache_staged_transfer_enabled",
+            documentation="Whether this rank enabled HiCache staging after its boot self-test.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.hicache_transfers = Counter(
+            name="sglang:hicache_transfers_total",
+            documentation="Layer-first direct-backend buffer transfers submitted by this rank, "
+            "including both load and backup. Counts each layer buffer once regardless of chunks.",
+            labelnames=[*labels.keys(), "path"],
+        )
+
         self.load_back_duration_seconds = Histogram(
             name="sglang:load_back_duration_seconds",
             documentation="GPU-stream span of a merged host-to-device load-back "
@@ -2712,6 +2727,14 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def increment_eviction_num_tokens(self, num_tokens: int) -> None:
         self.eviction_num_tokens.labels(**self.labels).inc(num_tokens)
+
+    def set_hicache_staging_enabled(self, enabled: bool) -> None:
+        self.hicache_staged_transfer_enabled.labels(**self.labels).set(int(enabled))
+        for path in ("staged", "direct"):
+            self.increment_hicache_transfers(path, 0)
+
+    def increment_hicache_transfers(self, path: str, count: int) -> None:
+        self.hicache_transfers.labels(**self.labels, path=path).inc(count)
 
     def increment_load_back_num_tokens(self, num_tokens: int, pool: str) -> None:
         self.load_back_num_tokens.labels(**self.labels, pool=pool).inc(num_tokens)

@@ -1,6 +1,8 @@
 """CPU checks for layer-first direct transfer staging."""
 
 import unittest
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from sglang.srt.mem_cache.pool_host import _direct_host, direct
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
+from sglang.srt.observability.metrics_collector import RadixCacheMetricsCollector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -77,6 +80,26 @@ class TestHostExtension(CustomTestCase):
                 )
 
 
+def _cpu_boot(samples, reference, synchronize):
+    stream = SimpleNamespace(synchronize=synchronize)
+    engine = SimpleNamespace(host_to_device_stream=stream, device_to_host_stream=stream)
+    group = SimpleNamespace(
+        entries=[
+            SimpleNamespace(
+                host_pool=SimpleNamespace(
+                    layout="layer_first",
+                    direct_transfer_samples=lambda sample=sample: [sample],
+                )
+            )
+            for sample in samples
+        ]
+    )
+    with patch.object(torch.cuda, "stream", return_value=nullcontext()), patch.object(
+        direct, "_per_run", reference
+    ):
+        return direct.initialize_direct_staging("cpu", group, engine)
+
+
 class TestDirectStaging(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -84,7 +107,10 @@ class TestDirectStaging(CustomTestCase):
         staging = patch.object(direct, "_staging", direct._Staging())
         staging.start()
         cls.addClassCleanup(staging.stop)
-        direct.initialize_direct_staging("cpu")
+        if not _cpu_boot(
+            [(torch.empty(1, 16), torch.empty(1, 16), 1)], _reference, lambda: None
+        ):
+            raise RuntimeError("CPU staging initialization failed")
         cls.helper = direct._staging.helper
 
     def test_boot_and_reuse(self):
@@ -94,7 +120,7 @@ class TestDirectStaging(CustomTestCase):
         for direction in work.values():
             self.assertEqual(direction.host.nbytes, direct._STAGE_BYTES)
             self.assertEqual(direction.device.nbytes, direct._STAGE_BYTES)
-        direct.initialize_direct_staging("cpu")
+        direct.initialize_direct_staging("cpu", None, None)
         self.assertIs(work, direct._staging.workspaces[torch.device("cpu")])
 
     def test_permanent_fallback(self):
@@ -121,10 +147,10 @@ class TestDirectStaging(CustomTestCase):
                     direct, "host_copy", return_value=self.helper
                 ), self.assertLogs(direct.__name__, level="WARNING") as logs:
                     with fail:
-                        direct.initialize_direct_staging("cpu")
+                        direct.initialize_direct_staging("cpu", None, None)
                     # The failure is gone, but neither reinitialization nor a
                     # fragmented transfer may publish a partial workspace.
-                    direct.initialize_direct_staging("cpu")
+                    direct.initialize_direct_staging("cpu", None, None)
                     self.assertFalse(
                         direct._try_stage(
                             [host], [host.clone()], ids, ids.flip(0), 1, True
@@ -132,6 +158,106 @@ class TestDirectStaging(CustomTestCase):
                     )
                 self.assertFalse(direct._staging.workspaces)
                 self.assertEqual(len(logs.output), 1)
+
+    def test_boot_probe_preserves_registered_buffers(self):
+        samples = [
+            (
+                torch.full((2, 1, 208), 9, dtype=torch.uint8).view(torch.float8_e4m3fn),
+                torch.full((2, 1, 208), 7, dtype=torch.uint8).view(torch.float8_e4m3fn),
+                64,
+            ),
+            (
+                torch.full((2, 8448), 9, dtype=torch.uint8),
+                torch.full((2, 8456), 7, dtype=torch.uint8)[:, :8448],
+                1,
+            ),
+        ]
+        synced = []
+        with patch.object(direct, "_staging", direct._Staging()), patch.object(
+            direct, "host_copy", return_value=self.helper
+        ), self.assertLogs(direct.__name__, level="INFO") as logs:
+            self.assertTrue(_cpu_boot(samples, _reference, lambda: synced.append(True)))
+            self.assertTrue(_cpu_boot(samples, _reference, lambda: synced.append(True)))
+        self.assertEqual(len(synced), 4)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("staging active", logs.output[0])
+        for host, device, _ in samples:
+            self.assertTrue(torch.all(host.view(torch.uint8) == 9))
+            self.assertTrue(torch.all(device.view(torch.uint8) == 7))
+
+    def test_boot_probe_disables_on_mismatch_or_stream_error(self):
+        samples = [(torch.empty(1, 16), torch.empty(1, 16), 1)]
+        for failure in ("load bytes", "backup bytes", "stream error"):
+            syncs = []
+
+            def synchronize():
+                syncs.append(True)
+                if failure == "stream error":
+                    raise RuntimeError(failure)
+
+            def reference(src, dst, *args):
+                _reference(src, dst, *args)
+                if (failure == "load bytes" and not syncs) or (
+                    failure == "backup bytes" and syncs
+                ):
+                    dst[0].view(torch.uint8)[1, 0] ^= 1
+
+            with self.subTest(failure=failure), patch.object(
+                direct, "_staging", direct._Staging()
+            ), patch.object(
+                direct, "host_copy", return_value=self.helper
+            ), self.assertLogs(
+                direct.__name__, level="WARNING"
+            ) as logs:
+                self.assertFalse(_cpu_boot(samples, reference, synchronize))
+                self.assertFalse(_cpu_boot(samples, _reference, lambda: None))
+                self.assertFalse(direct._staging.workspaces)
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(failure, logs.output[0])
+                self.assertEqual(len(syncs), 2 if failure == "backup bytes" else 1)
+
+    def test_metrics(self):
+        from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+
+        registry = CollectorRegistry()
+
+        class Metrics(RadixCacheMetricsCollector):
+            _counter_cls = partial(Counter, registry=registry)
+            _gauge_cls = partial(Gauge, registry=registry)
+            _histogram_cls = partial(Histogram, registry=registry)
+
+        labels = {"tp_rank": "2"}
+        metrics = Metrics(labels)
+        for enabled in (False, True):
+            metrics.set_hicache_staging_enabled(enabled)
+            self.assertEqual(
+                registry.get_sample_value(
+                    "sglang:hicache_staged_transfer_enabled", labels
+                ),
+                int(enabled),
+            )
+        src = torch.arange(128).view(16, 8)
+        dst = torch.empty_like(src)
+        ids = torch.arange(16)
+        with patch.object(direct, "_per_run", _reference), patch.object(
+            torch.version, "cuda", "test"
+        ), patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ), patch.object(
+            torch.Tensor, "is_cuda", property(lambda t: t is dst)
+        ), direct.direct_transfer_plans(
+            metrics
+        ):
+            direct.transfer_kv_direct([src], [dst], ids, ids, 1)
+            direct.transfer_kv_direct([src], [dst], ids, ids.flip(0), 1)
+        self.assertTrue(torch.equal(dst, src.flip(0)))
+        for path in ("staged", "direct"):
+            self.assertEqual(
+                registry.get_sample_value(
+                    "sglang:hicache_transfers_total", dict(labels, path=path)
+                ),
+                1,
+            )
 
     def test_run_size_threshold(self):
         # Sixteen two-row runs. The exact 1 MiB average remains direct.

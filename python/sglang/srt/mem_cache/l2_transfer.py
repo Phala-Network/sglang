@@ -86,6 +86,8 @@ class L2TransferEngine:
 
     def __init__(self, io_backend: str):
         self.io_backend = io_backend
+        self.staging_enabled = False
+        self.direct_metrics = None
         if (
             io_backend == "direct"
             and device_module is torch.cuda
@@ -186,11 +188,12 @@ class L2TransferEngine:
                 prepared = self._prepare_transfers(transfers)
                 prepared_event = device_module.Event()
                 prepared_event.record()
-            with device_module.stream(stream):
+            with direct_transfer_plans(self.direct_metrics), device_module.stream(
+                stream
+            ):
                 prepared_event.wait(stream)
                 ack_start.record()
-                with direct_transfer_plans():
-                    yield prepared, completion
+                yield prepared, completion
                 ack_finish.record()
                 finish_recorded = True
                 self._record_stream(transfers + prepared, stream)

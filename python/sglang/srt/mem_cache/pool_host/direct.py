@@ -1,6 +1,7 @@
 """Bound the number of direct layer-first payload copies by bytes, not runs."""
 
 import logging
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
@@ -50,28 +51,47 @@ class _Staging:
         self.helper = None
         self.disabled = False
 
-    def initialize(self, device):
+    def initialize(self, device, host_pool, engine):
         with self.lock:
             if self.disabled:
-                return
+                return False
             try:
                 device = torch.device(device)
                 if device.type == "cuda" and device.index is None:
                     device = torch.device("cuda", torch.cuda.current_device())
                 if device in self.workspaces:
-                    return
+                    return True
+                if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "cannot run staging self-test during graph capture"
+                    )
                 if self.helper is None:
                     self.helper = host_copy()
                 # Publish only after both directions have been allocated.
                 self.workspaces[device] = {
                     load: _Workspace(device, _STAGE_BYTES) for load in (True, False)
                 }
+                _self_test(host_pool, engine)
             except Exception as exc:
                 self.disabled = True
+                self.workspaces.pop(device, None)
                 logging.getLogger(__name__).warning(
-                    "HiCache staging initialization failed, using per-run direct copies for this process: %s",
+                    "HiCache staging disabled on %s, using per-run copies for this process: %s: %s",
+                    device,
+                    type(exc).__name__,
                     exc,
                 )
+                return False
+            logging.getLogger(__name__).info(
+                "HiCache staging active on %s after round-trip self-test: runs > %d, "
+                "mean run < %d bytes, %d MiB pinned + %d MiB device per direction",
+                device,
+                _MAX_RUNS,
+                _MAX_AVERAGE_RUN_BYTES,
+                _STAGE_BYTES >> 20,
+                _STAGE_BYTES >> 20,
+            )
+            return True
 
     def synchronize(self):
         with self.lock:
@@ -85,8 +105,8 @@ class _Staging:
 _staging = _Staging()
 
 
-def initialize_direct_staging(device):
-    _staging.initialize(device)
+def initialize_direct_staging(device, host_pool, engine):
+    return _staging.initialize(device, host_pool, engine)
 
 
 def synchronize_direct_transfers():
@@ -101,16 +121,23 @@ class _Plan(NamedTuple):
     device_max: int
 
 
+_counts = ContextVar("direct_transfer_counts", default=None)
 _plans = ContextVar("direct_transfer_plans", default=None)
 
 
 @contextmanager
-def direct_transfer_plans():
+def direct_transfer_plans(metrics=None):
     # Layer calls share immutable indices only within one L2 submission.
     token = _plans.set({})
+    counts = Counter() if metrics is not None else None
+    count_token = _counts.set(counts)
     try:
         yield
+        if counts is not None:
+            for path, count in counts.items():
+                metrics.increment_hicache_transfers(path, count)
     finally:
+        _counts.reset(count_token)
         _plans.reset(token)
 
 
@@ -255,10 +282,15 @@ def _try_stage(hosts, devices, host_ids, device_ids, page_size, load):
     return True
 
 
-def transfer_kv_direct(src_layers, dst_layers, src_indices, dst_indices, page_size):
-    from sgl_kernel.kvcacheio import transfer_kv_direct as direct
+def _per_run(src_layers, dst_layers, src_indices, dst_indices, page_size):
+    from sgl_kernel.kvcacheio import transfer_kv_direct
 
+    transfer_kv_direct(src_layers, dst_layers, src_indices, dst_indices, page_size)
+
+
+def transfer_kv_direct(src_layers, dst_layers, src_indices, dst_indices, page_size):
     # Host callbacks own one-shot state and cannot be replayed by a graph.
+    staged = False
     if (
         torch.version.cuda
         and not _staging.disabled
@@ -267,13 +299,94 @@ def transfer_kv_direct(src_layers, dst_layers, src_indices, dst_indices, page_si
         and not torch.cuda.is_current_stream_capturing()
     ):
         if dst_layers[0].is_cuda:
-            if _try_stage(
+            staged = _try_stage(
                 src_layers, dst_layers, src_indices, dst_indices, page_size, True
-            ):
-                return
+            )
         elif src_layers[0].is_cuda:
-            if _try_stage(
+            staged = _try_stage(
                 dst_layers, src_layers, dst_indices, src_indices, page_size, False
-            ):
-                return
-    direct(src_layers, dst_layers, src_indices, dst_indices, page_size)
+            )
+    if not staged:
+        _per_run(src_layers, dst_layers, src_indices, dst_indices, page_size)
+    counts = _counts.get()
+    if counts is not None:
+        counts["staged" if staged else "direct"] += len(src_layers)
+
+
+def _self_test(host_pool, engine):
+    entries = getattr(host_pool, "entries", None)
+    pools = [entry.host_pool for entry in entries] if entries else [host_pool]
+    tested = False
+    for pool in pools:
+        if pool.layout != "layer_first" or not hasattr(pool, "direct_transfer_samples"):
+            continue
+        for host, device, page in pool.direct_transfer_samples():
+            try:
+                _round_trip(host, device, page, engine)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"{type(pool).__name__} self-test failed: {type(exc).__name__}: {exc}"
+                ) from exc
+            tested = True
+    if not tested:
+        raise RuntimeError("no layer-first buffers available for the staging self-test")
+
+
+def _round_trip(host, device, page, engine):
+    # Never borrow allocator slots. Match the pool's layout, including padding
+    # between device rows. Reverse nine pages and leave both guard pages intact.
+    if not device.is_contiguous() or host[0].nbytes * page >= _MAX_AVERAGE_RUN_BYTES:
+        page = 1
+    pages = _MAX_RUNS + 1
+    rows = (pages + 2) * page
+    h = torch.arange(page, (pages + 1) * page, device="cpu")
+    d = h.view(pages, page).flip(0).flatten()
+    shape = (rows, *host.shape[1:])
+    source = torch.empty(
+        shape, dtype=host.dtype, device="cpu", pin_memory=host.is_pinned()
+    )
+    source.view(torch.uint8).random_(
+        0, 256, generator=torch.Generator(device="cpu").manual_seed(0)
+    )
+    restored = torch.empty_like(source, pin_memory=source.is_pinned())
+    expected = torch.empty_like(source, pin_memory=source.is_pinned())
+    restored.view(torch.uint8).fill_(0xA5)
+    expected.view(torch.uint8).fill_(0xA5)
+
+    def scratch():
+        tensor = torch.empty_strided(
+            (rows, *device.shape[1:]),
+            device.stride(),
+            dtype=device.dtype,
+            device=device.device,
+        )
+        tensor.view(torch.uint8).fill_(0x5A)
+        return tensor
+
+    # Keep every pointer alive through stream completion, including failures
+    # after a host callback has been enqueued but before the copy finishes.
+    load = engine.host_to_device_stream
+    with torch.cuda.stream(load):
+        try:
+            actual_device = scratch()
+            expected_device = scratch()
+            _per_run([source], [expected_device], h, d, page)
+            if not _try_stage([source], [actual_device], h, d, page, True):
+                raise RuntimeError("load did not stage")
+        finally:
+            load.synchronize()
+    if not torch.equal(
+        actual_device.view(torch.uint8), expected_device.view(torch.uint8)
+    ):
+        raise RuntimeError("load bytes differ from per-run copies")
+
+    backup = engine.device_to_host_stream
+    with torch.cuda.stream(backup):
+        try:
+            _per_run([expected_device], [expected], d, h, page)
+            if not _try_stage([restored], [actual_device], h, d, page, False):
+                raise RuntimeError("backup did not stage")
+        finally:
+            backup.synchronize()
+    if not torch.equal(restored.view(torch.uint8), expected.view(torch.uint8)):
+        raise RuntimeError("backup bytes differ from per-run copies")

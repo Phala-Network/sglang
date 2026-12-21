@@ -347,6 +347,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         item_lens = [self.token_stride_size * self.page_size] * self.layer_num
         return data_ptrs, data_lens, item_lens
 
+    def direct_transfer_samples(self):
+        if not self._is_dummy and self.device_kv_buffers:
+            yield self.data_refs[0], self.device_kv_buffers[0], self.page_size
+
     def get_size_per_token(self):
         return self._size_per_token
 

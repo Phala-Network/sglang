@@ -206,6 +206,10 @@ class DSAIndexerPoolHost(HostKVCache):
     def _is_device_layer_sharded(self, device_pool=None) -> bool:
         return self._layer_sharded
 
+    def direct_transfer_samples(self):
+        if not self._is_dummy and self.packed_device_index_buffers:
+            yield self.index_k_data_refs[0], self.packed_device_index_buffers[0], 1
+
     def get_size_per_token(self):
         return self.size_per_token
 

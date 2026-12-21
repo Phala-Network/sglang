@@ -459,6 +459,10 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             )
         return host_indices.numel() > 0
 
+    def direct_transfer_samples(self):
+        if self.device_buffers:
+            yield self.data_refs[0], self.device_buffers[0], 1
+
     def get_size_per_token(self):
         return self.item_bytes
 
@@ -1007,6 +1011,10 @@ class DeepSeekV4StateHostPool(HostKVCache):
                 f"got {self.layout!r}"
             )
         return layer_buffer.view(dtype).view(shape)
+
+    def direct_transfer_samples(self):
+        if self.device_page_views:
+            yield self.data_refs[0], self.device_page_views[0], 1
 
     def get_size_per_token(self):
         return self.state_page_bytes

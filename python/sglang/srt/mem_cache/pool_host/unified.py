@@ -191,6 +191,9 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
             raise
         return tuple(host_pools)
 
+    def direct_transfer_samples(self):
+        yield self._host_page_buffer_view, self._device_page_buffer, 1
+
     def get_size_per_token(self):
         return self.size_per_token
 

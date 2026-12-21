@@ -175,6 +175,7 @@ Kimi K3.1 Pro always thinks; set the depth with the top-level `reasoning_effort`
   With direct I/O, you can also select `--hicache-mem-layout layer_first` to combine contiguous KV copies per layer. KDA state slots still use `page_first_direct`.
   Starting with r12, HiCache sorts free host slots on merge so restores can coalesce adjacent pages after eviction.
   Starting with r13, CUDA layer-first direct transfers stage loads and backups in 32 MiB chunks when a buffer has more than eight runs averaging less than 1 MiB each. At startup, each rank reserves 64 MiB of pinned host memory and 64 MiB of device memory across both directions. Workers share a verified container-local CPU helper built with the CUDA runtime headers and a C++ compiler. If initialization fails, that process logs a warning and uses per-run copies.
+  Before serving, each rank compares staged loads and backups with per-run copies on disposable buffers matching its registered pool layouts. With metrics enabled, check `sglang:hicache_staged_transfer_enabled` for a successful self-test (1) or fallback (0). `sglang:hicache_transfers_total` counts layer buffers in both directions by path (staged or direct), excluding the self-test.
 
 <a id="amd-tips" />
 

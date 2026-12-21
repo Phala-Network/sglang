@@ -468,7 +468,9 @@ class HiCacheController:
             and torch.version.cuda
             and self.mem_pool_host.layout == "layer_first"
         ):
-            initialize_direct_staging(self.device)
+            self.l2_transfer_engine.staging_enabled = initialize_direct_staging(
+                self.device, self.mem_pool_host, self.l2_transfer_engine
+            )
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.

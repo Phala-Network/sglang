@@ -297,6 +297,12 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.host_kv_data_refs = self.k_data_refs + self.v_data_refs
         self._init_write_back_staging_buffers(buffer_info, write_back_staging)
 
+    def direct_transfer_samples(self):
+        if self.device_k_buffers:
+            yield self.k_data_refs[0], self.device_k_buffers[0], self.page_size
+        if self.device_v_buffers:
+            yield self.v_data_refs[0], self.device_v_buffers[0], self.page_size
+
     def get_size_per_token(self):
         return (
             (self.head_dim + self.v_head_dim)
@@ -1053,6 +1059,10 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             _cuda_host_unregister(self.k_buffer)
         self.k_buffer = None
         self.k_data_refs = []
+
+    def direct_transfer_samples(self):
+        if self.device_k_buffers:
+            yield self.k_data_refs[0], self.device_k_buffers[0], self.page_size
 
     def get_size_per_token(self):
         return self.head_dim * self.head_num * self.layer_num * self.dtype.itemsize

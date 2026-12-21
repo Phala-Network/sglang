@@ -16,7 +16,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _ring_marks(*, resets, token_indices=None):
+def _ring_marks(*, resets, token_indices=None, mrope=False):
     """Places and injects a three-request prefill; returns the marks it leaves."""
     marks = torch.full((8,), -1, dtype=torch.int64)
     pool = SimpleNamespace(
@@ -40,7 +40,9 @@ def _ring_marks(*, resets, token_indices=None):
         write_virtual=batch.out_cache_loc,
     )
     injector = TargetHiddenKvInjector(
-        draft_model=SimpleNamespace(write_target_hidden_kv=lambda **kwargs: None),
+        draft_model=SimpleNamespace(
+            write_target_hidden_kv=lambda **kwargs: None, is_mrope_enabled=mrope
+        ),
         draft_model_runner=SimpleNamespace(
             token_to_kv_pool=pool, runner_ids=runner_ids
         ),
@@ -60,6 +62,7 @@ def _ring_marks(*, resets, token_indices=None):
             out_cache_loc=torch.arange(6),
             req_pool_indices=req_pool_indices,
             encoder_swa_reset=resets,
+            seq_lens_cpu=seq_lens,
         )
     )
     # The target forward runs here. Under Confidential Computing a host copy
@@ -92,8 +95,15 @@ class TestDsparkPrefillPlacement(CustomTestCase):
                 "compute_position",
                 wraps=dspark_kv_inject.compute_position,
             ) as placed,
+            patch.object(
+                dspark_kv_inject.ForwardBatch,
+                "extend_mrope_positions_cpu",
+                return_value=torch.zeros(3, 6),
+            ) as host_mrope,
         ):
-            _ring_marks(resets=None)
+            # A multimodal draft's positions still take the host copy.
+            _ring_marks(resets=None, mrope=True)
+        host_mrope.assert_called_once()
         _, prefix_lens, extend_lens, _ = placed.call_args.args
         self.assertEqual(prefix_lens.tolist(), [0, 512, 256])
         self.assertEqual(extend_lens.tolist(), [2, 2, 2])

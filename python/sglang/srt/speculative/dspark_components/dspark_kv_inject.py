@@ -91,13 +91,13 @@ class TargetHiddenKvInjector:
             raise RuntimeError("DSpark prefill expected out_cache_loc, but got None.")
 
         device = self.model_runner.device
+        pin_memory = is_pin_memory_available(device)
         lens = ints_by_kernel(
             [*batch.extend_lens, *batch.prefix_lens], dtype=torch.int32, device=device
         )
         if lens is not None:
             ctx_lens, draft_seq_lens = lens.view(2, -1)
         else:
-            pin_memory = is_pin_memory_available(device)
             ctx_lens = torch.tensor(
                 batch.extend_lens, dtype=torch.int32, pin_memory=pin_memory
             ).to(device, non_blocking=True)

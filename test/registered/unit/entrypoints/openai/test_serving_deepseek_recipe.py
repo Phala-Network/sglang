@@ -187,7 +187,7 @@ class TestHandlerRequestSemantics(CustomTestCase):
             prompt_tokens=3,
             reasoning_tokens=len(secret_ids),
             completion_tokens=len(ids),
-            finish_reason={"type": "stop", "matched": sentinel},
+            finish_reason={"type": "stop", "matched": ids[-1]},
             output_token_logprobs=[(-0.2, secret_ids[0], sentinel)],
             output_token_logprobs_length=1,
             output_top_logprobs=[[(-0.3, secret_ids[0], top)]],
@@ -277,6 +277,7 @@ class TestHandlerRequestSemantics(CustomTestCase):
                         for field in (
                             "logprobs",
                             "response_token_ids",
+                            "matched_stop",
                             "meta_info",
                             "hidden_states",
                         ):

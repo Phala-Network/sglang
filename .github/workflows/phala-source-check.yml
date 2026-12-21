@@ -50,7 +50,7 @@ jobs:
   release:
     if: >-
       github.repository == 'Phala-Network/sglang' && github.repository_id == '1324822097' &&
-      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.1-phala-dsv41-r1' &&
+      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.1-phala-deepseek-v4.1-r1' &&
         !github.event.release.draft && !github.event.release.prerelease) ||
        (github.event_name == 'workflow_dispatch' && inputs.private_qualification &&
         github.ref == 'refs/heads/phala/base-v1.0.1'))
@@ -100,6 +100,11 @@ jobs:
           bash "$RECIPE/qualify.sh" "$TEST_IMAGE"
           printf 'Qualified image `%s` at `%s` from `%s`\n' "$TEST_IMAGE" "$GITHUB_REF" "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
       - *review
+      - name: Attest the qualified registry digest
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-name: ghcr.io/phala-network/sglang
+          subject-digest: ${{ steps.build.outputs.digest }}
       - name: Publish and pull back the matching release tag
         if: github.event_name == 'release'
         env:
@@ -110,8 +115,3 @@ jobs:
           docker pull --platform linux/amd64 "$PACKAGE:$GITHUB_REF_NAME"
           test "$(docker inspect --format '{{.Id}}' "$PACKAGE:$GITHUB_REF_NAME")" = "$(docker inspect --format '{{.Id}}' "$TEST_IMAGE")"
           printf 'Git tag `%s` • source `%s` • qualified OCI image `%s`\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" "$ref" >> "$GITHUB_STEP_SUMMARY"
-      - name: Attest the qualified registry digest
-        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
-        with:
-          subject-name: ghcr.io/phala-network/sglang
-          subject-digest: ${{ steps.build.outputs.digest }}

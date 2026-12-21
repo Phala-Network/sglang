@@ -13,11 +13,15 @@ UPSTREAM = "48602b700b00aab999a28a1925c8012bec4c604a"
 BASE_DIGEST = "sha256:23692ebf12789ecc8e6378349fae61e87dbf23478900699e74b899ec4eb113cc"
 BASE = f"docker.io/lmsysorg/sglang@{BASE_DIGEST}"
 BASE_CONFIG = "sha256:5af2363e87d8bfb4974aa964d66f9dca42aeaea3dbf991fd8b8d06239b605b03"
-TAG = "sglang-v1.0.1-phala-dsv41-r1"
+TAG = "sglang-v1.0.1-phala-deepseek-v4.1-r1"
 RECIPE = "docker/phala/v1.0.1"
 HELPER = f"{RECIPE}/dsv41-models"
 ACCEPTANCE = f"{RECIPE}/kimi/acceptance.json"
 ROOT = "/sgl-workspace/sglang"
+SM103_HEADERS = {
+    "python/sglang/kernels/jit/csrc/deepseek_v4/mhc_mix_sinkhorn_sm103.cuh",
+    "python/sglang/kernels/jit/csrc/deepseek_v4/mhc_post_combine_norm_sm103.cuh",
+}
 BUILD_FILES = {
     ACCEPTANCE,
     ".github/workflows/phala-source-check.yml",
@@ -69,7 +73,10 @@ def sources(revision, tag):
             continue
         old_mode, mode, _, blob, status = change.removeprefix(":").split()
         if not (
-            re.fullmatch(r"python/sglang/(?:[\w]+/)*[\w]+\.py", path)
+            (
+                path in SM103_HEADERS
+                or re.fullmatch(r"python/sglang/(?:[\w]+/)*[\w]+\.py", path)
+            )
             and status in {"A", "M"}
             and mode in {"100644", "100755"}
             and old_mode in {"000000", "100644", "100755"}

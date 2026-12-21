@@ -47,7 +47,7 @@ class PrepareModelsTest(unittest.TestCase):
 
     def test_release_inventory(self):
         models = inventory()
-        self.assertEqual(len(models["base"]["files"]), 84)
+        self.assertEqual(len(models["base"]["files"]), 85)
         self.assertEqual(len(models["unc"]["files"]), 7)
         for i in range(1, 49):
             self.assertIn(f"model-{i:05}-of-00048.safetensors", models["base"]["files"])

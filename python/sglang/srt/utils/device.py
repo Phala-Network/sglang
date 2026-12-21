@@ -633,9 +633,47 @@ def is_pin_memory_available(device=None) -> bool:
     return current_platform.is_pin_memory_available(device)
 
 
+# Past this magnitude Triton types an encoded value as int64, which would compile
+# another kernel for each pattern of wide and narrow values.
+_KERNEL_INT_LIMIT = 1 << 27
+
+
+def ints_by_kernel(
+    args: List, *, dtype: torch.dtype, device: torch.device
+) -> Optional[torch.Tensor]:
+    """``args`` written by a kernel that takes the values as arguments, or None to
+    copy them. A launch never waits for the stream, which a pageable copy does."""
+    if (
+        not envs.SGLANG_OPT_H2D_INTS_BY_KERNEL.get()
+        or dtype not in (torch.int32, torch.int64)
+        or not args
+        or torch.device(device).type != "cuda"
+        or not is_cuda()
+        # A captured launch would replay these values.
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    from sglang.kernels.ops.memory.small_copy import (
+        HOST_INTS_PER_LAUNCH,
+        compile_host_int_kernels,
+        host_ints_to_device,
+    )
+
+    if len(args) > HOST_INTS_PER_LAUNCH or not all(
+        type(v) is int and -_KERNEL_INT_LIMIT <= v < _KERNEL_INT_LIMIT for v in args
+    ):
+        return None
+    compile_host_int_kernels(device)
+    logger.info_once("Host integers by kernel: wrote the first list.")
+    return host_ints_to_device(args, dtype, device)
+
+
 def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     """A host list on ``device``; staged in pinned memory so the copy is enqueued
     on the current stream instead of synchronizing like a pageable copy."""
+    written = ints_by_kernel(args, dtype=dtype, device=device)
+    if written is not None:
+        return written
     pin = is_pin_memory_available(device)
     return torch.tensor(args, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
 

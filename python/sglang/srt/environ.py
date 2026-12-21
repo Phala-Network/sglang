@@ -826,6 +826,10 @@ class Envs:
     # forward; typically KV-cache transfers that use DMA instead of a 2-block SM
     # copy kernel, so as not to disturb persistent kernels.
     SGLANG_ENABLE_MLP_SYNC_METADATA_FILL = EnvBool(False)
+    # Write host integer lists (async_h2d, up to 256 values) and the metadata above
+    # with a kernel launch. Under Confidential Computing async_h2d otherwise copies
+    # from pageable memory and waits for all work queued on the stream.
+    SGLANG_OPT_H2D_INTS_BY_KERNEL = EnvBool(False)
     # PP: skip output send/recv when the entire batch consists of non-final chunked prefill requests,
     # since process_batch_result_prefill discards next_token_ids for those anyway.
     SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM = EnvBool(False)

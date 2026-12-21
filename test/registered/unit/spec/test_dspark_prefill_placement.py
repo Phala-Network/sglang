@@ -78,6 +78,26 @@ def _ring_marks(*, resets, token_indices=None):
 
 
 class TestDsparkPrefillPlacement(CustomTestCase):
+    def test_packed_lengths_place_the_same_tokens(self):
+        """The one-launch form carries both length lists; swapping or misaligning
+        them would write the draft's KV at other positions."""
+        with (
+            patch.object(
+                dspark_kv_inject,
+                "ints_by_kernel",
+                side_effect=lambda ints, *, dtype, **_: torch.tensor(ints, dtype=dtype),
+            ),
+            patch.object(
+                dspark_kv_inject,
+                "compute_position",
+                wraps=dspark_kv_inject.compute_position,
+            ) as placed,
+        ):
+            _ring_marks(resets=None)
+        _, prefix_lens, extend_lens, _ = placed.call_args.args
+        self.assertEqual(prefix_lens.tolist(), [0, 512, 256])
+        self.assertEqual(extend_lens.tolist(), [2, 2, 2])
+
     def test_new_requests_are_marked_without_a_late_host_copy(self):
         self.assertEqual(_ring_marks(resets=[True, False, True]), {5: 0, 7: 256})
 

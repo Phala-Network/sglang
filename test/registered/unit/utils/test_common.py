@@ -10,11 +10,14 @@ import numpy as np
 import torch
 from PIL import ExifTags, Image, ImageOps
 
+from sglang.kernels.ops.memory import small_copy
+from sglang.srt.environ import envs
 from sglang.srt.multimodal.media_io import _load_image, load_image
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
     async_h2d_tensor,
+    ints_by_kernel,
     is_cuda,
     is_gfx95_supported,
     is_gfx942_supported,
@@ -31,6 +34,41 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
+
+
+class TestIntsByKernel(CustomTestCase):
+    def test_only_kernel_safe_lists_skip_the_copy(self):
+        """A captured launch would replay stale values, and wide values or long lists
+        would compile a kernel per request shape; those must keep the copy."""
+
+        def written(values, *, on=True, capturing=False, dtype=torch.int32):
+            with (
+                envs.SGLANG_OPT_H2D_INTS_BY_KERNEL.override(on),
+                mock.patch("sglang.srt.utils.device.is_cuda", return_value=True),
+                mock.patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=capturing
+                ),
+                mock.patch.object(small_copy, "compile_host_int_kernels"),
+                mock.patch.object(
+                    small_copy, "host_ints_to_device", side_effect=lambda v, *_: v
+                ),
+            ):
+                return ints_by_kernel(values, dtype=dtype, device=torch.device("cuda"))
+
+        widest = [-(1 << 27), (1 << 27) - 1]
+        self.assertEqual(written(widest), widest)
+        self.assertEqual(written([7] * 256, dtype=torch.int64), [7] * 256)
+        for kept in (
+            written([1], on=False),
+            written([1], capturing=True),
+            written([1], dtype=torch.float32),
+            written([]),
+            written([7] * 257),
+            written([1, 1 << 27]),
+            written([1, 2.5]),
+            written([[1, 2]]),
+        ):
+            self.assertIsNone(kept)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")

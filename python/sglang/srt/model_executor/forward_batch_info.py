@@ -48,7 +48,7 @@ import torch
 
 from sglang.kernels.ops.attention.clamp_position import clamp_position
 from sglang.kernels.ops.attention.position import compute_position_triton
-from sglang.kernels.ops.memory.small_copy import write_host_ints
+from sglang.kernels.ops.memory.small_copy import host_ints_to_device, write_host_ints
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
@@ -167,35 +167,6 @@ def _build_forward_token_modalities(
     ).to(device, non_blocking=True)
 
 
-# write_host_ints passes every value as a kernel argument; one launch carries at
-# most this many, so its arguments stay far below the kernel parameter limit.
-_HOST_INTS_PER_LAUNCH = 256
-
-
-def _host_ints_to_device(values: List[int], dtype: torch.dtype, device) -> torch.Tensor:
-    """A 1-D ``dtype`` CUDA tensor holding ``values``, written by kernels that take
-    the values as arguments. Unlike a pinned host-to-device copy, the write never
-    queues on a copy engine behind bulk host-to-device transfers.
-
-    The kernel writes a buffer padded to a power of two (or to whole launches past
-    one launch), so a varying length compiles a bounded set of kernels; the
-    result is the buffer's leading ``len(values)`` elements.
-    """
-    n = len(values)
-    if n == 0:
-        return torch.empty(0, dtype=dtype, device=device)
-    if n <= _HOST_INTS_PER_LAUNCH:
-        size = 1 << (n - 1).bit_length()
-    else:
-        size = -(-n // _HOST_INTS_PER_LAUNCH) * _HOST_INTS_PER_LAUNCH
-    padded = list(values) + [0] * (size - n)
-    out = torch.empty(size, dtype=dtype, device=device)
-    for start in range(0, size, _HOST_INTS_PER_LAUNCH):
-        stop = min(start + _HOST_INTS_PER_LAUNCH, size)
-        write_host_ints((out[start:stop],), (padded[start:stop],))
-    return out[:n]
-
-
 def direct_load_back_ints_to_device(values, device, *, non_blocking=None):
     if (
         is_cuda()
@@ -204,7 +175,7 @@ def direct_load_back_ints_to_device(values, device, *, non_blocking=None):
         and get_disagg().disaggregation_decode_host_receive_threshold < 1
         and get_memory().hicache_io_backend == "direct"
     ):
-        return _host_ints_to_device(values, torch.int64, device)
+        return host_ints_to_device(values, torch.int64, device)
     pin = is_pin_memory_available(device)
     return torch.tensor(values, dtype=torch.int64, pin_memory=pin).to(
         device, non_blocking=pin if non_blocking is None else non_blocking
@@ -213,11 +184,12 @@ def direct_load_back_ints_to_device(values, device, *, non_blocking=None):
 
 def _kernel_writes_metadata(device) -> bool:
     """Whether kernels write the forward's small metadata instead of pinned
-    host-to-device copies: SGLANG_ENABLE_MLP_SYNC_METADATA_FILL, on CUDA."""
+    host-to-device copies: SGLANG_ENABLE_MLP_SYNC_METADATA_FILL or
+    SGLANG_OPT_H2D_INTS_BY_KERNEL, on CUDA."""
     return (
         envs.SGLANG_ENABLE_MLP_SYNC_METADATA_FILL.get()
-        and torch.device(device).type == "cuda"
-    )
+        or envs.SGLANG_OPT_H2D_INTS_BY_KERNEL.get()
+    ) and torch.device(device).type == "cuda"
 
 
 def _maybe_build_forward_token_modalities(
@@ -1334,10 +1306,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     # Written by kernels: a pinned host-to-device copy would queue
                     # on the copy engine behind bulk transfers (such as host KV
                     # load-backs) and hold up this forward.
-                    ret.extend_seq_lens = _host_ints_to_device(
+                    ret.extend_seq_lens = host_ints_to_device(
                         extend_seq_lens, torch.int32, device
                     )
-                    ret.extend_prefix_lens = _host_ints_to_device(
+                    ret.extend_prefix_lens = host_ints_to_device(
                         extend_prefix_lens, torch.int32, device
                     )
                 else:
@@ -1491,8 +1463,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             num_tokens = 0
         if enable_num_token_non_padded():
             if _kernel_writes_metadata(device):
-                # A kernel writes the 0-dim count; see _host_ints_to_device.
-                self.global_num_token_non_padded = _host_ints_to_device(
+                # A kernel writes the 0-dim count; see host_ints_to_device.
+                self.global_num_token_non_padded = host_ints_to_device(
                     [num_tokens], torch.int32, device
                 ).squeeze(0)
             else:

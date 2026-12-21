@@ -1,3 +1,5 @@
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
@@ -171,3 +173,40 @@ def write_host_ints(dsts, values):
     # 1, so one compiled kernel serves all values of a given shape.
     encoded = tuple(tuple(16 * int(v) + 3 for v in row) for row in values)
     _write_host_ints_kernel[(1,)](tuple(dsts), encoded, num_warps=1)
+
+
+# write_host_ints passes every value as a kernel argument; one launch carries at
+# most this many, so its arguments stay far below the kernel parameter limit.
+HOST_INTS_PER_LAUNCH = 256
+
+
+def host_ints_to_device(values, dtype, device):
+    """A 1-D ``dtype`` CUDA tensor holding ``values``, written by kernels that take
+    the values as arguments. Unlike a pinned host-to-device copy, the write never
+    queues on a copy engine behind bulk host-to-device transfers.
+
+    The kernel writes a buffer padded to a power of two (or to whole launches past
+    one launch), so a varying length compiles a bounded set of kernels; the
+    result is the buffer's leading ``len(values)`` elements.
+    """
+    n = len(values)
+    if n == 0:
+        return torch.empty(0, dtype=dtype, device=device)
+    if n <= HOST_INTS_PER_LAUNCH:
+        size = 1 << (n - 1).bit_length()
+    else:
+        size = -(-n // HOST_INTS_PER_LAUNCH) * HOST_INTS_PER_LAUNCH
+    padded = list(values) + [0] * (size - n)
+    out = torch.empty(size, dtype=dtype, device=device)
+    for start in range(0, size, HOST_INTS_PER_LAUNCH):
+        stop = min(start + HOST_INTS_PER_LAUNCH, size)
+        write_host_ints((out[start:stop],), (padded[start:stop],))
+    return out[:n]
+
+
+@lru_cache(maxsize=None)
+def compile_host_int_kernels(device):
+    """Compile every kernel a one-launch host_ints_to_device can need, once."""
+    for dtype in (torch.int32, torch.int64):
+        for bits in range(HOST_INTS_PER_LAUNCH.bit_length()):
+            host_ints_to_device([0] * (1 << bits), dtype, device)

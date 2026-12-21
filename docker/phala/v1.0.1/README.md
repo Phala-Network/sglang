@@ -127,3 +127,17 @@ kernel, so results can differ in the last bits. Before setting it in a profile:
   the logged peak growth.
 - Compare the prefill graph timing. `deepseek_v4_attention_with_output` must be gone
   from the breaks of buckets up to 1024 tokens, and the pass must be faster.
+
+`SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS=1` runs the compressor and candidate
+indexer projections inside the graph over all bucket rows. GEMMs pick their algorithm
+by row count, so the projections can round differently from the eager ones, and the
+compressed KV and index keys they produce stay in the prefix cache. Before setting it:
+
+- Repeat the first two checks above with this switch alone, at lengths up to the
+  ceiling, and include LoRA and base requests in one batch.
+- Prefill a prompt whole, then again in chunks that end in different buckets. Compare
+  greedy tokens of a follow-up turn on each cached prefix, with the switch off and on.
+- Check the startup memory guard at 8192 and 32768: the graph pool may grow by up to
+  16 KiB per token of the ceiling, 512 MiB at 32768.
+- `_low_ratio_source_projections` must be gone from the timing report's breaks,
+  except in the late-layer tail with bounded replay on.

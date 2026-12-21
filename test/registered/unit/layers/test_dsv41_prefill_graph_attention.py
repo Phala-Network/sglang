@@ -1,12 +1,14 @@
-"""Prefill attention kept inside the CUDA graph runs over padding rows, so replays
-must neutralize those rows' inputs and outputs whatever an earlier request left."""
+"""Prefill work kept inside the CUDA graph runs over padding rows, so replays must
+neutralize those rows' inputs and outputs whatever an earlier request left."""
 
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import deepseek_v4_backend as backend_module
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     DeepseekV4AttnBackend,
@@ -48,12 +50,17 @@ def _core(rows: int, fill: int) -> DSV4AttnMetadata:
 
 
 def _batch(rows: int, live: int, fill: int):
+    positions = torch.arange(rows) + fill
+    positions[live:] = 0
     return SimpleNamespace(
         rows=rows,
+        positions=positions,
         fill=fill,
         global_num_token_non_padded_cpu=live,
         forward_mode=ForwardMode.EXTEND,
         attn_cp_metadata=None,
+        encoder_swa_replay=False,
+        out_cache_loc=torch.zeros(rows, dtype=torch.int64),
     )
 
 
@@ -97,7 +104,7 @@ def _backend(limit: int = LIMIT) -> DeepseekV4AttnBackend:
                 v_head_dim=512,
                 context_len=1024,
                 hf_text_config=SimpleNamespace(
-                    model_type="deepseek_v41", index_n_heads=32
+                    model_type="deepseek_v41", index_n_heads=32, index_head_dim=8
                 ),
             ),
         )
@@ -106,7 +113,10 @@ def _backend(limit: int = LIMIT) -> DeepseekV4AttnBackend:
     backend._graph_attention_max_rows = limit
 
     def build(batch, *, max_seq_len_override, use_prefill_cuda_graph):
-        return DSV4Metadata(_core(batch.rows, batch.fill), indexer_metadata=None)
+        metadata = DSV4Metadata(_core(batch.rows, batch.fill), indexer_metadata=None)
+        metadata.low_ratio_req_indices = torch.zeros(batch.rows, dtype=torch.int64)
+        metadata.low_ratio_pos_i64 = batch.positions
+        return metadata
 
     # The page and index planners need CUDA kernels.
     backend._build_forward_metadata = build
@@ -114,7 +124,26 @@ def _backend(limit: int = LIMIT) -> DeepseekV4AttnBackend:
     return backend
 
 
-class TestPrefillGraphAttention(CustomTestCase):
+class _Recorder(TorchDispatchMode):
+    """A CUDA graph on the CPU: ``replay`` runs the same ops on the same addresses."""
+
+    def __init__(self):
+        super().__init__()
+        self._ops = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        self._ops.append((func, args, kwargs or {}, out))
+        return out
+
+    def replay(self):
+        for func, args, kwargs, out in self._ops:
+            new = func(*args, **kwargs)
+            if new.data_ptr() != out.data_ptr():
+                out.copy_(new)
+
+
+class _PrefillGraphCase(CustomTestCase):
     def setUp(self):
         super().setUp()
         override = get_context().override_server_args(page_size=256)
@@ -132,6 +161,8 @@ class TestPrefillGraphAttention(CustomTestCase):
         )
         return batch
 
+
+class TestPrefillGraphAttention(_PrefillGraphCase):
     def test_only_small_buckets_leave_the_sparse_path(self):
         backend = _backend()
         for rows, captured in ((LIMIT + 1, False), (LIMIT, True), (4, True)):
@@ -205,6 +236,75 @@ class TestPrefillGraphAttention(CustomTestCase):
         self.assertEqual(len(set(map(id, first))), 1)
         self.assertEqual(len(set(map(id, second))), 1)
         self.assertIsNot(first[0], second[0])
+
+
+class TestPrefillGraphProjections(_PrefillGraphCase):
+    def test_replays_project_live_rows_and_zero_padding(self):
+        rows, hidden = LIMIT, 6
+        generator = torch.Generator().manual_seed(0)
+        weight = lambda n: torch.randn(hidden, n, generator=generator)
+        kv, score, q, w = weight(512), weight(512), weight(32 * 8), weight(32)
+        layer = SimpleNamespace(
+            layer_id=2,
+            compress_ratio=2,
+            freqs_cis=torch.arange(1.0, 65.0),
+            compressor=SimpleNamespace(
+                use_fused_gate=False, project=lambda x: (x @ kv, x @ score)
+            ),
+            indexer=SimpleNamespace(
+                uses_candidates=True,
+                queries=lambda x, f: (x @ q).view(-1, 32, 8) * f.view(-1, 1, 1),
+                head_weights=lambda x: x @ w,
+            ),
+        )
+        # Attention stays at its breaks: only the projections need the padding flags.
+        backend = _backend(limit=0)
+        backend.low_ratios = (2,)
+        x, q_lora = torch.zeros(rows, hidden), torch.zeros(rows, hidden)
+        with (
+            envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS.override(True),
+            patch.object(DeepseekV4AttnBackend, "low_ratio_prefill_graph", True),
+            patch.object(backend, "_low_ratio_in_prefill_graph", return_value=True),
+            patch.object(backend, "_low_ratio_compress_torch") as compress,
+            patch.object(backend, "_low_ratio_index_topk_captured") as index,
+            patch.object(
+                backend_module,
+                "_bcg_low_ratio_source_projections",
+                side_effect=AssertionError("the projections ended a graph segment"),
+            ),
+        ):
+            metadata = self._capture(backend, rows)
+            self.assertFalse(backend.captures_prefill_attention())
+            with _Recorder() as graph:
+                backend.forward_low_ratio_sources(
+                    layer=layer,
+                    x=x,
+                    q_lora=q_lora,
+                    positions=metadata.low_ratio_pos_i64,
+                    forward_batch=_batch(rows, live=rows, fill=1),
+                )
+            projected = (
+                *compress.call_args.kwargs["projected"],
+                *index.call_args.args[1:],
+            )
+            for live in (rows, 5, 0, 9):
+                batch = self._replay(
+                    backend, metadata, rows=rows, live=live, fill=10 + live
+                )
+                for source in (x, q_lora):
+                    source.normal_(generator=generator)
+                    source[live:] = float("nan")
+                graph.replay()
+                freqs = layer.freqs_cis[batch.positions]
+                expected = (
+                    x @ kv,
+                    x @ score,
+                    layer.indexer.queries(q_lora, freqs),
+                    x @ w,
+                )
+                for got, want in zip(projected, expected, strict=True):
+                    torch.testing.assert_close(got[:live], want[:live].to(got.dtype))
+                    self.assertTrue((got[live:] == 0).all())
 
 
 if __name__ == "__main__":

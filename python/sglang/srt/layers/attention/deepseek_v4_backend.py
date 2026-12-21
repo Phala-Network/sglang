@@ -411,12 +411,32 @@ def _low_ratio_source_projections(
         for buf in bufs.values():
             buf.zero_()
         return
+    _project_low_ratio_sources(
+        layer, x[:real], q_lora, positions[:real], put, run_compressor, run_indexer
+    )
 
+
+def _captured_low_ratio_source_projections(
+    layer, x, q_lora, positions, bufs, run_compressor, run_indexer, graph_inputs
+):
+    """The same buffers, computed inside the graph over every bucket row."""
+
+    def put(name, value):
+        graph_inputs.zero_padding_(bufs[name].copy_(value))
+
+    _project_low_ratio_sources(
+        layer, x, q_lora, positions, put, run_compressor, run_indexer
+    )
+
+
+def _project_low_ratio_sources(
+    layer, x, q_lora, positions, put, run_compressor, run_indexer
+):
     if run_compressor and layer.compressor is not None:
         if layer.compressor.use_fused_gate:
-            put("kv_score", layer.compressor.project_fused(x[:real]))
+            put("kv_score", layer.compressor.project_fused(x))
         else:
-            kv, score = layer.compressor.project(x[:real])
+            kv, score = layer.compressor.project(x)
             put("kv", kv)
             if score is not None:
                 put("score", score)
@@ -424,8 +444,9 @@ def _low_ratio_source_projections(
         # Only the captured consumers read these; a full top-k layer projects
         # once inside its eager break (index_q_and_weights), so skip them there.
         indexer = layer.indexer
-        put("q", indexer.queries(q_lora[:real], layer.freqs_cis[positions[:real]]))
-        put("w", indexer.head_weights(x[:real]))
+        rows = x.shape[0]
+        put("q", indexer.queries(q_lora[:rows], layer.freqs_cis[positions]))
+        put("w", indexer.head_weights(x))
 
 
 def _prefill_graph_full_topk(layer, x, q_lora, pos, table):
@@ -3485,7 +3506,12 @@ class DeepseekV4AttnBackend(
             rows <= self._graph_attention_max_rows
             and forward_batch.forward_mode.is_extend_without_speculative()
         )
-        if not attention:
+        projections = (
+            envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS.get()
+            and self.low_ratio_prefill_graph
+            and get_parallel().attn_cp_size == get_parallel().attn_dp_size == 1
+        )
+        if not attention and not projections:
             return
         shared = self._prefill_graph_inputs
         if shared is None or shared.padding.shape[0] < rows:
@@ -3496,7 +3522,9 @@ class DeepseekV4AttnBackend(
                 swa_width=core.swa_page_indices.shape[1],
                 device=self.device,
             )
-        metadata.prefill_graph_inputs = shared.leading_rows(rows, attention=attention)
+        metadata.prefill_graph_inputs = shared.leading_rows(
+            rows, attention=attention, projections=projections
+        )
         self._refresh_prefill_graph_inputs(metadata, forward_batch)
 
     @staticmethod
@@ -3791,9 +3819,22 @@ class DeepseekV4AttnBackend(
                 and layer.indexer is not None
                 and layer.indexer.uses_candidates
             )
-            _bcg_low_ratio_source_projections(
-                layer, x, q_lora, pos, bufs, run_compressor, captured_index
-            )
+            graph_inputs = meta.prefill_graph_inputs
+            if graph_inputs is not None and graph_inputs.captures_projections:
+                _captured_low_ratio_source_projections(
+                    layer,
+                    x,
+                    q_lora,
+                    pos,
+                    bufs,
+                    run_compressor,
+                    captured_index,
+                    graph_inputs,
+                )
+            else:
+                _bcg_low_ratio_source_projections(
+                    layer, x, q_lora, pos, bufs, run_compressor, captured_index
+                )
             if run_compressor and layer.compressor is not None:
                 if layer.compressor.use_fused_gate:
                     self._low_ratio_compress_fused(

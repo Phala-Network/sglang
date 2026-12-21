@@ -214,6 +214,10 @@ with (
         assert budget(text.compress_ratios, ceiling, graph_attention_rows=1024)[
             0
         ] < budget(text.compress_ratios, ceiling)[0] + (80 << 20)
+        assert (
+            budget(text.compress_ratios, ceiling, graph_projections=True)[0]
+            <= budget(text.compress_ratios, ceiling)[0] + ceiling * (16 << 10) + ceiling
+        )
         shared, reserve = budget(text.compress_ratios, ceiling)
         assert shared > ceiling * 64 * 512 * 2 and reserve >= 2 << 30
         _check_prefill_memory("before capture", 14, shared + reserve)
@@ -270,6 +274,7 @@ with (
         assert switch.is_set() and switch.get() == expected
     # Off until the GPU checks in README.md pass.
     assert not envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS.get()
+    assert not envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS.get()
     assert envs.SGLANG_ENGRAM_DROP_PAGE_CACHE.get() == (
         "auto" if optimized else "always"
     )

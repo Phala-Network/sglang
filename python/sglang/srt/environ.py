@@ -2429,6 +2429,9 @@ class Envs:
     # DeepSeek-V4.1 prefill graph: buckets up to this many tokens run paged FlashMLA
     # attention inside the graph instead of sparse prefill at a break per layer. 0: off.
     SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS = EnvInt(0)
+    # DeepSeek-V4.1 prefill graph: project the compressor and candidate indexer inputs
+    # inside the graph, over the padding rows too, instead of at a break per source.
+    SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS = EnvBool(False)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)

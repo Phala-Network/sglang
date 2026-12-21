@@ -15,16 +15,21 @@ class PrefillGraphInputs(msgspec.Struct, frozen=True):
     # stays at an eager break.
     swa_page_indices: torch.Tensor | None = None
     swa_topk_lengths: torch.Tensor | None = None
+    # Compressor and candidate indexer projections run in the graph too.
+    captures_projections: bool = False
 
     @property
     def captures_attention(self) -> bool:
         return self.swa_page_indices is not None
 
-    def leading_rows(self, rows: int, *, attention: bool) -> "PrefillGraphInputs":
+    def leading_rows(
+        self, rows: int, *, attention: bool, projections: bool
+    ) -> "PrefillGraphInputs":
         return PrefillGraphInputs(
             padding=self.padding[:rows],
             swa_page_indices=self.swa_page_indices[:rows] if attention else None,
             swa_topk_lengths=self.swa_topk_lengths[:rows] if attention else None,
+            captures_projections=projections,
         )
 
     def refresh(

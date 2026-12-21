@@ -2746,7 +2746,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return None
         return SegmentTimer(
-            new_event=lambda: self.device_module.Event(enable_timing=True)
+            new_event=lambda: self.device_module.Event(enable_timing=True),
+            rank=get_parallel().tp_rank,
         )
 
     def _wait_for_layer_loads(self) -> None:

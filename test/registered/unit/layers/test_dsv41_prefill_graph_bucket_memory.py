@@ -12,7 +12,10 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     DSV4AttnMetadata,
     DSV4Metadata,
 )
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.models.deepseek_v4 import MQALayer
+from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -42,16 +45,50 @@ def _core(rows: int) -> DSV4AttnMetadata:
 
 
 def _backend() -> DeepseekV4AttnBackend:
-    backend = object.__new__(DeepseekV4AttnBackend)
-    backend.low_ratios = ()
-    backend.prefill_candidates = None
-    backend.enable_decoder_swa_bounded_replay = False
-    backend._bcg_live_metadata = None
-    backend._bcg_tail_metadata = {}
-    backend.token_to_kv_pool = SimpleNamespace(
-        request_window=None, swa_req_ring_size=None
+    ratios = [0]
+    pool = DeepSeekV4TokenToKVPool(
+        max_num_reqs=2,
+        swa_size=1024,
+        c4_size=0,
+        c128_size=0,
+        c4_state_pool_size=0,
+        c128_state_pool_size=0,
+        page_size=256,
+        swa_page_size=256,
+        dtype=torch.float8_e4m3fn,
+        c4_state_dtype=torch.float32,
+        c128_state_dtype=torch.float32,
+        qk_nope_head_dim=448,
+        qk_rope_head_dim=64,
+        indexer_head_dim=128,
+        layer_num=len(ratios),
+        device="cpu",
+        enable_memory_saver=False,
+        compression_ratios=ratios,
+        full_size=1024,
     )
-    backend._prefill_graph_context_width = lambda batch: 1024
+    backend = DeepseekV4AttnBackend(
+        SimpleNamespace(
+            device="cpu",
+            dtype=torch.bfloat16,
+            page_size=256,
+            token_to_kv_pool=pool,
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.zeros(2, 1024, dtype=torch.int32), row_width=1024
+            ),
+            hisparse_coordinator=None,
+            is_draft_worker=False,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            model_config=SimpleNamespace(
+                head_dim=512,
+                v_head_dim=512,
+                context_len=1024,
+                hf_text_config=SimpleNamespace(
+                    model_type="deepseek_v41", index_n_heads=32
+                ),
+            ),
+        )
+    )
 
     def build(batch, *, max_seq_len_override, use_prefill_cuda_graph):
         metadata = DSV4Metadata(_core(batch.rows), indexer_metadata=None)
@@ -59,7 +96,9 @@ def _backend() -> DeepseekV4AttnBackend:
         metadata.low_ratio_index_plans = {}
         return metadata
 
+    # The page and index planners need CUDA kernels.
     backend._build_forward_metadata = build
+    backend._prefill_graph_context_width = lambda batch: 1024
     return backend
 
 
@@ -83,6 +122,12 @@ def _replay(backend, metadata, rows: int) -> None:
 
 
 class TestPrefillGraphBucketMemory(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        override = get_context().override_server_args(page_size=256)
+        override.install()
+        self.addCleanup(override.restore)
+
     def test_buckets_share_the_largest_padded_query_buffer(self):
         backend = _backend()
         captured = [_capture(backend, rows) for rows in (32, 16, 4)]

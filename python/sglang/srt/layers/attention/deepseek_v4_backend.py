@@ -785,6 +785,25 @@ class DSV4AttnMetadata:
             ],
         )
 
+    # Replaced, not copied, by every breakable-graph replay.
+    _BCG_PER_REPLAY_FIELDS = (
+        "page_table",
+        "swa_page_indices",
+        "swa_topk_lengths",
+        "c128_page_indices",
+        "c128_topk_lengths_clamp1",
+        "c0_flashmla_metadata",
+        "c1_flashmla_metadata",
+        "c2_flashmla_metadata",
+        "c4_flashmla_metadata",
+        "c128_flashmla_metadata",
+        # Reset eager-only caches so a replay cannot reuse another shape.
+        "trtllm_prefill_qmeta",
+        "trtllm_prefill_swa_lens",
+        "trtllm_prefill_c4_indices",
+        "trtllm_prefill_c128",
+    )
+
     def refresh_for_breakable_cuda_graph_replay_(self, other: DSV4AttnMetadata) -> None:
         assert self.index_topk == other.index_topk
         assert self.page_size == other.page_size
@@ -814,23 +833,6 @@ class DSV4AttnMetadata:
             "trtllm_c128_indices",
             "trtllm_c128_lens",
         ]
-        reference_assign_fields = [
-            "page_table",
-            "swa_page_indices",
-            "swa_topk_lengths",
-            "c128_page_indices",
-            "c128_topk_lengths_clamp1",
-            "c0_flashmla_metadata",
-            "c1_flashmla_metadata",
-            "c2_flashmla_metadata",
-            "c4_flashmla_metadata",
-            "c128_flashmla_metadata",
-            # Reset eager-only caches so a replay cannot reuse another shape.
-            "trtllm_prefill_qmeta",
-            "trtllm_prefill_swa_lens",
-            "trtllm_prefill_c4_indices",
-            "trtllm_prefill_c128",
-        ]
         if self.request_window_layout is not None:
             self.request_window_layout.copy_(other.request_window_layout)
         # Keep graph-captured tensor objects alive for fields that captured
@@ -852,7 +854,7 @@ class DSV4AttnMetadata:
 
         # Safe to replace: captured kernels read only the per-replay objects, or
         # the field is produced in-graph before the attention graph break reads it.
-        for field_name in reference_assign_fields:
+        for field_name in self._BCG_PER_REPLAY_FIELDS:
             setattr(self, field_name, getattr(other, field_name))
 
     def init_compression_metadata(
@@ -1276,6 +1278,16 @@ class DSV4Metadata:
             )
         self.sparse_prefill_cache = None
 
+    def release_breakable_cuda_graph_replay_state_(self) -> None:
+        """Drop what the next replay of this bucket rebuilds, so an idle bucket
+        holds only the tensors its graphs read by address."""
+        core = self.core_attn_metadata
+        for field_name in core._BCG_PER_REPLAY_FIELDS:
+            setattr(core, field_name, None)
+        self.low_ratio_k_slots = None
+        self.low_ratio_index_plans = None
+        self.sparse_prefill_cache = None
+
 
 @dataclass
 class DSV4RawVerifyMetadata:
@@ -1449,6 +1461,8 @@ class DeepseekV4AttnBackend(
         self._bcg_tail_buffers: Optional[tuple] = None
         self._bcg_tail_metadata: Dict[int, DSV4Metadata] = {}
         self._bcg_tail_num_token_non_padded: Optional[torch.Tensor] = None
+        # The prefill graph bucket captured or replayed last.
+        self._bcg_live_metadata: Optional[DSV4Metadata] = None
         # Prefill CUDA graph source projection buffers per ratio, newest first.
         self._source_proj_bufs: Dict[int, list] = {}
         self.dsv4_prefill_backend = getattr(kernel, "dsv4_prefill_backend", "auto")
@@ -3370,11 +3384,17 @@ class DeepseekV4AttnBackend(
         self, forward_batch: ForwardBatch
     ):
         max_seq_len = self._prefill_graph_context_width(forward_batch)
+        previous = self._release_bcg_live_metadata()
         self.forward_metadata = self._build_forward_metadata(
             forward_batch,
             max_seq_len_override=max_seq_len,
             use_prefill_cuda_graph=True,
         )
+        self._bcg_live_metadata = self.forward_metadata
+        if previous is not None:
+            # Buckets replay serially and rewrite the real heads before each read,
+            # so they share the first (largest) capture's zero-padded buffer.
+            self.forward_metadata.q_pad_buffer = previous.q_pad_buffer
         if self._prefill_graph_translates_swa_loc(self.forward_metadata):
             # Every layer's store reads this buffer; replay refreshes it in place.
             self.forward_metadata.core_attn_metadata.swa_out_cache_loc = (
@@ -3401,6 +3421,12 @@ class DeepseekV4AttnBackend(
                     forward_batch.out_cache_loc.shape[0], ratio
                 )
         return self.forward_metadata
+
+    def _release_bcg_live_metadata(self) -> Optional[DSV4Metadata]:
+        previous = self._bcg_live_metadata
+        if previous is not None:
+            previous.release_breakable_cuda_graph_replay_state_()
+        return previous
 
     def _prefill_graph_translates_swa_loc(self, metadata: DSV4Metadata) -> bool:
         return (
@@ -3482,12 +3508,14 @@ class DeepseekV4AttnBackend(
             static_forward_batch if static_forward_batch is not None else forward_batch
         )
         max_seq_len = self._prefill_graph_context_width(metadata_batch)
+        assert isinstance(capture_metadata, DSV4Metadata)
+        self._release_bcg_live_metadata()
+        self._bcg_live_metadata = capture_metadata
         static_metadata = self._build_forward_metadata(
             metadata_batch,
             max_seq_len_override=max_seq_len,
             use_prefill_cuda_graph=True,
         )
-        assert isinstance(capture_metadata, DSV4Metadata)
         capture_metadata.refresh_for_breakable_cuda_graph_replay_(static_metadata)
         if self._prefill_graph_translates_swa_loc(static_metadata):
             capture_metadata.core_attn_metadata.swa_out_cache_loc.copy_(
@@ -3517,6 +3545,7 @@ class DeepseekV4AttnBackend(
         rows = self._prefill_graph_tail_block_rows(forward_batch)
         held = self._bcg_tail_metadata.get(rows)
         if held is None:
+            fresh.q_pad_buffer = self.forward_metadata.q_pad_buffer
             self._bcg_tail_metadata[rows] = fresh
             return fresh
         held.refresh_for_breakable_cuda_graph_replay_(fresh)

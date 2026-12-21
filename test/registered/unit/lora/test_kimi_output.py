@@ -133,9 +133,7 @@ def test_moe_tail(tmp_path):
 
     artifact(tmp_path)
     adapter = OutputAdapter(register(tmp_path), "cpu")
-    moe = KimiK3MoE.__new__(KimiK3MoE)
-    moe.layer_idx = 92
-    moe.output_adapter = adapter
+    moe = SimpleNamespace(layer_idx=92, output_adapter=adapter)
     adapter.prepare(batch(ForwardMode.TARGET_VERIFY, [adapter.uid, None], 8))
     routed = torch.ones(8, 7168, dtype=torch.bfloat16)
     shared = torch.full_like(routed, 2**-8)
@@ -150,10 +148,10 @@ def test_moe_tail(tmp_path):
     reference = base.double() + (base.double() @ a.double().T) @ b.double()
     expected = base + prefix
     with capture_lora_variant("nolora"):
-        stock = moe._finish_latent(routed.clone(), shared, prefix)
+        stock = KimiK3MoE._finish_latent(moe, routed.clone(), shared, prefix)
     assert torch.equal(stock.view(torch.uint8), expected.view(torch.uint8))
     expected[:4] = reference[:4].bfloat16() + prefix[:4]
-    actual = moe._finish_latent(routed, shared, prefix)
+    actual = KimiK3MoE._finish_latent(moe, routed, shared, prefix)
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
@@ -226,16 +224,17 @@ def test_integrity_and_namespace(tmp_path):
 def test_fixed_adapter_admission_uses_device_slots():
     from sglang.srt.managers.scheduler import Scheduler
 
-    scheduler = Scheduler.__new__(Scheduler)
-    scheduler.lora_drainer = None
-    scheduler.enable_lora_overlap_loading = False
-    scheduler.max_device_loras = 2
-    scheduler.tp_worker = SimpleNamespace(
-        model_runner=SimpleNamespace(output_adapter=object())
+    scheduler = SimpleNamespace(
+        lora_drainer=None,
+        enable_lora_overlap_loading=False,
+        max_device_loras=2,
+        tp_worker=SimpleNamespace(
+            model_runner=SimpleNamespace(output_adapter=object())
+        ),
     )
     request = SimpleNamespace(lora_id="demo")
-    assert scheduler.can_schedule_lora_req(request, {None})
-    assert not scheduler.can_schedule_lora_req(request, {None, "other"})
+    assert Scheduler.can_schedule_lora_req(scheduler, request, {None})
+    assert not Scheduler.can_schedule_lora_req(scheduler, request, {None, "other"})
 
 
 def test_invalid_routing():
@@ -269,11 +268,14 @@ def test_untrusted_lora_fields():
     from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
-    manager = TokenizerManager.__new__(TokenizerManager)
     for cls in (GenerateReqInput, EmbeddingReqInput):
         with pytest.raises(ValueError, match="lora_id"):
             asyncio.run(
-                anext(manager.generate_request(cls(text="a", lora_id="forged")))
+                anext(
+                    TokenizerManager.generate_request(
+                        SimpleNamespace(), cls(text="a", lora_id="forged")
+                    )
+                )
             )
         for options in (
             dict(text=["a", "b"], lora_path=["demo"]),
@@ -294,7 +296,7 @@ def test_untrusted_lora_fields():
 
 def test_base_cannot_forge_adapter_namespace(tmp_path):
     from sglang.srt.managers.io_struct import GenerateReqInput
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.mem_cache.events import LoRANameTable
     from sglang.srt.runtime_context import get_context
@@ -303,8 +305,7 @@ def test_base_cannot_forge_adapter_namespace(tmp_path):
     artifact(tmp_path)
     ref = register(tmp_path)
     names = LoRANameTable.from_lora_refs([ref])
-    manager = TokenizerManager.__new__(TokenizerManager)
-    manager.enable_lora = True
+    manager = SimpleNamespace(enable_lora=True)
     manager.model_config = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
     )
@@ -313,7 +314,7 @@ def test_base_cannot_forge_adapter_namespace(tmp_path):
     def key(extra, uid=None):
         obj = GenerateReqInput(input_ids=list(tokens), extra_key=extra)
         obj.normalize_batch_and_arguments()
-        asyncio.run(manager._validate_and_resolve_lora(obj))
+        asyncio.run(TokenizerManager._validate_and_resolve_lora(manager, obj))
         req = Req(
             "r", "", tokens, SamplingParams(), lora_id=uid, extra_key=obj.extra_key
         )

@@ -16,14 +16,14 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.lora.backend.triton_backend import TritonLoRABackend
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.lora_config import get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
-from sglang.srt.lora.utils import get_hidden_dim, get_normalized_target_modules
-from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+from sglang.srt.lora.utils import get_hidden_dim
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import published_topology
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
@@ -37,10 +37,10 @@ PEFT = {
 
 
 def _model(group):
-    model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
-    nn.Module.__init__(model)
+    model = nn.Module()
     model.config = SimpleNamespace(
         model_type="deepseek_v41",
+        vocab_size=16,
         intermediate_size=16,
         first_k_dense_replace=0,
         num_hidden_layers=1,
@@ -69,24 +69,33 @@ def _model(group):
     shared = layer.mlp.shared_experts = nn.Module()
     with patch("sglang.srt.layers.linear._resolve_linear_group", return_value=None):
         shared.down_proj = RowParallelLinear(10, 16, bias=False)
-    routed = layer.mlp.experts = FusedMoE.__new__(FusedMoE)
-    nn.Module.__init__(routed)
-    routed.moe_runner_config = SimpleNamespace(is_gated=True)
+    layer.mlp.experts = FusedMoE(
+        num_experts=4, hidden_size=16, intermediate_size=10, layer_id=0, top_k=1
+    )
     return model
 
 
 @pytest.mark.parametrize("rank", [0, 1])
 def test_pinned_adapter_loads_into_rank_local_buffers(tmp_path, rank):
-    model = _model(SimpleNamespace(rank_in_group=rank, world_size=2))
     (tmp_path / "adapter_config.json").write_text(json.dumps(PEFT))
-    config = LoRAConfig(str(tmp_path))
-    manager = LoRAManager.__new__(LoRAManager)
-    manager.configs = {"unc": config}
-    manager.base_model = model
-    manager.base_hf_config = model.config
-    manager.lora_added_tokens_size = None
-    manager.lora_backend = TritonLoRABackend(1, torch.device("cuda"))
-    manager.init_lora_shapes()
+    with (
+        published_topology() as args,
+        patch.object(LoRAManager, "load_lora_weights"),
+        patch.object(LoRAManager, "init_memory_pool"),
+        patch.object(LoRAManager, "update_lora_info"),
+    ):
+        model = _model(SimpleNamespace(rank_in_group=rank, world_size=2))
+        # Exercise shape inference and wrapping before loading the rank-local weights below.
+        manager = LoRAManager(
+            model,
+            model.config,
+            1,
+            None,
+            torch.float32,
+            args,
+            lora_paths=[LoRARef("unc", "unc", str(tmp_path), False)],
+        )
+    config = manager.configs["unc"]
     targets = {
         "self_attn.wq_b",
         "down_proj",
@@ -96,7 +105,6 @@ def test_pinned_adapter_loads_into_rank_local_buffers(tmp_path, rank):
     }
     assert manager.target_modules == targets
     assert manager.max_lora_rank == 45
-    manager.init_lora_modules()
     assert {n.rsplit(".", 1)[-1] for n in manager.lora_modules[0]} == {
         target.split(".")[-1] for target in targets
     }

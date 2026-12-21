@@ -100,11 +100,9 @@ class TestTritonDecodeMetadataReuse(CustomTestCase):
         args = ([1], [0, 45], [0.0, 0.5], width)
         info = self.prepare(backend, *args)
         slots = info.weight_indices
-        manager = LoRAManager.__new__(LoRAManager)
-        manager.lora_backend = backend
-        manager.lora_modules = []
+        manager = SimpleNamespace(lora_backend=backend, lora_modules=[])
         for invalidate in (
-            lambda: manager._notify_lora_slots_updated({1}),
+            lambda: LoRAManager._notify_lora_slots_updated(manager, {1}),
             backend.reset_routing_cache,
         ):
             version = slots._version

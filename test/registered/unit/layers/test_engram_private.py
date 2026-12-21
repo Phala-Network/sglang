@@ -2,8 +2,8 @@
 
 import mmap
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from tokenizers import Tokenizer
@@ -118,19 +118,14 @@ class TestEngramPrivate(CustomTestCase):
                         ids, _ = hasher.hash_windows(
                             tokens, torch.zeros_like(tokens, dtype=torch.bool)
                         )
-                        stager = EngramPrivateStager.__new__(EngramPrivateStager)
-                        stager.embeds = embeds
-                        stager.col_lo, stager.cols = rank * 3, 3
-                        stager.record = embeds[0].records.shape[1]
-                        stager.row_starts = {
-                            "cpu": torch.tensor([e.row_start for e in embeds]).view(
-                                1, -1, 1
+                        with patch.object(torch.cuda, "Stream"):
+                            stager = EngramPrivateStager(
+                                hasher, embeds, torch.device("cpu"), n
                             )
-                        }
-                        stager.threads, stager.inline_tokens = 4, 512
-                        out = torch.empty(stager._shape(n), dtype=torch.uint8)
-                        with ThreadPoolExecutor(4) as pool:
-                            stager.pool = pool if n > 512 else None
+                        self.assertEqual(stager.col_lo, rank * 3)
+                        self.assertEqual(stager.cols, 3)
+                        out = torch.empty_like(stager.static)
+                        with stager.pool:
                             stager.gather(stager.local_ids(ids), out)
                         for i, (weight, scale) in enumerate(tables):
                             all_records = torch.cat(

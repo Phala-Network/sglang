@@ -7,10 +7,12 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.lora.backend import triton_v2_backend as triton
 from sglang.srt.lora.lora_manager import LoRAManager
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.capture_mode import capture_lora_variant
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -87,10 +89,8 @@ class TestDecodeMetadataReuse(CustomTestCase):
 
     def test_slot_notification_and_route_reset_invalidate(self):
         self.prepare()
-        manager = LoRAManager.__new__(LoRAManager)
-        manager.lora_backend = self.backend
-        manager.lora_modules = []
-        manager._notify_lora_slots_updated({1})
+        manager = SimpleNamespace(lora_backend=self.backend, lora_modules=[])
+        LoRAManager._notify_lora_slots_updated(manager, {1})
         self.prepare()
         self.backend.reset_routing_cache()
         self.prepare()
@@ -113,12 +113,27 @@ class TestDecodeMetadataReuse(CustomTestCase):
         self.assert_writes(2)
 
     def test_base_decode_replay_skips_preparation_only_with_dual_graphs(self):
-        manager = LoRAManager.__new__(LoRAManager)
-        manager.base_model = nn.Linear(1, 1)
+        args = self.enterContext(get_context().override_server_args())
+        self.enterContext(get_parallel().override(tp_rank=0))
+        model = nn.Module()
+        model.config = SimpleNamespace(
+            num_hidden_layers=1, hidden_size=8, num_attention_heads=1
+        )
+        layer = nn.Module()
+        layer.q_proj = ReplicatedLinear(8, 8, bias=False)
+        model.layers = nn.ModuleList([layer])
+        manager = LoRAManager(
+            model,
+            model.config,
+            3,
+            None,
+            torch.float32,
+            args,
+            lora_backend="triton_v2",
+            max_lora_rank=2,
+            target_modules=["q_proj"],
+        )
         manager.lora_backend = self.backend
-        manager.attn_dp_enabled = False
-        manager.max_device_loras = 3
-        manager.memory_pool = SimpleNamespace(uid_to_buffer_id={})
         batch = SimpleNamespace(
             lora_ids=[None], batch_size=1, forward_mode=ForwardMode.DECODE
         )

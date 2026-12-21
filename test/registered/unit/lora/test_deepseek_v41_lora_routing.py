@@ -1,5 +1,6 @@
 """Exercise real LoRA routing with CPU matmuls in place of CUDA kernels."""
 
+import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,22 +16,20 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_registry import LoRARef
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
     _should_record_nolora_graph,
 )
-from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 class TestDeepSeekLoRA(CustomTestCase):
     def setUp(self):
-        self.args = self.enterContext(get_context().override_server_args())
-        self.enterContext(get_parallel().override(tp_rank=0))
+        self.args = self.enterContext(published_topology())
         # CPU containers have no CUDA pinned allocator.
         for name in ("empty", "tensor"):
             factory = getattr(torch, name)
@@ -76,9 +75,9 @@ class TestDeepSeekLoRA(CustomTestCase):
         attn.wq_a = ReplicatedLinear(8, 8, bias=False)
         attn.wkv = ReplicatedLinear(8, 8, bias=False)
         layer.mlp = nn.Module()
-        routed = layer.mlp.experts = FusedMoE.__new__(FusedMoE)
-        nn.Module.__init__(routed)
-        routed.moe_runner_config = SimpleNamespace(is_gated=True)
+        layer.mlp.experts = FusedMoE(
+            num_experts=4, hidden_size=8, intermediate_size=8, layer_id=0, top_k=1
+        )
         shared = layer.mlp.shared_experts = nn.Module()
         with patch("sglang.srt.layers.linear._resolve_linear_group", return_value=None):
             attn.wq_b = ColumnParallelLinear(8, 8, bias=False)
@@ -182,3 +181,7 @@ class TestDeepSeekLoRA(CustomTestCase):
                         self.assertEqual(
                             torch.equal(outputs[1][rows], x[rows]), uid is None
                         )
+
+
+if __name__ == "__main__":
+    unittest.main()

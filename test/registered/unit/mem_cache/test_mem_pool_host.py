@@ -538,12 +538,25 @@ class TestLazyHostPoolRelease(CustomTestCase):
 
     def test_reallocated_prefixes_form_one_run(self):
         """Out-of-order frees fragmented restores even with all pages available."""
-        mla = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
-        mla.size = 8
-        mla.page_size = 2
-        mla.device = "cpu"
-        mla.lock = threading.RLock()
-        mla.clear()
+        mla = MLATokenToKVPoolHost(
+            MLAHostAllocation(
+                dtype=torch.bfloat16,
+                kv_lora_rank=4,
+                qk_rope_head_dim=2,
+                kv_cache_dim=6,
+                size_per_token=12,
+            ),
+            device_capacity_tokens=8,
+            start_layer=0,
+            end_layer=1,
+            target_layer_num=1,
+            host_to_device_ratio=0,
+            host_size=0,
+            page_size=2,
+            layout="page_first",
+            pin_memory=False,
+            host_token_capacity=8,
+        )
         for pool in (
             mla,
             self._make_logical_pool(),

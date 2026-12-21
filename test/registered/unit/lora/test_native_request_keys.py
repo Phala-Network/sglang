@@ -12,7 +12,7 @@ from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.lora.lora_registry import LoRARegistry
 from sglang.srt.managers.io_struct import GenerateReqInput
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.mem_cache.events import LoRANameTable
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -42,7 +42,12 @@ def test_native_request_keys(arch):
     uid = uuid5(NAMESPACE_URL, "demo\0/demo").hex
     assert refs[0].lora_id == uid
     names = LoRANameTable.from_lora_refs(refs)
-    manager = TokenizerManager.__new__(TokenizerManager)
+
+    class RequestManager:
+        _resolve_lora_path = TokenizerManager._resolve_lora_path
+        _validate_and_resolve_lora = TokenizerManager._validate_and_resolve_lora
+
+    manager = RequestManager()
     manager.model_config = args._model_config
     manager.lora_registry = LoRARegistry(refs)
     tokens = array("q", range(8))

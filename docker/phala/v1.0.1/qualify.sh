@@ -195,7 +195,11 @@ tests=("${run[@]}" "${cpu_env[@]}" -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixt
        -e HF_HUB_CACHE=/fixtures/hub -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider)
 "${tests[@]}" "${ds_tests[@]}"
 printf 'Four B300s are required for full serve resolution, CUDA-private Engram, DSPARK, graph capture, LoRA weight loading, and `test_v4_cuda_host_alloc_views_survive_pool_destroy`.\n' >> "$summary"
-"${tests[@]}" mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k 'swa_branch_checkpoint_keeps'
+# SWA fixtures allocate through the CPU platform. Keep the other suites on
+# the vendor platform, where importing the encoder needs no CPU-only kernels.
+"${run[@]}" "${cpu_env[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" \
+  -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider \
+  mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k swa_branch_checkpoint_keeps
 "${run[@]}" "${cpu_env[@]}" -e TRITON_INTERPRET=1 -v "$tmp/$unit:/checks:ro" \
   -v "$tmp/$recipe/kimi:/kimi:ro" -w /checks --entrypoint python "$image" \
   -m pytest -q -rs -p no:cacheprovider "${kimi_tests[@]}" /kimi/test_accept.py

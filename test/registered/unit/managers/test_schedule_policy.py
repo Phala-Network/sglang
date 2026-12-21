@@ -217,7 +217,10 @@ class TestHrrn(_ServerArgsTestCase):
         for low_first, expected in ((False, [cold, warm]), (True, [warm, cold])):
             planner = _make_planner("hrrn", priority=True, low_first=low_first)
             with patch.object(planner, "_compute_prefix_matches", return_value=set()):
-                self.assertEqual(list(planner.calc_priority([warm, cold], processed_tokens=50)), expected)
+                self.assertEqual(
+                    list(planner.calc_priority([warm, cold], processed_tokens=50)),
+                    expected,
+                )
 
     def make_req(self, rid, prompt_len, *, cached=0, arrived_at=0):
         req = _make_req(rid, "", list(range(prompt_len)))
@@ -230,6 +233,12 @@ class TestHrrn(_ServerArgsTestCase):
         with patch.object(planner, "_compute_prefix_matches", return_value=set()):
             order = planner.calc_priority(queue, processed_tokens=processed_tokens)
         return [r.rid for r in order]
+
+    def test_retracted_output_is_prefill_work(self):
+        retracted = self.make_req("retracted", 10, cached=10)
+        retracted.output_ids.extend([11, 12])
+        short = self.make_req("short", 1)
+        self.assertEqual(self.rank([retracted, short], 100), ["short", "retracted"])
 
     def test_highest_response_ratio_goes_first(self):
         # ratio = prefill tokens processed while waiting / uncached prompt tokens

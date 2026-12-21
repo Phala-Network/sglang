@@ -21,7 +21,7 @@ class HrrnRanker(BaseRanker):
     def _uncached_len(r: Req) -> int:
         """Number of tokens that must actually be prefilled for this req
         (all cache levels, device and host via hicache, counted as cached)."""
-        return max(0, len(r.origin_input_ids) + len(r.output_ids) - r.num_matched_prefix_tokens)
+        return max(0, r.seqlen - r.num_matched_prefix_tokens)
 
     def sort(
         self,
@@ -55,4 +55,6 @@ class HrrnRanker(BaseRanker):
         if self.priority_sign is None:
             waiting_queue.sort(key=_key)
         else:
-            waiting_queue.sort(key=lambda r: ((r.priority or 0) * self.priority_sign, _key(r)))
+            waiting_queue.sort(
+                key=lambda r: ((r.priority or 0) * self.priority_sign, _key(r))
+            )

@@ -2723,21 +2723,9 @@ class UnifiedRadixCache(BasePrefixCache):
             for node_id in action.node_ids:
                 self.buffer_pipeline.enqueue_backup_intent(node_id)
             return None
-        minimum = self.hicache_min_prefix_tokens
-        if minimum:
-            # The last node names the requested prefix. Write-through also
-            # includes its unbacked ancestors to keep host KV contiguous.
-            (path,) = self.tree_core.collect_path_info([action.node_ids[-1]])
-            if path[-1].path_end < minimum:
-                return 0
-            short = {node.node_id for node in path if node.path_end < minimum}
-
         written = 0
         for node_id in action.node_ids:
             device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
-            if minimum and node_id in short:
-                # A short ancestor supplies KV, but no reusable KDA checkpoint.
-                comp_xfers.pop(self.slot_id(TREE_STATE), None)
             # Overlapping chain actions may revisit nodes with Full KV already
             # backed up. Skip only when no transfer remains.
             if device_value.numel() == 0 and not comp_xfers:
@@ -2767,6 +2755,14 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> Optional[_NodeBackupSpec]:
         """Read what a node still needs backed up; None (lock released) when nothing."""
         device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+        # A queued chain can split before flush. Keep all ancestor KV for
+        # contiguous restores, but only checkpoint state at eligible depths.
+        if (
+            self.hicache_min_prefix_tokens
+            and comp_xfers
+            and self._below_hicache_minimum(node_id)
+        ):
+            comp_xfers.pop(self.slot_id(TREE_STATE), None)
         # Overlapping chain actions may revisit nodes with Full KV already
         # backed up. Skip only when no transfer remains.
         if device_value.numel() == 0 and not comp_xfers:
@@ -5728,7 +5724,18 @@ class UnifiedRadixCache(BasePrefixCache):
             self._drain_queued_backups()
         self.cache_controller.start_writing()
 
+    def _below_hicache_minimum(self, node_id: NodeId) -> bool:
+        (path,) = self.tree_core.collect_path_info([node_id])
+        return path[-1].path_end < self.hicache_min_prefix_tokens
+
     def _queue_write_through_backup(self, action: BackupKV) -> None:
+        # The final node names the requested prefix. Reject before taking locks.
+        if (
+            self.hicache_min_prefix_tokens
+            and action.node_ids
+            and self._below_hicache_minimum(action.node_ids[-1])
+        ):
+            return
         for node_id in action.node_ids:
             if node_id in self.queued_backups or node_id in self.ongoing_write_through:
                 continue

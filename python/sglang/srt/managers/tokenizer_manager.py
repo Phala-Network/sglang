@@ -1405,7 +1405,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if obj.input_ids is not None and not self._reads_input_ids_late():
                         obj.input_ids = None
                         state.prompt_released = True
-                    async with aclosing(self._wait_one_response(obj, request, state=state)) as responses:
+                    async with aclosing(
+                        self._wait_one_response(obj, request, state=state)
+                    ) as responses:
                         async for response in responses:
                             yield response
                 else:

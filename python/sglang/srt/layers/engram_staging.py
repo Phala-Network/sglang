@@ -27,7 +27,11 @@ from sglang.srt.layers.engram import (
     EngramHasher,
 )
 from sglang.srt.model_executor.encoder_swa_replay import replay_len
-from sglang.srt.runtime_context import get_exec, get_parallel, max_speculative_num_draft_tokens
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    max_speculative_num_draft_tokens,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch

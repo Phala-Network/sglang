@@ -1,6 +1,8 @@
 import itertools
 import unittest
+import weakref
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -9,6 +11,30 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+def test_plan_storage_survives_until_its_stream_completes():
+    from sglang.kernels.ops.attention.dsv4 import compress
+
+    device = torch.device("cuda:0")
+    stream = SimpleNamespace(cuda_stream=1)
+    with (
+        patch.object(compress, "_PIN_PENDING", {}),
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        patch.object(torch.cuda, "current_stream", return_value=stream),
+        patch.object(torch.cuda, "Event") as event,
+    ):
+        event.return_value.query.return_value = False
+        storage = torch.empty(24, dtype=torch.uint8)
+        retained = weakref.ref(storage)
+        compress._retain_pin_buffer(storage, device)
+        del storage
+        stream.cuda_stream = 2
+        compress._retain_pin_buffer(torch.empty(24), device)
+        assert retained() is not None
+        event.return_value.query.return_value = True
+        compress._retain_pin_buffer(torch.empty(24), device)
+        assert retained() is None
 
 
 def extend(pool_indices, seq_lens, rows, ratio):

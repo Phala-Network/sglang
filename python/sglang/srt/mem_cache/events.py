@@ -171,9 +171,9 @@ class KvEventLoraNames(LoRANameTable):
     def resolve(self, extra_key: Optional[str]) -> Optional[str]:
         if not extra_key:
             return None
-        return self._names.get(
-            _normalize_lora_extra_key(extra_key)
-        ) or _adapter_name(self._adapter_names, extra_key)
+        return self._names.get(_normalize_lora_extra_key(extra_key)) or _adapter_name(
+            self._adapter_names, extra_key
+        )
 
 
 class MmRoutingLabels:

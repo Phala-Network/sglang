@@ -225,7 +225,6 @@ class TestHandlerRequestSemantics(CustomTestCase):
                         result[:2], ("plan" if thinking else None, "Hello")
                     )
 
-
     @classmethod
     def setUpClass(cls):
         super().setUpClass()

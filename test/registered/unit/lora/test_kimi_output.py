@@ -223,6 +223,21 @@ def test_integrity_and_namespace(tmp_path):
     assert all(len(set(column)) == 3 for column in zip(*pages))
 
 
+def test_fixed_adapter_admission_uses_device_slots():
+    from sglang.srt.managers.scheduler import Scheduler
+
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.lora_drainer = None
+    scheduler.enable_lora_overlap_loading = False
+    scheduler.max_device_loras = 2
+    scheduler.tp_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(output_adapter=object())
+    )
+    request = SimpleNamespace(lora_id="demo")
+    assert scheduler.can_schedule_lora_req(request, {None})
+    assert not scheduler.can_schedule_lora_req(request, {None, "other"})
+
+
 def test_invalid_routing():
     for ids in (None, [None], [None, "unknown"]):
         b = batch(ForwardMode.DECODE, [None, "demo"], 2)

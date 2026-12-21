@@ -4379,8 +4379,14 @@ def test_hicache_min_prefix_keeps_kv_chain_and_filters_short_states(backend, min
     writes = []
 
     # Only DMA is simulated. The tree builds the chain and commits host slots.
-    def copy(node, indices, transfers, sidecars):
-        writes.append((node, indices.numel(), ComponentType.MAMBA in transfers))
+    def copy(node, indices, transfers, sidecars, *, node_ids, start_owner):
+        writes.append(
+            (
+                node_ids,
+                indices.numel(),
+                transfers[ComponentType.MAMBA][0].device_indices.tolist(),
+            )
+        )
         for transfer in transfers.get(ComponentType.MAMBA, ()):
             transfer.host_indices = transfer.device_indices + 100
         return indices + 100000
@@ -4400,11 +4406,13 @@ def test_hicache_min_prefix_keeps_kv_chain_and_filters_short_states(backend, min
     base = insert(19968, 1)
     uid = "\0" + "a" * 32
     parent = insert(19968, 2, uid)
-    assert writes == ([] if minimum else [(base, 19968, True), (parent, 19968, True)])
+    cache._drain_queued_backups()
+    assert writes == ([] if minimum else [([base, parent], 39936, [1, 2])])
     writes.clear()
     leaf = insert(20032, 3, uid, previous=19968)
-    expected = [(parent, 19968, False)] if minimum else []
-    assert writes == expected + [(leaf, 64, True)]
+    cache._drain_queued_backups()
+    expected = ([parent, leaf], 20032, [3]) if minimum else ([leaf], 64, [3])
+    assert writes == [expected]
     for node in list(cache.ongoing_write_through):
         cache._finish_write_through_ack(node)
     assert core.is_backuped(base) == (minimum == 0)

@@ -34,6 +34,7 @@ def handle_hicache(server_args: Any):
         or cfg.hicache_host_memory_mode != "cache"
         or cfg.hicache_write_policy == "write_back"
         or cfg.hicache_storage_backend is not None
+        or cfg.enable_unified_cache_external_linker
         or envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.get()
     ):
         raise ValueError(

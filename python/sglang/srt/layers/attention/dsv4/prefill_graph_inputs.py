@@ -52,6 +52,11 @@ class PrefillGraphInputs(msgspec.Struct, frozen=True):
         self.swa_page_indices[live_rows:].zero_()
         self.swa_topk_lengths[live_rows:].fill_(1)
 
+    def empty_padding_indices_(self, page_indices: torch.Tensor) -> None:
+        """Leaves padding rows no compressed KV to read: the captured top-k selects
+        slots of the last live request for them, and eager breaks skip them."""
+        page_indices.masked_fill_(self.padding[:, None], -1)
+
     def zero_padding_(self, output: torch.Tensor) -> torch.Tensor:
         """Clears padding rows, NaN included, whatever they computed."""
         shape = (-1,) + (1,) * (output.dim() - 1)

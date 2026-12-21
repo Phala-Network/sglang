@@ -186,12 +186,15 @@ with (
 
         assert cfg.context_length == 1048576
         _check_c4_capture_budget(cfg.context_length, ceiling, 8, 14 << 30)
-        try:
-            _check_c4_capture_budget(cfg.context_length, ceiling, 7.9, 14 << 30)
-        except RuntimeError as exc:
-            assert "C4 indexer scratch" in str(exc)
-        else:
-            raise AssertionError("insufficient post-capture headroom was accepted")
+        for free_gib, budget_gib in ((7.9, 14), (14, 7)):
+            try:
+                _check_c4_capture_budget(
+                    cfg.context_length, ceiling, free_gib, budget_gib << 30
+                )
+            except RuntimeError as exc:
+                assert "C4 indexer scratch" in str(exc)
+            else:
+                raise AssertionError("insufficient capture headroom was accepted")
     (adapter,) = cfg.lora_paths
     assert adapter.lora_name == "unc" and adapter.lora_path == sys.argv[2]
     config = LoRAConfig(adapter.lora_path)

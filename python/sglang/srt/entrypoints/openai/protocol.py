@@ -1138,7 +1138,7 @@ class ChatCompletionRequest(PDRoutingFields):
     include_reasoning: Optional[StrictBool] = Field(
         default=None,
         description="Return reasoning content. False hides it without disabling thinking. "
-        "An explicit reasoning.exclude overrides this visibility setting.",
+        "Either exclusion option suppresses reasoning and per-token diagnostics.",
     )
     reasoning_exclude: bool = Field(default=False, exclude=True, repr=False)
     thinking: Optional[Any] = Field(

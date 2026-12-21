@@ -32,6 +32,9 @@ BUILD_FILES = {
         f"{RECIPE}/{p}"
         for p in (
             "image.py",
+            "README.md",
+            "ds-canary.env",
+            "ds-fallback.env",
             "test_image.py",
             "qualify.sh",
             "check_ds1214.py",
@@ -173,6 +176,19 @@ def check_qualification(tag, record):
             or "gpu" in record
         ):
             raise ValueError("Invalid unified r1 canary approval")
+        if record.get("pending_deepseek_canary") != {
+            "prefill_ceiling": 8192,
+            "rank_consensus": True,
+            "greedy_batch_sizes": [1, 16, 64],
+            "required_checks": [
+                "greedy logprobs with SM103 mix and early PDL independently off and on",
+                "identical repeated greedy outputs per batch size",
+                "DSPARK acceptance length against fallback",
+                "C4 and C128 compressor PDL ordering",
+                "TP2 adapter loading on both ranks",
+            ],
+        }:
+            raise ValueError("Missing DeepSeek canary requirements")
         for suite in ("deepseek", "kimi"):
             passed = record["cpu"][suite]["passed"]
             if type(passed) is not int or passed <= 0:

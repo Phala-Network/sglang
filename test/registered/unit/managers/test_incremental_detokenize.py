@@ -220,7 +220,8 @@ class TestDetokenizeState(CustomTestCase):
                 _output(sent, [("gone", [], None, False), ("kept", [6], None, False)])
             )
 
-        self.assertIn("rid='gone'", logs.output[0])
+        self.assertIn("Dropped the text", logs.output[0])
+        self.assertNotIn("gone", logs.output[0])
         self.assertEqual(out.output_strs, ["", "6."])
         self.assertEqual(out.http_worker_ipcs, [None, "worker-a"])
 

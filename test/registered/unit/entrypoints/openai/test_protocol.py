@@ -83,6 +83,38 @@ class TestChatCompletionRequest(CustomTestCase):
             self._chat_request(**params)
         self.assertEqual([error["loc"] for error in ctx.exception.errors()], [(field,)])
 
+    def test_allowed_tools_restricts_choices(self):
+        def tool(name):
+            return {"type": "function", "function": {"name": name}}
+
+        def request(names, mode="auto"):
+            return ChatCompletionRequest(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "policy",
+                        "tools": [tool("local"), tool("other")],
+                    },
+                    {"role": "user", "content": "hi"},
+                ],
+                tools=[tool("first"), tool("second")],
+                tool_choice={
+                    "type": "allowed_tools",
+                    "allowed_tools": {"mode": mode, "tools": [tool(n) for n in names]},
+                },
+            )
+
+        for mode in ("auto", "required"):
+            req = request(["second", "local"], mode)
+            self.assertEqual(req.tool_choice, mode)
+            self.assertEqual([x.function.name for x in req.tools], ["second"])
+            self.assertEqual(
+                [x.function.name for x in req.messages[0].tools], ["local"]
+            )
+        for invalid in ([], ["unknown"], ["first", "first"]):
+            with self.assertRaises(ValidationError):
+                request(invalid)
+
     def test_full_assistant_ebnf_preserves_explicit_output_constraints(self):
         constraint = ("full_assistant_ebnf", 'root ::= "generated"')
         for explicit in (
@@ -231,7 +263,7 @@ class TestChatCompletionRequest(CustomTestCase):
             ({"reasoning": {"exclude": True}}, True, None),
             (
                 {"include_reasoning": False, "reasoning": {"exclude": False}},
-                False,
+                True,
                 None,
             ),
             (

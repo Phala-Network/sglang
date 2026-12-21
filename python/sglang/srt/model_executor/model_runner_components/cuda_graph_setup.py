@@ -524,14 +524,13 @@ def _check_c4_capture_budget(
     from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_row_bytes
 
     # One fp32 logit per query and compressed key, rounded to a DeepGEMM row.
-    # Leave room for one eager chunk outside the pinned capture pool.
-    scratch = min(
-        capture_rows * mqa_logits_row_bytes((context_length + 3) // 4), budget_bytes
-    )
-    if free_gib * (1 << 30) < scratch:
+    # PagedIndexerMetadata disables row chunking during capture. Check the
+    # entire matrix against the static budget and retain headroom for eager work.
+    scratch = capture_rows * mqa_logits_row_bytes((context_length + 3) // 4)
+    if scratch > min(budget_bytes, free_gib * (1 << 30)):
         raise RuntimeError(
-            f"DeepSeek V4.1 prefill capture left {free_gib:.2f} GiB free, below "
-            f"the C4 indexer scratch reserve of {scratch / (1 << 30):.2f} GiB. "
+            f"DeepSeek V4.1 prefill C4 indexer scratch requires {scratch / (1 << 30):.2f} GiB "
+            f"({budget_bytes / (1 << 30):.2f} GiB static budget, {free_gib:.2f} GiB free). "
             "Reduce --cuda-graph-max-bs-prefill or disable prefill capture."
         )
 
@@ -787,6 +786,24 @@ def capture_prefill_graph(
         f"avail mem={before_mem:.2f} GB"
     )
 
+    c4_budget = None
+    if (
+        prefill_backend == Backend.BREAKABLE
+        and model_runner.device == "cuda"
+        and getattr(
+            getattr(model_runner.model_config, "hf_config", None), "model_type", None
+        )
+        == "deepseek_v41"
+    ):
+        from sglang.srt.layers.attention.mqa_logits_utils import (
+            mqa_logits_static_budget_bytes,
+        )
+
+        c4_budget = mqa_logits_static_budget_bytes(device_index=model_runner.gpu_id)
+        _check_c4_capture_budget(
+            context_length, max(capture_num_tokens), before_mem, c4_budget
+        )
+
     try:
         prefill_runner = PrefillCudaGraphRunner(model_runner)
     except torch.cuda.OutOfMemoryError as exc:
@@ -804,23 +821,9 @@ def capture_prefill_graph(
         f"elapsed={capture_time:.2f} s, "
         f"mem usage={mem_usage:.2f} GB, avail mem={after_mem:.2f} GB."
     )
-    if (
-        prefill_backend == Backend.BREAKABLE
-        and model_runner.device == "cuda"
-        and getattr(
-            getattr(model_runner.model_config, "hf_config", None), "model_type", None
-        )
-        == "deepseek_v41"
-    ):
-        from sglang.srt.layers.attention.mqa_logits_utils import (
-            mqa_logits_static_budget_bytes,
-        )
-
+    if c4_budget is not None:
         _check_c4_capture_budget(
-            context_length,
-            max(capture_num_tokens),
-            after_mem,
-            mqa_logits_static_budget_bytes(device_index=model_runner.gpu_id),
+            context_length, max(capture_num_tokens), after_mem, c4_budget
         )
     return result(prefill_runner, mem_usage, capture_time)
 

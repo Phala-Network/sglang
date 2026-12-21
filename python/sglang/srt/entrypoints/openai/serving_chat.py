@@ -3153,7 +3153,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 ):
                     final_finish_reason = "tool_calls"
 
-                matched_stop = finish_reason_data.get("matched")
+                matched_stop = (
+                    None
+                    if request.reasoning_exclude
+                    else finish_reason_data.get("matched")
+                )
                 yield build_sse_content(
                     omit_null_reasoning=wire.omit_null_delta,
                     chunk_id=wire.response_id(content["meta_info"]["id"]),
@@ -3814,7 +3818,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 ),
                 matched_stop=(
                     finish_reason["matched"]
-                    if finish_reason and "matched" in finish_reason
+                    if not request.reasoning_exclude
+                    and finish_reason
+                    and "matched" in finish_reason
                     else None
                 ),
                 hidden_states=hidden_states,

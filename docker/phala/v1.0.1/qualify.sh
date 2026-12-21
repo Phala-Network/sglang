@@ -56,21 +56,29 @@ vendor_ld_path=$(docker image inspect --format '{{range .Config.Env}}{{println .
 cpu_env=(-e SGLANG_RUST_BUILD_MODE=never -e "LD_LIBRARY_PATH=/usr/local/cuda/compat${vendor_ld_path:+:$vendor_ld_path}")
 git show "$rev:$recipe/check_ds1214.py" > "$tmp/check_ds1214.py"
 for ceiling in 8192 0; do
-  enabled=1 drop=auto threads=4
+  profile=ds-canary.env
   if (( ceiling == 0 )); then
-    enabled=0 drop=always threads=1
+    profile=ds-fallback.env
   fi
   "${run[@]}" "${cpu_env[@]}" -e SGLANG_HICACHE_CUDA_HOST_ALLOC=1 \
     -e SGLANG_MAX_NEW_TOKENS_LIMIT=262144 -e SGLANG_NUMA_BIND_V2=0 -e SGLANG_AUTO_NUMA_BIND=0 -e SGLANG_JIT_DEEPGEMM_FAST_WARMUP=true \
-    -e SGLANG_ENABLE_SM103_MHC_MIX="$enabled" -e SGLANG_OPT_USE_EARLY_PDL_MHC_POST="$enabled" \
-    -e SGLANG_ENABLE_LORA_DUAL_GRAPH="$enabled" -e SGLANG_DSPARK_ENABLE_ASYNC_D2H="$enabled" \
-    -e SGLANG_ENABLE_RANK_CONSENSUS_CHECKER="$enabled" -e SGLANG_ENGRAM_DROP_PAGE_CACHE="$drop" \
-    -e SGLANG_ENGRAM_PREFAULT_THREADS="$threads" -v "$tmp/base:$snapshot:ro" -v "$tmp/unc:$adapter:ro" \
+    --env-file "$recipe/$profile" -v "$tmp/base:$snapshot:ro" -v "$tmp/unc:$adapter:ro" \
     -i --entrypoint python "$image" - "$snapshot" "$adapter" "$ceiling" < "$tmp/check_ds1214.py" | tee -a "$summary"
 done
 # Mount only Git-exported tests. Runtime imports must come from the image.
 unit=test/registered/unit
 ds_tests=(
+    entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_allowed_tools_restricts_choices
+    entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_hidden_reasoning_auxiliary_channels
+    function_call/test_normalize_json_schema_types.py::TestNormalizeJsonSchemaTypes
+    managers/test_tokenizer_manager_rid_cleanup.py::TestGenerateRequestCleanupOnDispatchFailure::test_batch_close_releases_inner_generator
+    managers/test_tokenizer_manager_rid_cleanup.py::TestGenerateRequestCleanupOnDispatchFailure::test_context_check_precedes_media
+    observability/test_crash_dump.py::TestTokenizerManagerCrashDump::test_cuda_coredump_only_runs_on_cuda
+    observability/test_crash_dump.py::TestCrashDumpTriggers::test_watchdog_timeout_dumps_before_sigquit
+    managers/test_tokenizer_manager_rid_cleanup.py::TestRequestLogPrivacy
+    managers/test_deferred_output.py
+    managers/test_incremental_detokenize.py
+    managers/scheduler_components/test_request_retirer.py::TestTakeOutWithoutRelease
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_stream_upstream_error_envelope_is_forwarded
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_stream_pre_first_chunk_value_error_emits_envelope
     entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_native_tool_debug_excludes_output

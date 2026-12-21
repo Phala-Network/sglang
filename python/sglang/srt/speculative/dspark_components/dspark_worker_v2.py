@@ -105,7 +105,6 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
-from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -968,30 +967,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         # Must inject before prefill returns: the scheduler may update radix
         # afterward, invalidating out_cache_loc.
-        device = placement.positions.device
-        draft_pool = self._kv_injector.draft_model_runner.token_to_kv_pool
-        if (
-            getattr(draft_pool, "swa_valid_from", None) is not None
-            and batch.encoder_swa_reset is not None
-        ):
-            # A newly placed request's ring holds nothing below its cached prefix.
-            placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
-            if placed:
-                # Pinned copies and a device gather: a list index or a pageable
-                # copy here would wait for the whole target forward.
-                placed_rows = async_h2d(placed, dtype=torch.int64, device=device)
-                valid_from = async_h2d(
-                    [batch.prefix_lens[i] for i in placed],
-                    dtype=torch.int64,
-                    device=device,
-                )
-                draft_pool.set_swa_valid_from(
-                    batch.req_pool_indices.index_select(0, placed_rows), valid_from
-                )
         # Inject under the draft's TP placement, like the draft and decode paths.
         with self._draft_context():
             self._kv_injector.inject_prefill(
                 placement,
+                req_pool_indices=batch.req_pool_indices,
                 target_hidden=logits_output.hidden_states,
                 token_indices=logits_output.hidden_states_token_indices,
                 target_hidden_is_projected=target_hidden_is_projected,

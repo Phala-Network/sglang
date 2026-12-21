@@ -184,6 +184,9 @@ ds_tests=(
     mem_cache/test_rust_tree_core_integration.py::test_hicache_min_prefix_keeps_kv_chain_and_filters_short_states
     mem_cache/test_hybrid_pool_assembler.py::TestMambaSwaStackMatchesOtherStacks
     layers/test_engram_checkpoint_mapping.py
+    layers/test_dsv41_prefill_graph_bucket_memory.py
+    model_executor/test_segment_timer.py
+    spec/test_dspark_prefill_placement.py
 )
 kimi_tests=(
     mem_cache/test_hicache_direct.py

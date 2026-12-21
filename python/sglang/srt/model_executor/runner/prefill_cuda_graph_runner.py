@@ -63,6 +63,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import is_kimi_k31, is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -119,6 +120,9 @@ from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
 )
 from sglang.srt.model_executor.runner_backend.utils import (
     resolve_prefill_backend,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.segment_timer import (
+    SegmentTimer,
 )
 
 
@@ -427,6 +431,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         backend = self.model_runner.attn_backend.resolve(ForwardMode.EXTEND)
         return isinstance(backend, DeepseekSparseAttnBackend)
 
+    # Set only under SGLANG_LOG_PREFILL_GRAPH_TIMING.
+    _segment_timer: Optional[SegmentTimer] = None
+
     def __init__(self, model_runner: ModelRunner):
         if get_schedule().enable_mixed_chunk:
             backend = get_exec().graph.cuda_graph_config.prefill.backend
@@ -654,6 +661,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 f"{prefill_failure_msg(self.prefill_backend_name)}"
             ) from e
 
+        self._segment_timer = self._make_segment_timer()
         self._is_full_backend = _is_full_graph_backend(self.backend)
         if self._is_full_backend:
             if not isinstance(
@@ -2603,7 +2611,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     ).slice_for(1, static_num_tokens),
                     deepstack_embeds=layer_kwargs.get("input_deepstack_embeds"),
                 )
-            hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
+            replay_kwargs = kwargs
+            if self._segment_timer is not None:
+                self._segment_timer.mark("before_replay")
+                replay_kwargs = {**kwargs, "segment_timer": self._segment_timer}
+            hs = self.backend.replay(shape_key, static_forward_batch, **replay_kwargs)
             hs = self._restore_qwen_bcg_hc_output(hs)
             return _slice_output_rows(hs, raw_num_tokens) if full_path else hs
 
@@ -2726,6 +2738,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         assert isinstance(output, PPProxyTensors)
         return _slice_output_rows(output, self.raw_num_tokens)
 
+    def _make_segment_timer(self) -> Optional[SegmentTimer]:
+        if not (
+            is_cuda()
+            and self._is_breakable_backend
+            and envs.SGLANG_LOG_PREFILL_GRAPH_TIMING.get()
+        ):
+            return None
+        return SegmentTimer(
+            new_event=lambda: self.device_module.Event(enable_timing=True)
+        )
+
     def _wait_for_layer_loads(self) -> None:
         # Captured DSA broadcasts lack live load waits; BCG's dynamic KDA
         # events do not cover them or Full/external-body pool reads.
@@ -2758,9 +2781,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 else nullcontext()
             ),
         ):
+            timer = self._segment_timer
+            if timer is not None:
+                timer.begin()
             static_forward_batch, shared_read_ends = self.load_batch(
                 forward_batch, **kwargs
             )
+            if timer is not None:
+                timer.mark("load_batch")
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
@@ -2802,4 +2830,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     raw_num_tokens,
                     **kwargs,
                 )
+            if timer is not None:
+                timer.mark("after_replay")
+                timer.finish(bucket_tokens=static_num_tokens)
             return self._finalize_execute_output(output)

@@ -314,6 +314,7 @@ SGLang supports various environment variables that can be used to configure its 
 | --- | --- | --- |
 | `SGLANG_LOG_GC` | Log Python garbage-collection pauses. | `false` |
 | `SGLANG_LOG_FORWARD_ITERS` | Log each forward iteration. | `false` |
+| `SGLANG_LOG_PREFILL_GRAPH_TIMING` | Log host and device time per segment and graph break for each breakable prefill CUDA graph replay. Lines hold the bucket size and no request data. A pass is logged when a later graph prefill starts. | `false` |
 | `SGLANG_LOG_MS` | Log per-step timing in milliseconds. | `false` |
 | `SGLANG_LOG_REQUEST_EXCEEDED_MS` | Log requests whose processing time exceeds this many milliseconds. `-1` disables. | `-1` |
 | `SGLANG_LOG_SCHEDULER_STATUS_TARGET` | Target (e.g. a file path) for periodic scheduler-status logging. | `""` |

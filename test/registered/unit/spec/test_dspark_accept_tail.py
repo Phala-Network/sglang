@@ -69,7 +69,6 @@ class TestAcceptTailParity(CustomTestCase):
             seq_lens=prefix_lens,
             cutoff_verify_lens=verify_lens,
         )
-        graph = epilogue.read_accept(BS)
 
         eager_sync = _RecordingTpSync()
         target_worker = SimpleNamespace(
@@ -87,8 +86,24 @@ class TestAcceptTailParity(CustomTestCase):
             model_runner=None,
             kv_injector=None,
             tp_sync=eager_sync,
+            verify_epilogue=epilogue,
             simulated_num_correct_drafts=simulated_num_correct_drafts,
         )
+        graph = executor.accept_and_finalize(
+            folded_accept=True,
+            bs=BS,
+            verify_ids_2d=candidates,
+            target_logits=logits,
+            draft_block=None,
+            sampling_info=None,
+            draft_input=None,
+            layout=None,
+            prefix_lens=prefix_lens,
+            draft_tokens=draft_tokens,
+        )
+        # Replay N+1 overwrites every graph output before N is consumed.
+        for view in msgspec.structs.asdict(epilogue.read_accept(BS)).values():
+            view.fill_(-1)
         eager = executor.accept_and_finalize(
             folded_accept=False,
             bs=BS,

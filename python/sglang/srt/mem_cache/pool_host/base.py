@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_from_storage,
     hip_host_memory_is_gtt,
 )
+from sglang.srt.mem_cache.pool_host.direct import synchronize_direct_transfers
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     HUGEPAGE_MODE_OFF,
@@ -576,6 +577,8 @@ class HostKVCache(abc.ABC):
         """
         if getattr(self, "_destroyed", False):
             return
+        # Queued host callbacks hold raw pointers, including for unpinned pools.
+        synchronize_direct_transfers()
         self._destroyed = True
         buffers = getattr(self, "kv_buffer", None)
         if buffers is not None and self.pin_memory and (_is_cuda or _is_hip):
@@ -769,6 +772,10 @@ class HostKVCache(abc.ABC):
         )
         sizes = meta[1] if meta else None
         return int(sizes[0]) if sizes else None
+
+    def direct_transfer_samples(self) -> Iterable[tuple[torch.Tensor, torch.Tensor, int]]:
+        """Host/device layer views and rows per page for the direct boot check."""
+        return ()
 
     def prepare_transfer_indices(
         self, host_indices, device_indices, io_backend

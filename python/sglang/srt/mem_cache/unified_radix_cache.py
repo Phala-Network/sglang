@@ -791,6 +791,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self._init_mamba_path_cap_counts_host()
         # Pre-seed the logical dropped-tokens series.
         if self.metrics_collector is not None and self.cache_controller is not None:
+            engine = self.cache_controller.l2_transfer_engine
+            self.metrics_collector.set_hicache_staging_enabled(engine.staging_enabled)
+            if engine.io_backend == "direct":
+                engine.direct_metrics = self.metrics_collector
             reasons = ["host_pressure"]
             if self._tracks_write_through_unbacked_evictions():
                 reasons.append("write_through_unbacked_eviction")

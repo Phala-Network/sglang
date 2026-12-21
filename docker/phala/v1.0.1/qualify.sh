@@ -182,6 +182,7 @@ kimi_tests=(
     layers/attention/linear/test_kda_fused_accept_rows.py
 )
 files=("${ds_tests[@]%%::*}" "${kimi_tests[@]%%::*}" entrypoints/openai/utils.py
+       mem_cache/kv/test_declared_parts.py
        mem_cache/unified_radix_cache/test_unified_radix_cache_core.py)
 git archive "$rev" "${files[@]/#/$unit/}" \
   "$recipe/dsv41-models/test_prepare_models.py" "$recipe/kimi" | tar -x -C "$tmp"

@@ -57,6 +57,7 @@ from sglang.srt.sampling.sampling_params import (
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.utils import rank_consensus_checker
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -1040,6 +1041,16 @@ class SchedulerBatchResultProcessor:
         )
         cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
         result.num_cap_tokens = sum(cap_lens) if cap_lens else 0
+
+        # Check once at retirement on the scheduler thread, after copy_done.
+        if rank_consensus_checker.enabled() and batch.spec_algorithm.is_dspark():
+            rank_consensus_checker.assert_same(
+                "DSPARK accept=%s block=%s cap=%s active=%s",
+                accept_lens,
+                block_accept_lens,
+                cap_lens,
+                still_in_batch_rows,
+            )
 
         # Feed the adaptive controller now that accept_lens is on CPU,
         # instead of doing a synchronous GPU→CPU copy in the worker hot path.

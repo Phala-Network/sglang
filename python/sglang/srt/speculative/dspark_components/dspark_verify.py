@@ -193,7 +193,7 @@ class TargetVerifyExecutor:
         override drawn by begin_simulated_step.
         """
         if folded_accept:
-            return self.verify_epilogue.read_accept(bs)
+            return self.verify_epilogue.snapshot_accept(bs)
 
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,
@@ -803,6 +803,7 @@ class DsparkVerifyEpilogue:
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
 
     def read_accept(self, bs: int) -> BlockAccept:
+        """Writable views used as the in-graph accept kernel's output."""
         return BlockAccept(
             num_correct_drafts=self.num_correct_drafts_buf[:bs],
             bonus_tokens=self.bonus_buf[:bs],
@@ -812,11 +813,27 @@ class DsparkVerifyEpilogue:
             tokens=self.out_tokens_buf[:bs],
         )
 
+    def snapshot_accept(self, bs: int) -> BlockAccept:
+        """Clone on the forward stream before the next replay reuses the buffers."""
+        views = self.read_accept(bs)
+        return BlockAccept(
+            num_correct_drafts=views.num_correct_drafts.clone(),
+            bonus_tokens=views.bonus_tokens.clone(),
+            cap_trim_lens=views.cap_trim_lens.clone(),
+            accept_lens=views.accept_lens.clone(),
+            new_seq_lens=views.new_seq_lens.clone(),
+            tokens=views.tokens.clone(),
+        )
+
     def read_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
         """accept_lens + cap_trim_lens from the in-graph accept, or None."""
         if self.block_accept_lens_buf is None:
             return None
         return self.block_accept_lens_buf[:bs]
+
+    def snapshot_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
+        view = self.read_block_accept_lens(bs)
+        return None if view is None else view.clone()
 
     @property
     def folds_commit(self) -> bool:

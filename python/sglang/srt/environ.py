@@ -627,6 +627,7 @@ class Envs:
     # ===================================================================
     # DSpark speculative decoding
     # ===================================================================
+    SGLANG_DSPARK_ENABLE_ASYNC_D2H = EnvBool(True)
     SGLANG_DSPARK_DEBUG_CONFIDENCE_PREFIX_SCHEDULER = EnvBool(False)
     SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS = EnvBool(False)
     SGLANG_DSPARK_DEBUG_DUMP = EnvTuple(tuple())

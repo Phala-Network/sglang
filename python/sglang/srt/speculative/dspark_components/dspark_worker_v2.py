@@ -1393,7 +1393,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 accept=accept, folded_accept=folded_accept, bs=bs
             ),
             cap_lens=(
-                layout.verify_lens.to(torch.int32) if layout is not None else None
+                layout.verify_lens.to(torch.int32, copy=True)
+                if layout is not None
+                else None
             ),
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
@@ -1417,7 +1419,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     def _block_accept_lens(self, *, accept, folded_accept: bool, bs: int):
         in_graph = (
-            self._verify_epilogue.read_block_accept_lens(bs)
+            self._verify_epilogue.snapshot_block_accept_lens(bs)
             if folded_accept and self._verify_epilogue is not None
             else None
         )

@@ -155,9 +155,7 @@ class TestConfidentialComputeStaging(CustomTestCase):
 @unittest.skipUnless(torch.cuda.is_available(), "the scheduler readback requires CUDA")
 class TestSchedulerReadbackRouting(CustomTestCase):
     """Every readback path must wait for the forward: a copy issued too early reads
-    the zeros the source held before it. Under CC only plain batches take the
-    worker; hidden-state and DSpark batches stay inline, since they read CUDA
-    graph buffers that the next replay rewrites."""
+    the zeros the source held before it. Hidden-state batches stay inline."""
 
     def setUp(self):
         is_confidential_compute.cache_clear()
@@ -205,12 +203,13 @@ class TestSchedulerReadbackRouting(CustomTestCase):
             "off-inline": (False, False, False),
             "cc-worker": (True, False, False),
             "cc-hidden-states-inline": (True, True, False),
-            "cc-dspark-inline": (True, False, True),
+            "cc-dspark-worker": (True, False, True),
+            "cc-dspark-hidden-inline": (True, True, True),
         }
         for name, (cc, hidden, dspark) in cases.items():
             with self.subTest(name):
                 result, hidden_states, value = self._readback(cc, hidden, dspark)
-                offloaded = cc and not (hidden or dspark)
+                offloaded = cc and not hidden
                 self.assertEqual(isinstance(result.copy_done, HostCopyDone), offloaded)
                 for host in (result.next_token_ids, hidden_states):
                     if host is None:

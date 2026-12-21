@@ -1153,6 +1153,7 @@ class KimiK3ImageProcessor(
         artifacts = await self.prepare_media_artifacts(
             image_data,
             content_hashes=request_obj.mm_content_hashes,
+            cache_salt=getattr(request_obj, "cache_salt", None),
         )
         return self.compose_request(input_text, artifacts)
 

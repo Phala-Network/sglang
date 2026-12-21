@@ -627,6 +627,7 @@ class TestRequestLogPrivacy(CustomTestCase):
             "structure constraint",
             "copy-worker",
             "Uncaught exception",
+            "Unraisable exception",
             "Async task failed",
             "Python warning",
             "Dynamic tokenization failed",
@@ -759,6 +760,7 @@ class TestRequestLogPrivacy(CustomTestCase):
             patch.object(root, "handlers", []),
             patch.object(root, "level", root.level),
             patch.object(sys, "excepthook"),
+            patch.object(sys, "unraisablehook"),
             patch.object(threading, "excepthook"),
         ):
             configure_logger(SimpleNamespace(log_level="info"))
@@ -767,6 +769,9 @@ class TestRequestLogPrivacy(CustomTestCase):
             thread.start()
             thread.join()
             sys.excepthook(ValueError, ValueError(secrets["error"]), None)
+            sys.unraisablehook(
+                SimpleNamespace(exc_value=ValueError(secrets["error"]), object=rid)
+            )
 
 
 class TestRidToStateCleanupOnAbort(CustomTestCase):

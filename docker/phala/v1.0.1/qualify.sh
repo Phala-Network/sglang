@@ -129,6 +129,8 @@ ds_tests=(
     managers/test_mm_shm_error_consensus.py::TestShmRequestFailureConsensus::test_multimodal_failure_excludes_rid_and_diagnostic
     distributed/test_symm_workspace_finalize_order.py
     constrained/test_grammar_log_privacy.py
+    entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_omitted_display_excludes_reasoning_without_disabling_generation
+    multimodal/test_media_artifact_processor.py::TestMediaArtifactProcessor::test_preprocess_cache_isolated_by_salt
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_warning_logs_exclude_tool_and_stream_content
     entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_tool_debug_excludes_output
     entrypoints/openai/test_serving_responses.py::test_deepseek_responses_adapter

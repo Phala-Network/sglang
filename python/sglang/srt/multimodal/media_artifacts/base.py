@@ -146,6 +146,7 @@ class MediaArtifactCacheMixin:
         source: Any,
         *,
         modality: Optional[Modality] = None,
+        cache_salt: Optional[str] = None,
     ) -> str:
         """Identify one artifact by media content and all preprocess choices."""
         if self.processor_fingerprint is None:
@@ -156,6 +157,7 @@ class MediaArtifactCacheMixin:
             modality=modality.name.lower(),
             processor_fingerprint=self.processor_fingerprint,
             preprocess_kwargs=self.artifact_preprocess_kwargs(source, modality),
+            cache_salt=cache_salt,
         )
 
     def decode_media_snapshot(self, snapshot: MediaSnapshot, modality: Modality) -> Any:
@@ -320,6 +322,7 @@ class MediaArtifactCacheMixin:
         media_data: Sequence[Any],
         *,
         content_hashes: Optional[Sequence[Optional[str]]] = None,
+        cache_salt: Optional[str] = None,
         featureless_hit_mask: Optional[Sequence[bool]] = None,
         modality: Optional[Modality] = None,
     ) -> list[MediaArtifact]:
@@ -368,7 +371,9 @@ class MediaArtifactCacheMixin:
             zip(media_data, content_hashes, featureless_hit_mask)
         ):
             if self.trust_mm_content_hashes and caller_hash is not None:
-                key = self._artifact_key(caller_hash, source, modality=modality)
+                key = self._artifact_key(
+                    caller_hash, source, modality=modality, cache_salt=cache_salt
+                )
                 keys[index] = key
                 artifact = self._get_cached_artifact(
                     key,
@@ -400,7 +405,10 @@ class MediaArtifactCacheMixin:
             snapshot = await worker_result(future, group)
             snapshots[index] = snapshot
             key = self._artifact_key(
-                snapshot.content_digest, media_data[index], modality=modality
+                snapshot.content_digest,
+                media_data[index],
+                modality=modality,
+                cache_salt=cache_salt,
             )
             keys[index] = key
             artifacts[index] = self._get_cached_artifact(

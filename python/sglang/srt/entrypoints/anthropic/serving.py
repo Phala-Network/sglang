@@ -861,6 +861,11 @@ class AnthropicServing:
                 continuous_usage_stats=True,
             )
 
+        if (
+            anthropic_request.thinking
+            and anthropic_request.thinking.display == "omitted"
+        ):
+            request_data["include_reasoning"] = False
         chat_request = ChatCompletionRequest(**request_data)
         chat_request._is_anthropic_messages = True
         if joined_fn is not None:
@@ -877,7 +882,7 @@ class AnthropicServing:
             # The backend has no adaptive throttle, so ``adaptive`` runs as ``enabled``.
             enabled = anthropic_request.thinking.type != "disabled"
             display = anthropic_request.thinking.display
-            if display in ("omitted", "updates"):
+            if display == "updates":
                 logger.warning(
                     "Anthropic thinking.display=%r is accepted for "
                     "SDK compatibility but reasoning text will still be "

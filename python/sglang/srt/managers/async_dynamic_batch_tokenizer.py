@@ -111,7 +111,7 @@ class AsyncDynamicbatchTokenizer:
                 await self._process_dynamic_batch(prompts, kwargs_list, result_futures)
 
             except Exception as e:
-                logger.error(f"Error in dynamic batch loop: {e}")
+                logger.error("Dynamic batch loop failed (%s)", safe_exception_type(e))
                 # Continue the loop to handle other requests
 
     async def _process_dynamic_batch(

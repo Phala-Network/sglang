@@ -522,6 +522,32 @@ class TestMediaArtifactProcessor(CustomTestCase):
         finally:
             processor.close()
 
+    def test_preprocess_cache_isolated_by_salt(self):
+        processor = _Processor()
+        self.addCleanup(processor.close)
+        digest = snapshot_media(b"image").content_digest
+        processor.trust_mm_content_hashes = True
+
+        async def fetch(salt, trusted):
+            return (
+                await processor.prepare_media_artifacts(
+                    [b"image"],
+                    cache_salt=salt,
+                    content_hashes=[digest] if trusted else None,
+                )
+            )[0]
+
+        first = asyncio.run(fetch("private-a", False))
+        second = asyncio.run(fetch("private-b", True))
+        self.assertNotEqual(first.artifact_key, second.artifact_key)
+        self.assertEqual(
+            first.artifact_key, asyncio.run(fetch("private-a", True)).artifact_key
+        )
+        self.assertEqual(
+            second.artifact_key, asyncio.run(fetch("private-b", False)).artifact_key
+        )
+        self.assertEqual(len(processor.batches), 2)
+
     def test_trusted_hit_uses_identity_without_reading_source(self):
         processor = _Processor()
         processor.trust_mm_content_hashes = True

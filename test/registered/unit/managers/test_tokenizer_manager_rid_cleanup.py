@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import msgspec
 import numpy as np
+import pytest
 from fastapi import HTTPException
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -588,20 +589,26 @@ class TestRequestLogPrivacy(CustomTestCase):
             self.assertNotIn(secret, logging.Formatter().format(record))
             self.assertNotIn(secret, repr(vars(record)))
 
+    @pytest.fixture
+    def capture_fds(self, capfd):
+        self.capture = capfd
+
+    @pytest.mark.usefixtures("capture_fds")
     def test_request_failure_and_drain(self):
-        import io
         import logging
         import sys
         import threading
-        from contextlib import redirect_stderr, redirect_stdout
+        import warnings
 
         from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
         from sglang.srt.function_call.function_call_parser import FunctionCallParser
+        from sglang.srt.managers.async_dynamic_batch_tokenizer import (
+            AsyncDynamicbatchTokenizer,
+        )
         from sglang.srt.managers.detokenizer_manager import DetokenizerManager
         from sglang.srt.managers.incremental_detokenize import DetokenizeState
         from sglang.srt.managers.schedule_batch import _retract_victim
         from sglang.srt.managers.tokenizer_manager import ServerStatus
-        from sglang.srt.utils.framework_log_privacy import log_async_exception
         from sglang.srt.utils.log_utils import configure_logger
 
         secrets = {
@@ -703,16 +710,22 @@ class TestRequestLogPrivacy(CustomTestCase):
                 await tm.sigterm_watchdog()
             tm._server_stop_hook.assert_called_once()
             loop = asyncio.get_running_loop()
-            loop.set_exception_handler(log_async_exception)
+            configure_logger(SimpleNamespace(log_level="info"))
+            warnings.warn(secrets["prompt"], UserWarning)
+            tokenizer = AsyncDynamicbatchTokenizer(Mock(side_effect=ValueError(rid)))
+            results = await asyncio.gather(
+                tokenizer.encode(rid), tokenizer.encode("other"), return_exceptions=True
+            )
+            self.assertEqual(
+                [str(error) for error in results], ["Tokenization failed"] * 2
+            )
             loop.call_exception_handler(
                 {"message": rid, "exception": ValueError(secrets["error"])}
             )
 
-        capture = io.StringIO()
         root = logging.getLogger()
         with (
-            redirect_stderr(capture),
-            redirect_stdout(capture),
+            warnings.catch_warnings(),
             patch.object(root, "handlers", []),
             patch.object(root, "level", root.level),
             patch.object(sys, "excepthook"),
@@ -724,7 +737,7 @@ class TestRequestLogPrivacy(CustomTestCase):
             thread.start()
             thread.join()
             sys.excepthook(ValueError, ValueError(secrets["error"]), None)
-        output = capture.getvalue()
+        output = "".join(self.capture.readouterr())
         for marker in (
             "Gracefully exiting",
             "Reloading evicted adapter",
@@ -734,6 +747,8 @@ class TestRequestLogPrivacy(CustomTestCase):
             "copy-worker",
             "Uncaught exception",
             "Async task failed",
+            "Python warning",
+            "Dynamic tokenization failed",
         ):
             self.assertIn(marker, output)
         for secret in secrets.values():

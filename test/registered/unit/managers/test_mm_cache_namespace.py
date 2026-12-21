@@ -62,6 +62,15 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
             req.origin_input_ids,
         )
 
+    def test_embedding_key_isolated_by_salt_without_changing_padding(self):
+        first, second = _image(1, 0, 8), _image(1, 0, 8)
+        first.embedding_cache_salt = "a"
+        second.embedding_cache_salt = "b"
+        self.assertNotEqual(first.cache_key, second.cache_key)
+        self.assertEqual(first.padding_sequence(8), second.padding_sequence(8))
+        second.embedding_cache_salt = "a"
+        self.assertEqual(first.cache_key, second.cache_key)
+
     def test_page_must_cover_entire_proof(self):
         # A lookup ending on the first touched page must have seen the complete identity.
         # Without a proof the request keeps its model IDs: a span holding the

@@ -123,6 +123,7 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
 from sglang.srt.utils import random_uuid
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
@@ -440,6 +441,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             names.update(registry.get_all_adapters().keys())
         return names
 
+    def _uses_response_adapters(self) -> bool:
+        manager = self.tokenizer_manager
+        return self.kimi_output_enabled or (
+            getattr(manager, "enable_lora", False) is True
+            and manager.model_config.hf_config.model_type == "deepseek_v41"
+        )
+
     def _validate_model(self, model: Optional[str]) -> Optional[ORJSONResponse]:
         """Reject an unknown ``model``, as the Responses API does.
 
@@ -450,7 +458,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             return None
         base_model, suffix = self._parse_model_parameter(model)
         known = self._known_model_names()
-        if model in known or (base_model in known and not self.kimi_output_enabled):
+        if model in known or (
+            base_model in known and not self._uses_response_adapters()
+        ):
             return None
         if (
             base_model == self.tokenizer_manager.served_model_name
@@ -610,13 +620,12 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         try:
             lora_path = None
-            if self.kimi_output_enabled:
+            if self._uses_response_adapters():
                 served = self.tokenizer_manager.served_model_name
                 if request.model is None:
                     request.model = prev_response.model if prev_response else served
                 if request.model != served:
-                    _, suffix = self._parse_model_parameter(request.model)
-                    lora_path = suffix or request.model
+                    lora_path = self._resolve_lora_path(request.model, request.model)
             model_name = request.model
             tokenizer = self.tokenizer_manager.tokenizer
             processed_messages: Optional[MessageProcessingResult] = None
@@ -644,8 +653,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         except ResponseToolChoiceError as e:
             return self.create_error_response(str(e), param="tool_choice")
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
-            logger.exception("Error in preprocessing prompt inputs")
-            return self.create_error_response(f"{e} {e.__cause__}")
+            logger.error("Prompt preprocessing failed (%s)", safe_exception_type(e))
+            return self.create_error_response("Invalid prompt inputs")
 
         request_metadata = RequestResponseMetadata(request_id=request.request_id)
         if raw_request:
@@ -1147,7 +1156,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     finish_reason=meta_info.get("finish_reason") if meta_info else None,
                 )
             except ToolCallParseError as e:
-                logger.warning("Request %s: %s", request.request_id, e)
+                logger.warning("Tool call parsing failed (%s)", safe_exception_type(e))
                 return self.create_error_response(
                     str(e), err_type=e.error_type, status_code=500
                 )
@@ -1500,7 +1509,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 except ToolCallParseError:
                     raise
                 except Exception as e:
-                    logger.error("Tool call parsing error: %s", e)
+                    logger.error("Tool call parsing error (%s)", safe_exception_type(e))
 
         if (
             content
@@ -1601,7 +1610,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     )
                 content = ""
         except Exception as e:
-            logger.error("Required tool JSON parse error: %s", e)
+            logger.error("Required tool JSON parse error (%s)", safe_exception_type(e))
         return content, calls
 
     def _make_response_output_items_with_harmony(
@@ -2499,8 +2508,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tool_adapter=tool_adapter,
             )
         except Exception as e:
-            logger.exception("Background request failed for %s", request.request_id)
-            response = self.create_error_response(str(e))
+            logger.error("Background request failed (%s)", safe_exception_type(e))
+            response = self.create_error_response("Background request failed")
 
         if isinstance(response, ORJSONResponse):
             # If the request has failed, update the status to "failed"
@@ -2575,7 +2584,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             try:
                 await task
             except asyncio.CancelledError:
-                logger.exception("Background task for %s was cancelled", response_id)
+                logger.warning("Background task was cancelled")
         return response
 
     def _make_invalid_id_error(self, response_id: str):
@@ -3740,9 +3749,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     for ev in _emit_tool_calls(opening):
                         yield ev
         except Exception as e:
-            logger.exception(
-                "Error while streaming /v1/responses %s", request.request_id
-            )
+            logger.error("Responses stream failed (%s)", safe_exception_type(e))
             failed = ResponsesResponse.from_request(
                 request,
                 sampling_params,
@@ -3758,7 +3765,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     if isinstance(e, ToolCallParseError)
                     else "server_error"
                 ),
-                "message": str(e),
+                "message": "Responses stream failed",
             }
             if stream_owner is not None:
                 async with self.response_store_lock:

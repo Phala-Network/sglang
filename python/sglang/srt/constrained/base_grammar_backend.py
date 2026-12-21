@@ -183,7 +183,7 @@ class InvalidGrammarObject(BaseGrammarObject):
         self.error_message = error_message
 
     def __repr__(self):
-        return f"InvalidGrammarObject(error_message={self.error_message!r})"
+        return "InvalidGrammarObject()"
 
     def memory_size_bytes(self) -> int:
         # The scheduler caches failed compilations too, so a stream of distinct

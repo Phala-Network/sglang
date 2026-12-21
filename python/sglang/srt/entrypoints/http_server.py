@@ -69,7 +69,6 @@ from fastapi import (
     UploadFile,
     WebSocket,
 )
-from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
@@ -573,31 +572,6 @@ add_api_key_middleware(
 )
 
 
-def _anthropic_validation_message(raw_errors) -> str:
-    """Render Pydantic-style errors for an Anthropic /v1/messages route.
-
-    Builds a short ``loc: msg`` digest that names the offending fields without
-    leaking file paths or Python internals (the default ``str(exc)`` includes
-    the dispatcher's ``File "/.../http_server.py"`` line).
-    """
-    parts: list[str] = []
-    for err in raw_errors or []:
-        loc = err.get("loc") or ()
-        if loc:
-            loc_str = ".".join(str(p) for p in loc if p not in ("body",))
-        else:
-            loc_str = ""
-        msg = (err.get("msg") or "").strip()
-        if loc_str and msg:
-            parts.append(f"{loc_str}: {msg}")
-        elif msg:
-            parts.append(msg)
-    text = "; ".join(parts) or "Invalid request"
-    if len(text) > 500:
-        text = text[:500] + "…"
-    return text
-
-
 def _anthropic_error_response(*, status_code: int, error_type: str, message: str):
     """Anthropic-format error envelope: {"type":"error","error":{"type":...,"message":...}}."""
     return ORJSONResponse(
@@ -707,29 +681,32 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         return _anthropic_error_response(
             status_code=HTTPStatus.BAD_REQUEST.value,
             error_type="invalid_request_error",
-            message=_anthropic_validation_message(exc.errors()),
+            message="Invalid request",
         )
 
     route_path = request.url.path.removeprefix(request.scope.get("root_path", ""))
     if route_path == "/v1/systemone":
-        # The System One API documents FastAPI's default 422 detail list. The
-        # optional input echo is left out, since it can be any client value.
-        detail = [
-            {key: value for key, value in error.items() if key != "input"}
-            for error in exc.errors()
-        ]
+        # Keep the documented list envelope. Dynamic keys, messages, context
+        # and input values can all contain request content.
+        detail = []
+        for error in exc.errors():
+            loc = error.get("loc", ())
+            field = loc[1] if len(loc) > 1 else None
+            detail.append(
+                {
+                    "loc": ["body", field]
+                    if field in ("model", "state", "questions")
+                    else ["body"],
+                    "msg": "Invalid request",
+                    "type": "value_error",
+                }
+            )
         return ORJSONResponse(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY.value,
-            content={"detail": jsonable_encoder(detail)},
+            content={"detail": detail},
         )
 
-    exc_str = str(exc)
-    errors_str = str(exc.errors())
-
-    if errors_str and errors_str != exc_str:
-        message = f"{exc_str} {errors_str}"
-    else:
-        message = exc_str
+    message = "Invalid request"
 
     if request.url.path.startswith("/v1/responses"):
         # adapt specially, for v1/responses API only (notice the error key is different)

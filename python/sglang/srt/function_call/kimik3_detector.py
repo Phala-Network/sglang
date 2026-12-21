@@ -177,8 +177,8 @@ class KimiK3Detector(BaseFormatDetector):
                 for i, call in enumerate(self._parse_calls(section))
             ]
             return StreamingParseResult(normal_text=before, calls=calls)
-        except Exception as e:
-            logger.error("Error in Kimi K3 detect_and_parse: %s", e, exc_info=True)
+        except Exception:
+            logger.error("Error in Kimi K3 detect_and_parse")
             return StreamingParseResult(normal_text=before)
 
     def parse_streaming_increment(
@@ -195,10 +195,8 @@ class KimiK3Detector(BaseFormatDetector):
                 self._tool_pos = open_idx + len(self.bot_token)
             calls = self._stream_calls()
             return StreamingParseResult(normal_text=normal_text, calls=calls)
-        except Exception as e:
-            logger.error(
-                "Error in Kimi K3 parse_streaming_increment: %s", e, exc_info=True
-            )
+        except Exception:
+            logger.error("Error in Kimi K3 parse_streaming_increment")
             # _sent_normal_idx indexes into _buffer, so it must be reset with it;
             # otherwise every later _emit_normal_text sees limit <= _sent_normal_idx
             # and silently drops the rest of the response.

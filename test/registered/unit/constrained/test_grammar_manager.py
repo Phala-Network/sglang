@@ -352,7 +352,9 @@ class TestProcessReqWithGrammar(unittest.TestCase):
 
         self.assertFalse(result)
         req.set_finish_with_abort.assert_called_once()
-        self.assertIn("bad schema", req.set_finish_with_abort.call_args[0][0])
+        self.assertEqual(
+            "Failed to compile grammar", req.set_finish_with_abort.call_args[0][0]
+        )
 
     def test_no_backend_aborts(self):
         """No grammar backend should abort request."""
@@ -628,7 +630,9 @@ class TestGetReadyGrammarRequests(unittest.TestCase):
         result = mgr.get_ready_grammar_requests()
         self.assertEqual(len(result), 1)
         req.set_finish_with_abort.assert_called_once()
-        self.assertIn("compile error", req.set_finish_with_abort.call_args[0][0])
+        self.assertEqual(
+            "Failed to compile grammar", req.set_finish_with_abort.call_args[0][0]
+        )
         mgr.grammar_backend.set_cache.assert_called_once_with(
             ("json", "bad"), invalid_copy
         )
@@ -649,9 +653,9 @@ class TestGetReadyGrammarRequests(unittest.TestCase):
         mgr.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = 1
 
         future = Future()  # Never completes
-        req = _make_req(json_schema="slow")
+        req = _make_req(json_schema="private-timeout-schema")
         req.grammar = future
-        req.grammar_key = ("json", "slow")
+        req.grammar_key = ("json", "private-timeout-schema")
         req.grammar_wait_ct = 0
         move([req], mgr.grammar_queue)
 
@@ -660,7 +664,9 @@ class TestGetReadyGrammarRequests(unittest.TestCase):
         # Should timeout and abort
         self.assertEqual(len(result), 1)
         req.set_finish_with_abort.assert_called_once()
-        self.assertIn("timed out", req.set_finish_with_abort.call_args[0][0])
+        self.assertEqual(
+            "Grammar preprocessing timed out", req.set_finish_with_abort.call_args[0][0]
+        )
 
     def test_timeout_does_not_poison_cache(self):
         """A grammar that times out once must not abort later requests with the same schema."""
@@ -1089,7 +1095,7 @@ class TestStrictReasoningPaths(unittest.TestCase):
         mgr = self._make_mgr()
 
         future = Future()
-        future.set_exception(RuntimeError("compilation failed"))
+        future.set_exception(RuntimeError("private-compiler-sentinel"))
 
         req = _make_req(json_schema='{"type": "object"}')
         req.require_reasoning = True
@@ -1098,11 +1104,14 @@ class TestStrictReasoningPaths(unittest.TestCase):
         move([req], mgr.grammar_queue)
 
         mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 0.001
-        result = mgr.get_ready_grammar_requests()
+        with self.assertLogs("sglang.srt.constrained.grammar_manager", "ERROR") as logs:
+            result = mgr.get_ready_grammar_requests()
+        self.assertNotIn("private-compiler-sentinel", "".join(logs.output))
 
         self.assertEqual(len(result), 1)
         self.assertIsInstance(result[0].grammar, InvalidGrammarObject)
-        req.set_finish_with_abort.assert_called_once()
+        req.set_finish_with_abort.assert_called_once_with("Failed to compile grammar")
+        self.assertNotIn("private-compiler-sentinel", result[0].grammar.error_message)
 
 
 class TestContinuedReasoningGrammar(unittest.TestCase):

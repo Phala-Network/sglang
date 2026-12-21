@@ -3532,7 +3532,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 for chunk in end_frames(close_open_choices=True):
                     yield chunk
             elif isinstance(e, ToolCallParseError):
-                logger.warning("Request %s: %s", adapted_request.rid, e)
+                logger.warning("Tool call parsing failed (%s)", safe_exception_type(e))
                 error = self.create_streaming_error_response(str(e), e.error_type, 500)
                 yield f"data: {error}\n\n"
             else:
@@ -3720,7 +3720,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     reasoning_text, text = parser.parse_non_stream(text)
                     answer_started = self._answer_started(parser)
                 except Exception as e:
-                    logger.error(f"Reasoning parsing error: {e}")
+                    logger.error("Reasoning parsing error (%s)", safe_exception_type(e))
                     return self.create_error_response(
                         "Failed to parse reasoning content",
                         err_type="InternalServerError",
@@ -3759,7 +3759,9 @@ class OpenAIServingChat(OpenAIServingBase):
                         stop_token_ids=request.stop_token_ids,
                     )
                 except ToolCallParseError as e:
-                    logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
+                    logger.warning(
+                        "Tool call parsing failed (%s)", safe_exception_type(e)
+                    )
                     return self.create_error_response(
                         str(e), err_type=e.error_type, status_code=500
                     )
@@ -4012,11 +4014,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             "from %s output; dropping the incomplete call",
                             self.tool_call_parser,
                         )
-                        logger.debug(
-                            "Unparsed tool call output (%d chars): %r",
-                            len(text),
-                            text[:2000],
-                        )
+                        logger.debug("Unparsed tool call output (%d chars)", len(text))
                         return ToolCallProcessingResult(None, text, finish_reason)
 
                     tool_calls = []
@@ -4043,7 +4041,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 except ToolCallParseError:
                     raise
                 except Exception as e:
-                    logger.error(f"Tool call parsing error: {e}")
+                    logger.error("Tool call parsing error (%s)", safe_exception_type(e))
                     return ToolCallProcessingResult(None, text, finish_reason)
 
             if is_required and detector_owns_format:
@@ -4052,7 +4050,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     self.tool_call_parser,
                     len(text),
                 )
-                logger.debug("Unparsed required tool call output: %r", text[:2000])
+                logger.debug("Unparsed required tool call output (%d chars)", len(text))
                 return ToolCallProcessingResult(None, text, finish_reason)
 
         # json_schema constraint → JSON array output for required/named
@@ -4101,8 +4099,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     )
                 return ToolCallProcessingResult(tool_calls, "", finish_reason)
             except Exception as e:
-                logger.error(f"Tool call parsing error: {e}")
-                logger.debug("Unparsed required tool call output: %r", text[:2000])
+                logger.error("Tool call parsing error (%s)", safe_exception_type(e))
+                logger.debug("Unparsed required tool call output (%d chars)", len(text))
                 finish_reason["type"] = original_finish_type
                 return ToolCallProcessingResult(None, text, finish_reason)
 

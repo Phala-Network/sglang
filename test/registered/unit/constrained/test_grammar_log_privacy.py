@@ -1,4 +1,5 @@
 import json
+from array import array
 from unittest.mock import Mock, patch
 
 import pytest
@@ -10,7 +11,13 @@ from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.environ import envs
 from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
 from sglang.srt.function_call.zyphra_xml_detector import ZyphraXmlDetector
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -28,15 +35,18 @@ def assert_redacted(caplog, result):
 
 @pytest.mark.parametrize("kind", ["json", "regex", "structural_tag", "ebnf", "lark"])
 def test_xgrammar_failure(caplog, kind):
-    backend = object.__new__(xgrammar.XGrammarGrammarBackend)
-    backend.any_whitespace = True
-    backend.max_whitespace_cnt = None
-    compiler = backend.grammar_compiler = Mock()
+    tokenizer = Mock()
+    tokenizer.init_xgrammar.return_value = (Mock(vocab_size=32), None)
+    with patch.object(xgrammar, "GrammarCompiler") as factory:
+        backend = xgrammar.XGrammarGrammarBackend(tokenizer, vocab_size=32)
+    compiler = factory.return_value
     for method in ("json_schema", "regex", "structural_tag", "grammar", "lark"):
         getattr(compiler, "compile_" + method).side_effect = RuntimeError(SENTINEL)
     with patch.object(xgrammar, "_XGRAMMAR_SUPPORTS_LARK", kind == "lark"):
         dispatch = "ebnf" if kind == "lark" else kind
-        payload = json.dumps({"format": SENTINEL}) if kind == "structural_tag" else PAYLOAD
+        payload = (
+            json.dumps({"format": SENTINEL}) if kind == "structural_tag" else PAYLOAD
+        )
         result = getattr(backend, "dispatch_" + dispatch)(payload)
     assert compiler.compile_lark.called == (kind == "lark")
     assert_redacted(caplog, result)
@@ -44,10 +54,8 @@ def test_xgrammar_failure(caplog, kind):
 
 @pytest.mark.parametrize("kind", ["json", "ebnf", "structural_tag", "serialized"])
 def test_llguidance_failure(caplog, kind):
-    backend = object.__new__(guidance.GuidanceBackend)
-    backend.any_whitespace = True
-    backend.whitespace_pattern = None
-    backend.llguidance_tokenizer = None
+    with patch.object(guidance, "_create_llguidance_tokenizer"):
+        backend = guidance.GuidanceBackend(Mock())
     error = ValueError(SENTINEL)
     with (
         patch.object(guidance, "LLMatcher") as matcher,
@@ -80,3 +88,32 @@ def test_undeclared_zyphra_tool_name(caplog):
     assert "Dropping undeclared or invalid tool call" in caplog.text
     assert SENTINEL not in caplog.text
     assert SENTINEL not in repr(caplog.records[-1].args)
+
+
+@pytest.mark.parametrize("prefill", [True, False])
+def test_token_rejection_hides_schema_token_history_and_rid(caplog, prefill):
+    matcher = Mock()
+    matcher.is_terminated.return_value = False
+    matcher.accept_token.side_effect = [True, False]
+    grammar = xgrammar.XGrammarGrammar(matcher, 100000, None, None, SENTINEL)
+    grammar.accept_token(78901)
+    params = SamplingParams(max_new_tokens=8)
+    params.normalize(None)
+    with published_topology():
+        req = Req("private-rid", "private-prompt", array("q", [12345]), params)
+        req.grammar = grammar
+        if prefill:
+            SchedulerBatchResultProcessor._apply_prefill_grammar(
+                None, req=req, next_token_id=78902, advance=True
+            )
+        else:
+            assert SchedulerBatchResultProcessor._accept_grammar_tokens(
+                None, req, [78902]
+            ) == ([], True)
+        assert req.to_finish.status_code == 500
+        assert "Grammar accept_token failed" in caplog.text
+        output = caplog.text + repr(grammar) + repr(req.to_finish.to_json())
+        req.set_finish_with_abort("private-compiler-diagnostic")
+        assert "private-compiler-diagnostic" not in caplog.text
+        for private in (SENTINEL, "private-rid", "private-prompt", "78901", "78902"):
+            assert private not in output + caplog.text

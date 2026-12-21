@@ -69,6 +69,11 @@ unit=test/registered/unit
 ds_tests=(
     distributed/test_symm_workspace_finalize_order.py
     constrained/test_grammar_log_privacy.py
+    entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_warning_logs_exclude_tool_and_stream_content
+    entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_tool_debug_excludes_output
+    entrypoints/openai/test_serving_responses.py::test_deepseek_responses_adapter
+    entrypoints/openai/test_serving_responses.py::test_prompt_failure_redacts_cause
+    entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_validation_and_unmatched_metrics_exclude_request_data
     entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_mid_stream_failure_ends_every_open_choice
     constrained/test_grammar_manager.py
     layers/test_engram_startup.py

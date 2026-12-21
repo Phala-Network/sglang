@@ -101,6 +101,31 @@ class TestDSparkReadback(CustomTestCase):
             Scheduler._copy_result_to_cpu(scheduler, inline, batch)
             self.assertNotIsInstance(inline.copy_done, HostCopyDone)
 
+    def test_divergence_excludes_radix_event_payload(self):
+        from array import array
+
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        key = RadixKey(
+            array("q", [987654321]),
+            extra_key="private-adapter",
+            cache_salt="private-salt",
+        )
+        event = f"match_prefix key={key!r}"
+        with (
+            patch.object(rank_consensus_checker, "_sync_groups", []),
+            patch.object(torch, "equal", return_value=False),
+            patch.object(rank_consensus_checker.os, "_exit", side_effect=SystemExit(1)),
+            self.assertLogs(rank_consensus_checker.logger, "CRITICAL") as logs,
+            self.assertRaises(SystemExit),
+        ):
+            rank_consensus_checker._check_for_consensus([event])
+        output = "".join(logs.output)
+        self.assertIn("rank divergence", output)
+        for private in ("987654321", "private-adapter", "private-salt", "match_prefix"):
+            self.assertIn(private, event)
+            self.assertNotIn(private, output)
+
     def test_rank_checker_distinguishes_different_accept_lengths(self):
         events = queue.Queue()
         with patch.multiple(

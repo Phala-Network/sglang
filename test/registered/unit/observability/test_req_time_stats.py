@@ -45,11 +45,22 @@ class TestSchedulerRequestDiagnostics(CustomTestCase):
     def test_watchdog_repr_and_unified_time_stats_exclude_payload(self):
         from sglang.srt.managers.req import Req, logger
 
-        req = Req.__new__(Req)
-        req.rid = "correlation-id"
-        req.origin_input_ids = [7654321, 7654322]
-        req.output_ids = [7654323]
-        req.grammar = req.sampling_params = "private-schema-marker"
+        from array import array
+
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.test.test_utils import published_topology
+
+        params = SamplingParams(max_new_tokens=8)
+        params.normalize(None)
+        with published_topology():
+            req = Req(
+                "correlation-id",
+                "private-prompt",
+                array("q", [7654321, 7654322]),
+                params,
+            )
+        req.output_ids.append(7654323)
+        req.grammar = "private-schema-marker"
         req.bootstrap_room = None
         req.cached_tokens = 1
         req.prefill_attempt_count = 1
@@ -67,7 +78,6 @@ class TestSchedulerRequestDiagnostics(CustomTestCase):
         self.assertEqual(len(captured.records), 1)
         message = captured.records[0].getMessage()
         for field in (
-            "rid=correlation-id",
             "input_len=2",
             "cached_input_len=1",
             "output_len=1",
@@ -78,7 +88,13 @@ class TestSchedulerRequestDiagnostics(CustomTestCase):
             "entry_time=",
         ):
             self.assertIn(field, message)
-        for payload in ("7654321", "7654322", "7654323", "private-schema-marker"):
+        for payload in (
+            "correlation-id",
+            "7654321",
+            "7654322",
+            "7654323",
+            "private-schema-marker",
+        ):
             self.assertNotIn(payload, message)
 
 

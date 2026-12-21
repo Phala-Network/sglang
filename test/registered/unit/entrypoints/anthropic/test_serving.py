@@ -227,6 +227,66 @@ class TestAnthropicServing(unittest.TestCase):
                     )
                     self.assertEqual(converted.cache_salt, expected)
 
+    def test_warning_logs_exclude_tool_and_stream_content(self):
+        sentinel = "private-anthropic-sentinel"
+        delta = {"tool_calls": [{"index": 0, "function": {"arguments": sentinel}}]}
+        response = ChatCompletionResponse.model_validate(
+            {
+                "id": "chatcmpl-test",
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call-test",
+                                    "type": "function",
+                                    "function": {
+                                        "name": sentinel,
+                                        "arguments": sentinel,
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+        )
+        with self.assertLogs(
+            "sglang.srt.entrypoints.anthropic.serving", "WARNING"
+        ) as logs:
+            self._serving()._convert_response(response)
+            for line in (
+                _chunk([_choice(delta)]),
+                f"data: {sentinel}\n\n",
+                "data: "
+                + json.dumps({"error": {"message": sentinel, "type": "api_error"}})
+                + "\n\n",
+            ):
+                asyncio.run(
+                    _collect_anthropic_events(
+                        self._serving([line]), self._anthropic_request()
+                    )
+                )
+        output = "\n".join(logs.output)
+        for warning in (
+            "Invalid JSON tool",
+            "Dropping tool_call",
+            "Failed to parse",
+            "Forwarding upstream",
+        ):
+            self.assertIn(warning, output)
+        self.assertNotIn(sentinel, output)
+
     def test_stream_closes_tool_block_before_text_delta(self):
         serving = self._serving(
             [

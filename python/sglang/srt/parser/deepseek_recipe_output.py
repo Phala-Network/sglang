@@ -247,9 +247,7 @@ class DeepSeekRecipeOutputParser:
                 index = sum(kept is not None for kept in self._call_indices.values())
             # No callable name is `tool_choice: none`, which drops calls by design.
             elif self._callable_names:
-                logger.warning(
-                    "Model attempted to call undefined function: %s", call.name
-                )
+                logger.warning("Model attempted to call an undefined function")
             self._call_indices[call.index] = index
         index = self._call_indices[call.index]
         if index is None:

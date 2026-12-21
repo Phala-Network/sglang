@@ -122,12 +122,7 @@ class XGrammarGrammar(BaseGrammarObject):
             self.current_token = token
             accepted = self.matcher.accept_token(token)
             if not accepted:
-                # log for debugging
-                raise ValueError(
-                    f"Tokens not accepted: {token}\n"
-                    f"Accepted tokens: {self.accepted_tokens}\n"
-                    f"Key string: {self.key_string}"
-                )
+                raise ValueError("Token rejected by grammar")
             else:
                 self.accepted_tokens.append(token)
 
@@ -200,7 +195,7 @@ class XGrammarGrammar(BaseGrammarObject):
         return size if isinstance(size, int) else None
 
     def __repr__(self):
-        return f"XGrammarGrammar({self.key_string=}, {self.accepted_tokens=}, {self.current_token=})"
+        return f"XGrammarGrammar(accepted_count={len(self.accepted_tokens)})"
 
 
 class TokenizerNotSupportedError(Exception):

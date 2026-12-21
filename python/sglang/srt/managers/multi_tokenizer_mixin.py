@@ -27,7 +27,6 @@ import pickle
 import signal
 import sys
 import threading
-import traceback
 import zlib
 from functools import lru_cache
 from multiprocessing import shared_memory
@@ -564,7 +563,7 @@ class MultiTokenizerRouter:
                         discard_shm_features(recv_obj)
             for rid in replay_rids:
                 # Same socket as the generate, so the scheduler sees it after.
-                logger.debug(f"Replaying an abort that preceded its generate. {rid=}")
+                logger.debug("Replaying an abort that preceded its generate.")
                 await async_sock_send(self.send_to_scheduler, AbortReq(rid=rid))
 
     def _take_pending_aborts(self, recv_obj) -> List[str]:
@@ -694,9 +693,7 @@ def run_multi_detokenizer_router_process(
         router = MultiDetokenizerRouter(ipc_name_list, port_args)
         router.event_loop()
     except Exception:
-        logger.error(
-            f"MultiDetokenizerRouter hit an exception: {traceback.format_exc()}"
-        )
+        logger.error("MultiDetokenizerRouter hit an exception")
         if router is not None:
             router.socket_mapping.clear_all_sockets()
         parent_process.send_signal(signal.SIGQUIT)
@@ -710,7 +707,7 @@ async def print_exception_wrapper(func):
     try:
         await func()
     except Exception:
-        logger.error(f"MultiTokenizerRouter hit an exception: {traceback.format_exc()}")
+        logger.error("MultiTokenizerRouter hit an exception")
         kill_process_tree(os.getpid(), include_parent=True)
         sys.exit(1)
 

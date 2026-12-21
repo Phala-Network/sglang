@@ -60,6 +60,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoiceFuncName,
 )
 from sglang.srt.observability.req_time_stats import monotonic_time
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
@@ -442,7 +443,9 @@ class AnthropicServing:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.exception("Error converting Anthropic request: %s", e)
+            logger.error(
+                "Error converting Anthropic request (%s)", safe_exception_type(e)
+            )
             return self._error_response(
                 status_code=400,
                 error_type="invalid_request_error",
@@ -622,7 +625,7 @@ class AnthropicServing:
                 logger.warning(
                     "Dropping prior-turn thinking history (%d blocks): %s",
                     len(thinking_parts),
-                    e,
+                    safe_exception_type(e),
                 )
                 return None, None
 
@@ -919,8 +922,8 @@ class AnthropicServing:
         # equivalent beta system; accept-and-log so requests don't 400.
         if anthropic_request.betas:
             logger.info(
-                "Anthropic request opted into betas %s — no-op locally",
-                anthropic_request.betas,
+                "Anthropic request opted into %d betas",
+                len(anthropic_request.betas),
             )
 
         # Convert tools. Deferred tools stay in the list with defer_loading=True;
@@ -935,12 +938,7 @@ class AnthropicServing:
                     # because Anthropic provides the implementation. We can't
                     # forward them to the OpenAI tools array (which requires a
                     # schema), so skip with a visible log.
-                    logger.info(
-                        "Skipping built-in Anthropic server tool %r (type=%r): "
-                        "no native support in the OpenAI-compatible backend",
-                        tool.name,
-                        tool.type,
-                    )
+                    logger.info("Skipping unsupported built-in Anthropic server tool")
                     continue
 
                 # Custom tools always have a validated input_schema
@@ -1099,21 +1097,21 @@ class AnthropicServing:
                 message=str(e),
             )
         except HTTPException as e:
-            logger.warning(
-                "Non-streaming request rejected: %s %s", e.status_code, e.detail
-            )
+            logger.warning("Non-streaming request rejected: %s", e.status_code)
             return self._error_response(
                 status_code=e.status_code,
                 error_type=ERROR_TYPE_MAP.get(e.status_code, "api_error"),
                 message=_scrub_error_message(str(e.detail), e.status_code),
             )
         except Exception as e:
-            logger.exception("Error processing Anthropic request: %s", e)
+            logger.error(
+                "Error processing Anthropic request (%s)", safe_exception_type(e)
+            )
             return self._error_response(
                 status_code=500,
                 error_type="api_error",
                 message="Internal server error",
-                exception_name=type(e).__name__,
+                exception_name=safe_exception_type(e),
             )
 
         # Check for error responses from OpenAI handler
@@ -1159,12 +1157,14 @@ class AnthropicServing:
                 message=str(e),
             )
         except Exception as e:
-            logger.exception("Error converting streaming request: %s", e)
+            logger.error(
+                "Error converting streaming request (%s)", safe_exception_type(e)
+            )
             return self._error_response(
                 status_code=500,
                 error_type="api_error",
                 message="Internal server error",
-                exception_name=type(e).__name__,
+                exception_name=safe_exception_type(e),
             )
 
         return StreamingResponse(
@@ -1350,7 +1350,7 @@ class AnthropicServing:
         try:
             stream_iter = openai_stream.__aiter__()
         except Exception as e:
-            logger.exception("Failed to open OpenAI stream: %s", e)
+            logger.error("Failed to open OpenAI stream (%s)", safe_exception_type(e))
             for frame in _flush_on_error("api_error", "Internal server error"):
                 yield frame
             return
@@ -1367,14 +1367,19 @@ class AnthropicServing:
                 # ``stream_started`` flag is still False — surface as a
                 # proper Anthropic error event rather than aborting the
                 # StreamingResponse generator.
-                logger.warning("OpenAI stream raised before first chunk: %s", e)
+                logger.error(
+                    "OpenAI stream raised before first chunk (%s)",
+                    safe_exception_type(e),
+                )
                 for frame in _flush_on_error(
                     "invalid_request_error", str(e) or "Request failed"
                 ):
                     yield frame
                 return
             except Exception as e:
-                logger.exception("OpenAI stream raised mid-flight: %s", e)
+                logger.error(
+                    "OpenAI stream raised mid-flight (%s)", safe_exception_type(e)
+                )
                 for frame in _flush_on_error("api_error", "Internal server error"):
                     yield frame
                 return
@@ -1441,19 +1446,15 @@ class AnthropicServing:
                 upstream = _parse_upstream_error(data_str)
                 if upstream is not None:
                     error_type, error_message = upstream
-                    logger.warning(
-                        "Forwarding upstream stream error (%s): %s",
-                        error_type,
-                        error_message,
-                    )
+                    logger.warning("Forwarding upstream stream error")
                     for frame in _flush_on_error(error_type, error_message):
                         yield frame
                     return
 
                 logger.warning(
-                    "Failed to parse Anthropic stream chunk (%s): %s",
-                    type(e).__name__,
-                    data_str[:200],
+                    "Failed to parse Anthropic stream chunk (%s, length=%d)",
+                    safe_exception_type(e),
+                    len(data_str),
                 )
                 for frame in _flush_on_error("api_error", "Stream processing error"):
                     yield frame
@@ -1568,8 +1569,8 @@ class AnthropicServing:
                         if content_block_type != "tool_use":
                             logger.warning(
                                 "Dropping tool_call argument delta with no "
-                                "open tool_use block: %r",
-                                (tc_func.arguments or "")[:100],
+                                "open tool_use block (length=%d)",
+                                len(tc_func.arguments),
                             )
                             continue
                         yield _emit(
@@ -1634,10 +1635,7 @@ class AnthropicServing:
                     # tool call is never indistinguishable from a real
                     # one when something downstream goes wrong.
                     logger.warning(
-                        "Tool %r emitted invalid JSON arguments: %r — "
-                        "defaulting to empty input",
-                        tool_call.function.name,
-                        (raw_args or "")[:200],
+                        "Invalid JSON tool arguments, defaulting to empty input"
                     )
                     tool_input = {}
 
@@ -1742,10 +1740,9 @@ class AnthropicServing:
         """
         if exception_name:
             logger.warning(
-                "Anthropic error response %s (exception=%s): %s",
-                error_type,
+                "Anthropic error response (status=%d, exception=%s)",
+                status_code,
                 exception_name,
-                message,
             )
         error_resp = AnthropicErrorResponse(
             error=AnthropicError(type=error_type, message=message)
@@ -1781,7 +1778,9 @@ class AnthropicServing:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.exception("Error converting count_tokens request: %s", e)
+            logger.error(
+                "Error converting count_tokens request (%s)", safe_exception_type(e)
+            )
             return self._error_response(
                 status_code=400,
                 error_type="invalid_request_error",
@@ -1817,10 +1816,10 @@ class AnthropicServing:
                 message=str(e),
             )
         except Exception as e:
-            logger.exception("Error counting tokens: %s", e)
+            logger.error("Error counting tokens (%s)", safe_exception_type(e))
             return self._error_response(
                 status_code=500,
                 error_type="api_error",
                 message="Internal server error",
-                exception_name=type(e).__name__,
+                exception_name=safe_exception_type(e),
             )

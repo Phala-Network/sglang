@@ -1492,6 +1492,59 @@ def test_responses_adapter_continuation(adapter_serving):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_deepseek_responses_adapter(response_serving, stream):
+    from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
+
+    serving = response_serving(enabled=True)
+    manager = serving.tokenizer_manager
+    manager.enable_lora = True
+    manager.model_config.hf_config.model_type = "deepseek_v41"
+    manager.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
+    manager.lora_registry = LoRARegistry([LoRARef(lora_name="unc", lora_path="/unc")])
+
+    async def run():
+        previous = None
+        for model in ("x:unc", None, "unc", "x"):
+            response = await create_response_result(
+                serving,
+                ResponsesRequest(
+                    model=model,
+                    input="next",
+                    previous_response_id=previous,
+                    stream=stream,
+                ),
+            )
+            assert response.status == "completed"
+            adapted = manager.generate_request.call_args.args[0]
+            assert adapted.lora_path == (None if model == "x" else "unc")
+            previous = response.id
+        error = await serving.create_responses(
+            ResponsesRequest(model="x:missing", input="next")
+        )
+        assert error.status_code == 404
+        assert manager.generate_request.call_count == 4
+
+    asyncio.run(run())
+
+
+def test_prompt_failure_redacts_cause(response_serving, caplog):
+    serving = response_serving()
+    sentinel = "private-prompt-sentinel"
+
+    async def fail(*args, **kwargs):
+        raise ValueError(sentinel) from RuntimeError(sentinel)
+
+    serving._make_request = fail
+    response = asyncio.run(
+        serving.create_responses(ResponsesRequest(model="x", input=sentinel))
+    )
+    assert response.status_code == 400
+    assert "Prompt preprocessing failed" in caplog.text
+    assert sentinel not in caplog.text
+    assert sentinel.encode() not in bytes(response.body)
+
+
 def test_responses_alias_without_output_adapter(response_serving):
     serving = response_serving(enabled=True)
     manager = serving.tokenizer_manager

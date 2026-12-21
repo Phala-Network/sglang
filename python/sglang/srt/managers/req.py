@@ -1168,9 +1168,8 @@ class Req(ReqDllmMixin):
         ):
             logger.warning(
                 "logprob_start_len=%d is not supported for streaming sessions "
-                "and will be ignored (rid=%s). Only new-token logprobs are returned.",
+                "and will be ignored. Only new-token logprobs are returned.",
                 self.logprob_start_len,
-                self.rid,
             )
             self.logprob_start_len = -1
 
@@ -1395,15 +1394,10 @@ class Req(ReqDllmMixin):
                     # instead.
                     try:
                         matched = re.search(stop_regex_str, tail_str)
-                    except (re.error, RecursionError) as e:
-                        logger.warning(
-                            "req %s: invalid stop_regex %r (%s); aborting the request",
-                            self.rid,
-                            stop_regex_str,
-                            e,
-                        )
+                    except (re.error, RecursionError):
+                        logger.warning("Invalid stop_regex, aborting the request")
                         self.finished_reason = FINISH_ABORT(
-                            f"invalid stop_regex {stop_regex_str!r}: {e}",
+                            "Invalid stop_regex",
                             HTTPStatus.BAD_REQUEST,
                             "BadRequestError",
                         )
@@ -1671,14 +1665,8 @@ class Req(ReqDllmMixin):
         if self.has_log_time_stats:
             return
 
-        bootstrap_info = (
-            f", bootstrap_room={self.bootstrap_room}"
-            if self.bootstrap_room is not None
-            else ""
-        )
         prefix = (
             f"ReqTimeStats("
-            f"rid={self.rid}{bootstrap_info}, "
             f"input_len={len(self.origin_input_ids)}, "
             f"cached_input_len={self.cached_tokens}, "
             f"output_len={len(self.output_ids)}, "
@@ -1695,7 +1683,7 @@ class Req(ReqDllmMixin):
         err_type: str = "BadRequestError",
     ):
         if get_parallel().tp_rank == 0:
-            logger.error(f"{error_msg}, {self.rid=}")
+            logger.error("Request aborted (status=%d)", status_code)
         # Session requests share historical multimodal inputs with their prior
         # request. The session owns and releases those features when it closes.
         self.release_mm_inputs_on_abort()

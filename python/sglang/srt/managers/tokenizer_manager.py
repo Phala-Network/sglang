@@ -28,7 +28,6 @@ import socket
 import sys
 import threading
 import time
-import traceback
 import uuid
 from array import array
 from collections import deque
@@ -270,6 +269,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aio_rwlock import RWLock
 from sglang.srt.utils.common import TypeBasedDispatcher
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     collect_scheduler_processes,
     pyspy_dump_schedulers,
@@ -3183,9 +3183,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """
         if len(out_list) >= 20:
             logger.warning(
-                "Streaming backlog: rid=%s, coalescing %d queued chunks into one. "
+                "Streaming backlog: coalescing %d queued chunks into one. "
                 "This may inflate P99 ITL for affected requests.",
-                rid,
                 len(out_list),
             )
         out = dict(out_list[-1])
@@ -3971,15 +3970,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Known race: /health_generate pops its rid as soon as ANY message bumps last_receive_tstamp.
                 if rid.startswith(HEALTH_CHECK_RID_PREFIX):
                     continue
-                logger.warning(
-                    f"Received output for {rid=} but the state was deleted in TokenizerManager."
-                )
+                logger.warning("Received output after the request state was deleted.")
                 continue
 
             request_stats = state.update_request_stats(recv_obj.request_stats, i)
             if request_stats is None:
                 # A late row of an aborted request whose rid was reused.
-                logger.warning(f"Received output for {rid=} before its request stats.")
+                logger.warning("Received output before its request stats.")
                 continue
 
             if (hook := self.canary_info_hook) is not None and isinstance(
@@ -4398,9 +4395,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         # shared batch-output loop; degrade to nested instead.
                         state.input_top_logprobs_flat_fields = None
                         logger.error(
-                            "Falling back to nested input top logprobs for rid=%s: %s",
-                            meta_info.get("id"),
-                            e,
+                            "Falling back to nested input top logprobs (%s)",
+                            safe_exception_type(e),
                         )
                     state.input_top_logprobs_flat_num_rows = len(
                         state.input_top_logprobs_val
@@ -4451,9 +4447,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 except ValueError as e:
                     use_flat_output = False
                     logger.error(
-                        "Falling back to nested output top logprobs for rid=%s: %s",
-                        meta_info.get("id"),
-                        e,
+                        "Falling back to nested output top logprobs (%s)",
+                        safe_exception_type(e),
                     )
             if not use_flat_output:
                 if len(state.output_top_logprobs_val) > len(state.output_top_logprobs):
@@ -5013,11 +5008,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # disconnects, amplified by prefix / abort_all fan-out.
         state = self.rid_to_state.get(recv_obj.rid)
         if state is None:
-            logger.info(
-                "Abort request for rid=%s not found in rid_to_state; "
-                "likely already finished/removed.",
-                recv_obj.rid,
-            )
+            logger.info("Abort request had no active state.")
             return
         state.finished = True
         state.time_stats.set_finished_time()
@@ -5573,9 +5564,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     try:
                         self.abort_request(rid)
                     except Exception:
-                        logger.exception(
-                            "Failed to abort request %s during cleanup", rid
-                        )
+                        logger.error("Failed to abort request during cleanup")
                 else:
                     del self.rid_to_state[rid]
                     self._release_lora_once(state)
@@ -5753,8 +5742,8 @@ async def print_exception_wrapper(func):
     """
     try:
         await func()
-    except Exception:
-        logger.error(f"TokenizerManager hit an exception: {traceback.format_exc()}")
+    except Exception as e:
+        logger.error("TokenizerManager hit an exception (%s)", safe_exception_type(e))
         if hasattr(func, "__self__") and isinstance(func.__self__, TokenizerManager):
             func.__self__.dump_requests_before_crash()
         kill_process_tree(os.getpid(), include_parent=True)

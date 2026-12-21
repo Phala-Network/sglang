@@ -146,7 +146,7 @@ def _traverse_tree_dfs(
                     grammar.rollback(1)
                 except Exception:
                     # Preserve the traversal failure that triggered this cleanup.
-                    logger.exception("Grammar rollback failed during exception cleanup")
+                    logger.error("Grammar rollback failed during exception cleanup")
             raise
 
         if accepted_token:
@@ -223,7 +223,7 @@ def _generate_token_bitmask(
             if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
                 logger.warning(
                     f"Bit mask generation took {tree_traverse_time} seconds with "
-                    f"grammar: {req_grammar}"
+                    f"grammar: {type(req_grammar).__name__}"
                 )
 
     return allocate_token_bitmask, grammar

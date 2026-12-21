@@ -124,7 +124,7 @@ class GuidanceGrammar(BaseGrammarObject):
         # consume_token leaves the matcher in a sticky error state on reject;
         # check first so a rejected token raises with the state untouched.
         if not self._is_allowed(token):
-            raise ValueError(f"Tokens not accepted: {token}")
+            raise ValueError("Token rejected by grammar")
         self.ll_matcher.consume_token(token)
         self._check_err()
         if token in self.eos_tokens and self.ll_matcher.is_stopped():
@@ -218,7 +218,7 @@ class GuidanceGrammar(BaseGrammarObject):
 
     def _check_err(self) -> None:
         if self.ll_matcher.is_error():
-            raise ValueError(self.ll_matcher.get_error())
+            raise ValueError("Grammar matcher failed")
 
 
 class GuidanceBackend(BaseGrammarBackend):

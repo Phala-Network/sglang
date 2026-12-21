@@ -5368,6 +5368,69 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         self.assertEqual(end[0]["choices"][0]["finish_reason"], "server_interrupted")
         self.assertIsInstance(end[0]["choices"][0]["usage"], dict)
 
+    def test_validation_and_unmatched_metrics_exclude_request_data(self):
+        from fastapi import FastAPI
+        from fastapi.exceptions import RequestValidationError
+        from fastapi.testclient import TestClient
+
+        from sglang.srt.entrypoints.http_server import validation_exception_handler
+        from sglang.srt.observability import http_request_metrics as metrics
+
+        app = FastAPI()
+        app.state.openai_serving_chat = self.chat
+        app.add_exception_handler(RequestValidationError, validation_exception_handler)
+        metrics.add_http_request_metrics_middleware(app)
+        sentinel = "private-path-and-prompt-sentinel"
+
+        async def invalid():
+            raise RequestValidationError(
+                [
+                    {
+                        "loc": ("body", "messages", sentinel),
+                        "type": "value_error",
+                        "input": sentinel,
+                        "msg": sentinel,
+                        "ctx": {"error": sentinel},
+                    }
+                ]
+            )
+
+        paths = (
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/systemone",
+            "/generate",
+        )
+        for path in paths:
+            app.add_api_route(path, invalid, methods=["POST"])
+        with (
+            patch.object(metrics, "_http_request_metrics") as counters,
+            TestClient(app) as client,
+        ):
+            self.assertEqual(client.get("/" + sentinel).status_code, 404)
+            counters.requests_total.labels.assert_called_once_with(
+                endpoint="unmatched", method="GET"
+            )
+            for path in paths:
+                response = client.post(path, json={"messages": sentinel})
+                self.assertEqual(
+                    response.status_code, 422 if path == "/v1/systemone" else 400
+                )
+                self.assertNotIn(sentinel, response.text)
+            self.assertNotIn(sentinel, repr(counters.mock_calls))
+
+    def test_tool_debug_excludes_output(self):
+        sentinel = "private-tool-args-sentinel"
+        self.chat.tool_call_parser = None
+        with self.assertLogs(
+            "sglang.srt.entrypoints.openai.serving_chat", "DEBUG"
+        ) as logs:
+            self.chat._process_tool_calls(sentinel, [], {"type": "stop"}, "required")
+        output = "\n".join(logs.output)
+        self.assertIn("Unparsed required tool call output", output)
+        self.assertNotIn(sentinel, output)
+
     def test_mid_stream_failure_ends_every_open_choice(self):
         abort = self._event(
             index=0,

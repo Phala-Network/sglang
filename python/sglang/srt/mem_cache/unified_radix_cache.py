@@ -3901,9 +3901,8 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
         logger.info(
-            "HiCache prefetch %s req=%s completed=%d matched=%d loaded=%d occupied=%d",
+            "HiCache prefetch %s completed=%d matched=%d loaded=%d occupied=%d",
             "dropped" if insert_result.host_insert_dropped else "success",
-            request.rid,
             completed_tokens,
             insert_result.prefix_len,
             loaded_from_storage,
@@ -4006,9 +4005,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_loaded_tokens_by_reqid[request] = 0
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
             logger.warning(
-                "HiCache hybrid prefetch discarded req=%s reason=%s completed=%d "
+                "HiCache hybrid prefetch discarded reason=%s completed=%d "
                 "requested=%d kv_beliefs_kept_pages=%s aux_pool_hit_pages=%s",
-                request.rid,
                 reason,
                 completed_tokens,
                 expected_tokens,
@@ -4033,8 +4031,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         if request in self._storage_prefetch_hit_remaining_by_reqid:
             logger.warning(
-                "Replacing unresolved storage-hit accounting req=%s old=%d new=%d",
-                request.rid,
+                "Replacing unresolved storage-hit accounting old=%d new=%d",
                 self._storage_prefetch_hit_remaining_by_reqid[request],
                 num_tokens,
             )
@@ -4054,8 +4051,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if num_tokens > remaining:
             logger.warning(
                 "Storage-prefetch accounting exceeded remaining "
-                "tokens req=%s requested=%d remaining=%d reason=%s",
-                request.rid,
+                "tokens requested=%d remaining=%d reason=%s",
                 num_tokens,
                 remaining,
                 reason,
@@ -4079,8 +4075,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if fulfilled_tokens > remaining:
             logger.warning(
                 "Storage-prefetch fulfilled accounting exceeded remaining "
-                "tokens req=%s fulfilled=%d remaining=%d",
-                request.rid,
+                "tokens fulfilled=%d remaining=%d",
                 fulfilled_tokens,
                 remaining,
             )
@@ -4523,9 +4518,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     # request recomputes and heals it instead of splicing.
                     self._prefetch_outcome_stats["declined_unservable_prefix"] += 1
                     logger.info(
-                        "HiCache prefetch declined req=%s reason=unservable_prefix "
+                        "HiCache prefetch declined reason=unservable_prefix "
                         "device_prefix=%d hit=%d",
-                        request.rid,
                         full_match_len,
                         hit_tokens,
                     )

@@ -28,6 +28,7 @@ from sglang.srt.lora.lora_config import (
     DSV41_COMPRESSOR_LORA_NAMES,
     LoRAConfig,
     get_normalized_target_modules,
+    is_dsv41_lora_config,
 )
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.utils import (
@@ -667,6 +668,10 @@ class LoRAMemoryPool:
                 and cfg.shared_expert_intermediate_size > 0
             ) or (getattr(cfg, "n_shared_experts", 0) or 0) > 0
             has_moe = self._has_moe_module(base_model)
+            # Shared-only down_proj has no routed wrapper. A rank-45 pool
+            # for every DS routed expert would waste several GiB.
+            if is_dsv41_lora_config(cfg) and "gate_up_proj" not in target_modules:
+                has_moe = False
 
             # Shape functions automatically handle both 3D (standard) and 4D (MoE)
             target_modules = target_modules - set(EMBEDDING_NAMES)

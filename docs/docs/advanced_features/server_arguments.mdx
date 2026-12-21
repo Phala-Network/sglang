@@ -1495,7 +1495,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--lora-backend`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Choose the kernel backend for multi-LoRA serving.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Choose the kernel backend for multi-LoRA serving. For DeepSeek-V4.1 attention LoRA, use `triton_v2` with `--dsv4-attn-backend flashmla`. Base-only batches use a separate decode graph by default. Set `SGLANG_ENABLE_LORA_DUAL_GRAPH=0` to disable it. Legacy `triton` supports wq_a, wkv, wq_b and wo_b with decoder SWA bounded replay disabled.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`csgmv`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>triton</code>, <code>csgmv</code>, <code>ascend</code>, <code>torch_native</code>, <code>triton_v2</code>, <code>intel_xpu</code></td>
     </tr>

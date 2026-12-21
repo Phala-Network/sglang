@@ -5728,6 +5728,34 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         self.assertEqual(increments[0]["internal_content"], [{"token_ids": [0]}])
         self.assertEqual(increments[1]["internal_content"], [{"token_ids": [3]}])
 
+    def test_excluded_reasoning_hides_overlapping_internal_ids(self):
+        """A visible prefix of a private token must never identify that token."""
+        self.chat.reasoning_parser = "kimi_k3"
+        self.template_manager.force_reasoning = True
+        pieces = [
+            "Answer-private-c381",
+            "<|close|>think<|sep|>",
+            "<|open|>response<|sep|>",
+            "A",
+        ]
+        self.tm.tokenizer.model.decode_single_token_bytes.side_effect = lambda i: (
+            pieces[i].encode()
+        )
+        event = self._event(
+            text="".join(pieces), finish={"type": "stop"}, completion_tokens=4
+        )
+        event["output_ids"] = list(range(4))
+        req = self._req(
+            stream_options={"include_internal_content": True},
+            reasoning={"exclude": True},
+        )
+        frames = self._frames(self._stream([event], req))
+        choices = [choice for frame in frames for choice in frame["choices"]]
+        self.assertEqual("".join(c["delta"].get("content") or "" for c in choices), "A")
+        self.assertNotIn(pieces[0], json.dumps(frames))
+        for choice in choices:
+            self.assertIsNone(choice.get("internal_content"))
+
     def test_reclassified_reasoning_keeps_original_token_ids(self):
         self.chat.reasoning_parser = "kimi_k3"
         self.template_manager.force_reasoning = True

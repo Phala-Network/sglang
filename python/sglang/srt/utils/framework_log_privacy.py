@@ -84,6 +84,12 @@ def _uncaught_exception(exc_type, exc, traceback):
     )
 
 
+def _unraisable_exception(args):
+    logging.getLogger(__name__).error(
+        "Unraisable exception (%s)", safe_exception_type(args.exc_value)
+    )
+
+
 def _thread_exception(args):
     if args.exc_type is not SystemExit:
         logging.getLogger(__name__).error(
@@ -260,6 +266,7 @@ def configure_framework_log_privacy(config=None):
     else:
         loop.set_exception_handler(log_async_exception)
     sys.excepthook = _uncaught_exception
+    sys.unraisablehook = _unraisable_exception
     threading.excepthook = _thread_exception
     if config is None:
         from uvicorn.config import LOGGING_CONFIG

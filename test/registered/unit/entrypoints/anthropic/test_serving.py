@@ -924,6 +924,16 @@ class TestAnthropicServing(unittest.TestCase):
                     self._anthropic_request(thinking=thinking, stream=False)
                 self.assertIn(field, str(ctx.exception))
 
+    def test_omitted_display_excludes_reasoning_without_disabling_generation(self):
+        for stream in (False, True):
+            serving = self._serving()
+            request = self._anthropic_request(
+                thinking={"type": "adaptive", "display": "omitted"}, stream=stream
+            )
+            chat = serving._convert_to_chat_completion_request(request)
+            self.assertTrue(chat.reasoning_exclude)
+            self.assertEqual(serving.openai_serving_chat.apply_reasoning_calls, [True])
+
     def test_request_claude_code_display_updates_is_accepted(self):
         """Claude Code's opening request (beta ``display="updates"`` with
         ``output_config`` and ``context_management``) must not 400."""

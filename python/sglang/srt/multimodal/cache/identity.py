@@ -331,6 +331,7 @@ def build_artifact_key(
     modality: str,
     processor_fingerprint: str,
     preprocess_kwargs: Optional[Mapping[str, Any]] = None,
+    cache_salt: Optional[str] = None,
 ) -> str:
     """Build the cache key for a processor artifact."""
     content_digest = parse_content_hash(content_digest)
@@ -340,6 +341,8 @@ def build_artifact_key(
         "processor_fingerprint": processor_fingerprint,
         "preprocess_kwargs": preprocess_kwargs or {},
     }
+    if cache_salt:
+        payload["cache_salt"] = cache_salt
     return _digest_bytes(_canonical_json(payload))
 
 

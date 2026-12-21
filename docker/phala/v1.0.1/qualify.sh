@@ -129,6 +129,8 @@ ds_tests=(
     managers/test_mm_shm_error_consensus.py::TestShmRequestFailureConsensus::test_multimodal_failure_excludes_rid_and_diagnostic
     distributed/test_symm_workspace_finalize_order.py
     constrained/test_grammar_log_privacy.py
+    entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_omitted_display_excludes_reasoning_without_disabling_generation
+    multimodal/test_media_artifact_processor.py::TestMediaArtifactProcessor::test_preprocess_cache_isolated_by_salt
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_warning_logs_exclude_tool_and_stream_content
     entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_tool_debug_excludes_output
     entrypoints/openai/test_serving_responses.py::test_deepseek_responses_adapter
@@ -148,6 +150,9 @@ ds_tests=(
     layers/test_engram_private.py
     layers/test_engram_group_shards.py
     layers/test_dsv41_prefill_request_rows.py
+    layers/test_dsv41_late_layer_tail_readers.py
+    model_executor/test_num_token_non_padded_localization.py
+    mem_cache/test_swa_replay_retention.py
     models/test_deepseek_v4_lora_targets.py
     models/test_deepseek_v41_cp_bounded_replay.py
     lora/test_triton_decode_metadata_reuse.py
@@ -189,6 +194,7 @@ ds_tests=(
     layers/test_dsv41_prefill_graph_attention.py
     layers/test_dsv41_prefill_combined_reuse.py
     model_executor/test_segment_timer.py
+    model_executor/runner/test_decode_cuda_graph_runner.py::TestSkipPrefilledInputs
     spec/test_dspark_prefill_placement.py
 )
 kimi_tests=(
@@ -199,6 +205,8 @@ kimi_tests=(
     entrypoints/openai/test_serving_responses.py::test_responses_alias_without_output_adapter
     entrypoints/openai/test_serving_responses.py::test_ollama_adapter_routes
     spec/test_dflash_config.py
+    spec/test_dflash_aux_graph_runner.py
+    entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_excluded_reasoning_hides_overlapping_internal_ids
     layers/attention/linear/test_kda_fused_accept_rows.py
 )
 files=("${ds_tests[@]%%::*}" "${kimi_tests[@]%%::*}" entrypoints/openai/utils.py
@@ -220,7 +228,7 @@ printf 'Two B300s are required for live serve validation, CUDA-private Engram, D
 # the vendor platform, where importing the encoder needs no CPU-only kernels.
 "${run[@]}" "${cpu_env[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" \
   -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider \
-  mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k 'swa_branch_checkpoint_keeps or cache_salt_and_extra_key_form_independent_namespaces'
+  mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k 'swa_branch_checkpoint_keeps or cache_salt_and_extra_key_form_independent_namespaces or DecoderReplayKeepsOwnWindow'
 "${run[@]}" "${cpu_env[@]}" -e TRITON_INTERPRET=1 -v "$tmp/$unit:/checks:ro" \
   -v "$tmp/$recipe/kimi:/kimi:ro" -w /checks --entrypoint python "$image" \
   -m pytest -q -rs -p no:cacheprovider "${kimi_tests[@]}" /kimi/test_accept.py

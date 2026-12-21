@@ -187,6 +187,7 @@ class TestEngramPrivate(CustomTestCase):
         media = [*text, 9, 9, MM_PAD_SHIFT_VALUE, MM_PAD_SHIFT_VALUE + 77]
         cases = [
             ([(0, 1)], None, text),
+            ([(4, 128)], None, [-16, -1, 0, 15]),
             ([(1, 2), (2, 63), (300, 1), (5, 64), (0, 700)], None, text),
             ([(0, 3), (2, 900), (17, 300)], 9, media),
         ]
@@ -208,6 +209,20 @@ class TestEngramPrivate(CustomTestCase):
                             self.assertTrue(
                                 torch.equal(stage_rows(native, batch), want)
                             )
+
+    @unittest.skipUnless(hasattr(mmap, "MADV_HUGEPAGE"), "Linux anonymous mappings")
+    def test_native_staging_rejects_out_of_range_tokens_like_torch(self):
+        with published_topology(tp_size=2, ranks={"world_rank": 0}):
+            embeds, _ = load_tables(False)
+            for native in (False, True):
+                stager = private_stager(embeds, native=native)
+                self.assertEqual(stager.native is not None, native)
+                for token in (-17, 16):
+                    with (
+                        self.subTest(native=native, token=token),
+                        self.assertRaises(IndexError),
+                    ):
+                        stage_rows(stager, extend_batch([(4, 3)], vocab=[token]))
 
     @unittest.skipUnless(hasattr(mmap, "MADV_HUGEPAGE"), "Linux anonymous mappings")
     def test_native_staging_owns_the_host_buffer_while_writing(self):
@@ -234,6 +249,30 @@ class TestEngramPrivate(CustomTestCase):
                 stage_rows(stager, batch)
             self.assertEqual(steps, ["fence", "write", "write", "write"])
 
+            # A rejected second submit must also fence the first worker.
+            steps.clear()
+            submit = stager.pool.submit
+            late_worker.clear()
+
+            def write(*args):
+                late_worker.wait(5)
+                steps.append("write")
+
+            def reject_second(fn, *args):
+                if args[-2] != 0:
+                    late_worker.set()
+                    raise RuntimeError("submit failed")
+                return submit(fn, *args)
+
+            stager.native = SimpleNamespace(stage=write)
+
+            with (
+                patch.object(stager.pool, "submit", reject_second),
+                self.assertRaisesRegex(RuntimeError, "submit failed"),
+            ):
+                stage_rows(stager, batch)
+            self.assertEqual(steps, ["fence", "write"])
+
     @unittest.skipUnless(hasattr(mmap, "MADV_HUGEPAGE"), "Linux anonymous mappings")
     def test_native_build_failure_keeps_the_torch_path(self):
         with published_topology(tp_size=2, ranks={"world_rank": 0}):
@@ -242,9 +281,11 @@ class TestEngramPrivate(CustomTestCase):
                 patch.object(
                     engram_staging, "load_engram_native", side_effect=OSError("no g++")
                 ),
-                self.assertLogs(engram_staging.logger, "WARNING"),
+                self.assertLogs(engram_staging.logger, "WARNING") as logs,
             ):
                 stager = private_stager(embeds, native=True)
+            self.assertNotIn("no g++", "".join(logs.output))
+            self.assertIsNone(logs.records[0].exc_info)
             self.assertIsNone(stager.native)
             batch = extend_batch([(0, 70)], vocab=list(range(16)))
             self.assertEqual(stage_rows(stager, batch).shape[0], 70)

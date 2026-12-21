@@ -459,6 +459,13 @@ class UnifiedRadixCache(BasePrefixCache):
         # Always on; the try_* entries short-circuit on non-streaming reqs.
         self.session = StreamingSession(self)
 
+        # Tokens a running request's checkpoint keeps out of the tree.
+        self.checkpoint_holdback_tokens = (
+            self.window_reprefill_tail_tokens()
+            if self.decoder_swa_bounded_replay
+            else 0
+        )
+
         self.tp_group = params.tp_cache_group
         self.attn_cp_group = params.attn_cp_cache_group
         self.attn_tp_group = params.attn_tp_cache_group
@@ -1860,6 +1867,15 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=["req.rid", "up_to"])
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
+        if self.checkpoint_holdback_tokens and not req.finished():
+            # An insert swaps the row onto pages the tree already has. Under decoder
+            # SWA bounded replay those can lack late-layer rows of the live window.
+            up_to = min(
+                up_to,
+                max(
+                    up_to - self.checkpoint_holdback_tokens, req.kv.cache_protected_len
+                ),
+            )
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
             return
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
@@ -2114,7 +2130,7 @@ class UnifiedRadixCache(BasePrefixCache):
             not is_finished
             and result.swa_branch_inserted
             and effective_cache_len < len(token_ids)
-            and up_to >= len(req.origin_input_ids)
+            and up_to + self.checkpoint_holdback_tokens >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
 

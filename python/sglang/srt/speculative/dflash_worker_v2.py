@@ -929,11 +929,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._use_commit_metadata = (
             is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
         )
-        self._use_aux_graph = (
-            is_cuda()
-            and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
-            and self.lilicorr is None
-        )
         self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
         # A megakernel's decode round (kimi_k31_dflash_binding.py), or None for the stock
         # one; built before the KV pools are sized, so its allocations come out of the KV
@@ -1233,6 +1228,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                 f"{type(target_attn_backend).__name__} does not support; use "
                 "SGLANG_RAGGED_VERIFY_MODE=cap-accept or static."
             )
+
+    @property
+    def _use_aux_graph(self) -> bool:
+        return (
+            is_cuda()
+            and not envs.SGLANG_DISABLE_DFLASH_AUX_GRAPH.get()
+            and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
+            and self.lilicorr is None
+        )
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:

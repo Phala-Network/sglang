@@ -60,6 +60,13 @@ acceptance record as the only change after verifying that source.
 ## Full GPU qualification
 
 Require ≥95% paired median throughput per route at 16 streams and all numeric gates.
+Check startup logs for `DFLASH aux CUDA graphs captured: bs ...`. With
+`SGLANG_DISABLE_DFLASH_AUX_GRAPH=1` this line must be absent. Record KV capacity
+and free memory after initialization per rank and compare greedy token IDs
+with r13. Before enabling auxiliary capture, repeat with the switch at 0,
+confirm the capture line, measure the change in free memory and require the
+same greedy tokens. Hold draft KV ring and fused selection disabled throughout.
+
 Confirm KDA reuse, draft acceptance and rejection, padding, cancellation during chunked
 prefill, retraction, slot reuse and media parity against matched r7 repeats and restarts.
 Record aggregate TTFT, peak memory and acceptance rates. After behavioral and capability

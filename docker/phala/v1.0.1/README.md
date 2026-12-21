@@ -1,5 +1,7 @@
 # Unified r1 qualification
 
+See the [patch inventory and next rebase procedure](PATCHES.md).
+
 Run `bash docker/phala/v1.0.1/qualify.sh` from the committed checkout. The script
 checks the installed overlay, the DeepSeek Flash-1214 TP2 EP2 profiles, and both
 CPU suites. Run the [offline Kimi TP8 argument check](kimi/README.md) separately
@@ -22,12 +24,11 @@ All profiles keep rank consensus enabled, including eager recovery.
 Disable dual graphs with legacy LoRA. Disable only async D2H for readback recovery. Its worker performs process-group collectives
 and terminates the server on divergence.
 
-The default normal-8k profile and all recovery profiles explicitly disable
-bounded replay with `--no-enable-decoder-swa-bounded-replay`. On the usw27
-bridge qualify fast with ceiling 32768 and `--enable-decoder-swa-bounded-replay`.
-For isolation, fast-32k changes only the ceiling and fast-replay changes only
-bounded replay from normal-8k. The scheduler chunk stays at 32768. Batches
-above the graph ceiling run eagerly.
+The default normal-8k profile, fast-32k and all recovery profiles explicitly
+pass `--no-enable-decoder-swa-bounded-replay`. Fast-32k changes only the
+ceiling to 32768. The scheduler chunk stays at 32768. Batches above the graph
+ceiling run eagerly. Both models size KV before capture. The checks assert
+that the post-capture sizing plan is off.
 
 Flash-1214 has compression ratios 0, 1 and 2. Its B300 TP2 graph shares one
 padded BF16 query allocation (0.5 GiB at 8192, 2 GiB at 32768). Startup checks
@@ -41,13 +42,25 @@ replay headroom again after decode graph initialization.
 Use the `kimi-k3-1-pro/2026-12-21` profile with 16 running requests, prefill
 interval 4, static fraction 0.90, Mamba ratio 0.20 and no aging flag. Pin
 `--dsa-prefill-backend flashmla_kv --dsa-decode-backend flashmla_kv`,
-`SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0`, `SGLANG_DISABLE_DFLASH2_FUSED_SELECT=1`
-and `SGLANG_ENABLE_FP8_SMALL_M_W8A16=0` for comparison with r13. Keep fused
+`SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0`, `SGLANG_DISABLE_DFLASH2_FUSED_SELECT=1`,
+`SGLANG_DISABLE_DFLASH_AUX_GRAPH=1` and `SGLANG_ENABLE_FP8_SMALL_M_W8A16=0` for comparison with r13. Keep fused
 selection and small-M FP8 disabled until the Kimi canary matches r13.
+
+## Decoder bounded replay
+
+**The quality gate is under review. Bounded replay must not be enabled in
+production until the gate passes review and a GPU run.**
+
+Replay is approximate because the late layers compute only the last 128 prompt
+tokens. Omitting the flag can enable it automatically with `triton_v2`.
+The offline tests exercise `--enable-decoder-swa-bounded-replay` for fast
+(32768) and fast-replay (8192). For GPU qualification compare fast with
+fast-32k and fast-replay with normal-8k using `replay_gate.py`. The late
+layers run on at most 8192 rows per graph (64 requests of 128 tokens).
 
 ## Production canary acceptance
 
-The operator authorized GPU qualification on the DeepSeek usw27 bridge and one
+Run GPU qualification on a DeepSeek canary and one
 Kimi replica. Use the exact attested digest. Keep request logging, crash dumps and
 `--enable-request-time-stats-logging` off on both profiles. Lengths and wall-clock
 timings can identify requests even when request IDs are suppressed.
@@ -72,8 +85,10 @@ Before expanding DeepSeek traffic, record the following for this digest.
 
 ## Prefill graph timing
 
+Keep `SGLANG_LOG_PREFILL_GRAPH_TIMING` unset or set to `0` in every serving profile.
+
 One diagnostic server start separates launch cost, GPU idle time and rank waits in
-the breakable prefill graph. Use it on the usw27 bridge with no other traffic.
+the breakable prefill graph. Use it on an isolated canary with no other traffic.
 
 1. Add `SGLANG_LOG_PREFILL_GRAPH_TIMING=1` to the fast-32k profile. At ceiling 8192
    a 32768-token prompt runs eagerly and logs no pass. For another ceiling, pass
@@ -105,8 +120,9 @@ report shows the host cost of these events; their device cost is not measured.
   ends between ranks bounds its error.
 
 The timing does not see eager passes, decode, work before the pass starts or after
-it ends (use the server's queue and time to first token metrics for the run), which kernel inside a segment or break is slow, or link time that both
-ranks spend equally in an all-reduce.
+it ends (use the server's queue and time to first token metrics for the run), which
+kernel inside a segment or break is slow, or link time that both ranks spend equally
+in an all-reduce.
 
 ## Prefill graph work that is off until checked on B300
 

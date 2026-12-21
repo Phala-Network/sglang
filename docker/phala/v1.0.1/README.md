@@ -13,7 +13,8 @@ The fallback uses `ds-fallback.env` and
 `--cuda-graph-backend-prefill disabled --lora-backend triton`.
 Omitting flags permits automatic dual graphs and enables both SM103 switches and
 asynchronous DSPARK readback by default. Keep the explicit zeroes for rollback.
-The canary enables rank consensus. Its worker performs process-group collectives
+All four profiles keep rank consensus enabled, including eager recovery.
+Disable dual graphs with legacy LoRA. Disable only async D2H for readback recovery. Its worker performs process-group collectives
 and terminates the server on divergence.
 
 The 32768-token scheduler chunk is independent of capture. Larger batches run
@@ -24,6 +25,8 @@ The 288 GiB profile with a 0.75 static fraction and 0.2 scratch fraction has a
 Startup logs free memory after capture and checks the remaining C4 reserve.
 Check actual headroom after decode capture and during a full eager chunk on the
 canary. Other activations and graph pools also consume device memory.
+
+Set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0` for Kimi to retain r13 draft cache behavior.
 
 ## Production canary acceptance
 

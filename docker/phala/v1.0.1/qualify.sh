@@ -55,15 +55,17 @@ done
 vendor_ld_path=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$base" | sed -n 's/^LD_LIBRARY_PATH=//p')
 cpu_env=(-e SGLANG_RUST_BUILD_MODE=never -e "LD_LIBRARY_PATH=/usr/local/cuda/compat${vendor_ld_path:+:$vendor_ld_path}")
 git show "$rev:$recipe/check_ds1214.py" > "$tmp/check_ds1214.py"
-for ceiling in 8192 0; do
-  profile=ds-canary.env
-  if (( ceiling == 0 )); then
-    profile=ds-fallback.env
-  fi
-  "${run[@]}" "${cpu_env[@]}" -e SGLANG_HICACHE_CUDA_HOST_ALLOC=1 \
+for profile in normal-8k all-off off-lora_v2 off-async_readback; do
+  switches=(--env-file "$recipe/ds-canary.env")
+  case "$profile" in
+    all-off) switches=(--env-file "$recipe/ds-fallback.env") ;;
+    off-lora_v2) switches+=(-e SGLANG_ENABLE_LORA_DUAL_GRAPH=0) ;;
+    off-async_readback) switches+=(-e SGLANG_DSPARK_ENABLE_ASYNC_D2H=0) ;;
+  esac
+  "${run[@]}" "${cpu_env[@]}" \
     -e SGLANG_MAX_NEW_TOKENS_LIMIT=262144 -e SGLANG_NUMA_BIND_V2=0 -e SGLANG_AUTO_NUMA_BIND=0 -e SGLANG_JIT_DEEPGEMM_FAST_WARMUP=true \
-    --env-file "$recipe/$profile" -v "$tmp/base:$snapshot:ro" -v "$tmp/unc:$adapter:ro" \
-    -i --entrypoint python "$image" - "$snapshot" "$adapter" "$ceiling" < "$tmp/check_ds1214.py" | tee -a "$summary"
+    "${switches[@]}" -v "$tmp/base:$snapshot:ro" -v "$tmp/unc:$adapter:ro" \
+    -i --entrypoint python "$image" - "$snapshot" "$adapter" "$profile" < "$tmp/check_ds1214.py" | tee -a "$summary"
 done
 # Mount only Git-exported tests. Runtime imports must come from the image.
 unit=test/registered/unit

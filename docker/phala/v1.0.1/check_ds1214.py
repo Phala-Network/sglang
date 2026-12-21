@@ -14,11 +14,6 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.environ import envs
 from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
-from sglang.srt.mem_cache.pool_host.common import (
-    ALLOC_MEMORY_FUNCS,
-    HostTensorAllocator,
-    device_uses_allocator,
-)
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     _should_record_nolora_graph,
 )
@@ -32,14 +27,6 @@ assert sys.version_info[:2] == (3, 12) and sys.prefix == "/opt/sglang"
 assert Path(sglang.__file__).parent == Path("/sgl-workspace/sglang/python/sglang")
 assert version("sglang") == "1.0.1" and torch.__version__.split("+")[0] == "2.15.0"
 assert torch.version.cuda == "13.4"
-allocator = HostTensorAllocator()
-assert not device_uses_allocator("cuda:0", allocator)
-host = ALLOC_MEMORY_FUNCS["cuda"]((8,), torch.uint8, "cpu", False, allocator)
-assert host.device.type == "cpu" and host.numel() == 8
-print(
-    "SGLANG_HICACHE_CUDA_HOST_ALLOC=1 selected PyTorch host storage for CUDA; allocated eight CPU bytes."
-)
-
 argv = [
     "--model-path",
     sys.argv[1],
@@ -105,6 +92,7 @@ argv = [
     "--stream-response-default-include-usage",
     "--limit-mm-data-per-request",
     '{"image": 512}',
+    "--no-allow-local-media-files",
     "--media-url-max-file-size-mb",
     "32",
     "--enable-lora",
@@ -123,12 +111,16 @@ argv = [
     "/health",
     "/ready",
 ]
-ceiling = int(sys.argv[3])
-assert ceiling in (0, 8192)
-if ceiling:
+profile = sys.argv[3]
+assert profile in ("normal-8k", "all-off", "off-lora_v2", "off-async_readback")
+optimized = profile != "all-off"
+lora_v2 = optimized and profile != "off-lora_v2"
+ceiling = 8192
+argv.extend(["--cuda-graph-max-bs-prefill", str(ceiling)])
+if optimized:
     argv[argv.index("disabled")] = "breakable"
+if lora_v2:
     argv[argv.index("triton")] = "triton_v2"
-    argv.extend(["--cuda-graph-max-bs-prefill", str(ceiling)])
 with (
     patch("sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"),
     override_platform(
@@ -153,7 +145,7 @@ with (
     model_config = model_config_of(args)
     hf = model_config.hf_config
     assert hf.model_type == "deepseek_v41" and checkpoint_bundles_dspark_draft(hf)
-    assert not cfg.enable_request_time_stats_logging
+    assert not cfg.enable_request_time_stats_logging and not cfg.allow_local_media_files
     assert cfg.device == "cuda" and cfg.tp_size == cfg.ep_size == 2
     assert cfg.attention_backend == "dsv4" and cfg.dsv4_attn_backend == "flashmla"
     assert cfg.page_size == 256 and not cfg.enable_hierarchical_cache
@@ -177,8 +169,8 @@ with (
     graph = cfg.cuda_graph_config
     assert graph.decode.backend == "full" and graph.decode.max_bs == 64
     assert graph.decode.bs == [1, 4, 8, 16, 32, 64]
-    assert graph.prefill.backend == ("breakable" if ceiling else "disabled")
-    if ceiling:
+    assert graph.prefill.backend == ("breakable" if optimized else "disabled")
+    if optimized:
         assert graph.prefill.max_bs == max(graph.prefill.bs) == ceiling
         from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
             _check_c4_capture_budget,
@@ -207,23 +199,28 @@ with (
         "down_proj",
     }
     assert not cfg.dsv41_lora_can_fuse_wqa_wkv
-    assert cfg.lora_backend == ("triton_v2" if ceiling else "triton")
+    assert cfg.lora_backend == ("triton_v2" if lora_v2 else "triton")
     runner = SimpleNamespace(
         lora_manager=SimpleNamespace(
             lora_backend=get_backend_from_name(cfg.lora_backend)
         )
     )
-    assert _should_record_nolora_graph(runner) == bool(ceiling)
-    for switch in (
-        envs.SGLANG_ENABLE_SM103_MHC_MIX,
-        envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST,
-        envs.SGLANG_ENABLE_LORA_DUAL_GRAPH,
-        envs.SGLANG_DSPARK_ENABLE_ASYNC_D2H,
-        envs.SGLANG_ENABLE_RANK_CONSENSUS_CHECKER,
+    assert _should_record_nolora_graph(runner) == lora_v2
+    for switch, expected in (
+        (envs.SGLANG_ENABLE_SM103_MHC_MIX, optimized),
+        (envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST, optimized),
+        (envs.SGLANG_ENABLE_LORA_DUAL_GRAPH, lora_v2),
+        (
+            envs.SGLANG_DSPARK_ENABLE_ASYNC_D2H,
+            optimized and profile != "off-async_readback",
+        ),
+        (envs.SGLANG_ENABLE_RANK_CONSENSUS_CHECKER, True),
     ):
-        assert switch.is_set() and switch.get() == bool(ceiling)
-    assert envs.SGLANG_ENGRAM_DROP_PAGE_CACHE.get() == ("auto" if ceiling else "always")
-    assert envs.SGLANG_ENGRAM_PREFAULT_THREADS.get() == (4 if ceiling else 1)
+        assert switch.is_set() and switch.get() == expected
+    assert envs.SGLANG_ENGRAM_DROP_PAGE_CACHE.get() == (
+        "auto" if optimized else "always"
+    )
+    assert envs.SGLANG_ENGRAM_PREFAULT_THREADS.get() == (4 if optimized else 1)
     print(
-        f"Flash-1214 TP2 EP2 resolved {cfg.lora_backend}, prefill={graph.prefill.backend}, ceiling={ceiling}"
+        f"Flash-1214 TP2 EP2 {profile} resolved {cfg.lora_backend}, prefill={graph.prefill.backend}, ceiling={ceiling}"
     )

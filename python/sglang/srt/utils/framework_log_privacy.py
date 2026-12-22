@@ -50,6 +50,7 @@ _EXCEPTIONS = frozenset(
         "JSONDecodeError",
     }
 )
+_MAX_TRACE_FRAMES = 12
 _STATIC_EVENTS = frozenset(
     {
         "Application startup complete.",
@@ -70,6 +71,26 @@ def safe_exception_type(error):
     """Return only known exception names; messages and custom names are private."""
     name = type(error).__name__
     return name if name in _EXCEPTIONS else "Exception"
+
+
+def safe_exception_trace(error):
+    """Locate an exception and its chain without messages, source text or locals."""
+    parts, seen = [], set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        frames = []
+        tb = error.__traceback__
+        while tb is not None:
+            code = tb.tb_frame.f_code
+            path = "/".join(code.co_filename.replace("\\", "/").split("/")[-3:])
+            frames.append(f"{path}:{tb.tb_lineno} {code.co_name}")
+            tb = tb.tb_next
+        location = " > ".join(frames[-_MAX_TRACE_FRAMES:]) or "no traceback"
+        parts.append(f"{safe_exception_type(error)} at {location}")
+        error = error.__cause__ or (
+            None if error.__suppress_context__ else error.__context__
+        )
+    return "; caused by ".join(parts)
 
 
 def _show_warning(message, category, filename, lineno, file=None, line=None):

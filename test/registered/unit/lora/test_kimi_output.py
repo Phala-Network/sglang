@@ -334,3 +334,24 @@ def test_base_cannot_forge_adapter_namespace(tmp_path):
             assert names.get(base.extra_key) is None
             with pytest.raises(ValueError, match="extra_key"):
                 key(adapted.extra_key)
+
+
+def test_internal_state_without_lora_manager(monkeypatch):
+    """GET /server_info must not crash the scheduler under the output adapter."""
+    from sglang.srt.managers.scheduler_components import internal_state
+
+    monkeypatch.setattr(
+        internal_state, "get_lora", lambda: SimpleNamespace(enable_lora=True)
+    )
+    runner = SimpleNamespace(lora_manager=None)
+    scheduler = SimpleNamespace(tp_worker=SimpleNamespace(model_runner=runner))
+    controller = internal_state.SchedulerInternalStateController(scheduler, False)
+
+    state = {}
+    controller._add_lora(state)
+    assert state == {}
+
+    ref = SimpleNamespace(lora_name="demo")
+    runner.lora_manager = SimpleNamespace(lora_refs={"uid": ref})
+    controller._add_lora(state)
+    assert state == {"loaded_lora_ids": {"demo": "uid"}}

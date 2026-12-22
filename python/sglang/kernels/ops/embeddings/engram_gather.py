@@ -300,6 +300,7 @@ def _engram_private_kernel(
     MXFP4: tl.constexpr,
     ROWS: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
+    FP8_FROM_BYTES: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     token, col = row // COLS, row % COLS - col_lo
@@ -317,6 +318,7 @@ def _engram_private_kernel(
         BLK,
         E8M0_ZERO,
         MXFP4,
+        FP8_FROM_BYTES,
     )
     tl.store(
         out + row[:, None] * DIM + offs,
@@ -348,6 +350,7 @@ def engram_dequant_private(records, layer, col_lo, out, block_size, mxfp4):
             MXFP4=mxfp4,
             ROWS=rows,
             E8M0_ZERO=_E8M0_ZERO,
+            FP8_FROM_BYTES=fp8_loads_from_bytes(),
         )
 
 

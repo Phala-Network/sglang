@@ -224,6 +224,7 @@ kimi_tests=(
     multimodal/test_media_artifact_processor.py::TestMediaArtifactProcessor::test_default_image_decoder_rejects_lazy_pil_failure
     mem_cache/test_hicache_direct.py
     lora/test_kimi_output.py
+    utils/test_exception_trace.py
     lora/test_native_request_keys.py
     entrypoints/openai/test_serving_responses.py::test_responses_adapter_continuation
     entrypoints/openai/test_serving_responses.py::test_responses_alias_without_output_adapter

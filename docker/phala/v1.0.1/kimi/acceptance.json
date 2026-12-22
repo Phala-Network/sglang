@@ -1,13 +1,13 @@
 {
-  "source_commit": "42a2d55fdc99eb69831d1586e6418c3f310aab97",
-  "source_tree": "601ca514e3e19ba9f4c43c185b3b321118a4a1d5",
-  "manifest_sha256": "9b7a60568c467dfcebedc576cbd492cb7f59040a456962d5a0ebf0cb88081815",
+  "source_commit": "f4ba124673801c74252735b9bd9c862084094530",
+  "source_tree": "81a3037d26fa8cc31c1e5075d7621c26bda95b58",
+  "manifest_sha256": "008627297fc61a1d529415267d6d993182d7f7a177be3dd38711c88aeae0e2e3",
   "canary_approval": {
-    "tag": "sglang-v1.0.1-phala-r1",
+    "tag": "sglang-v1.0.1-phala-r2",
     "operator": "user",
     "approved_on": "2026-12-21",
     "gpu_qualification": "pending production canaries",
-    "deepseek": "usw27 bridge",
+    "deepseek": "unchanged from r1",
     "kimi": "one replica",
     "rollback": "r12/r13"
   },
@@ -22,7 +22,7 @@
       "subtests_passed": 79
     },
     "model_preparation_passed": 4,
-    "installed_files_verified": 171,
+    "installed_files_verified": 172,
     "swa_checkpoint_passed": 46,
     "swa_checkpoint_subtests_passed": 14,
     "replay_gate": {
@@ -88,7 +88,7 @@
     ]
   },
   "approval_effective_only_on_merge": true,
-  "review_status": "Astra and Kimi owner passed the source commit",
+  "review_status": "Source commit passed review",
   "bounded_replay": {
     "approved": false,
     "quality_gate_approved": true,

@@ -1,4 +1,4 @@
-# Unified r1 qualification
+# Unified r2 qualification
 
 See the [patch inventory and next rebase procedure](PATCHES.md).
 

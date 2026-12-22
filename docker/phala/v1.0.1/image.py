@@ -14,7 +14,7 @@ UPSTREAM = "48602b700b00aab999a28a1925c8012bec4c604a"
 BASE_DIGEST = "sha256:23692ebf12789ecc8e6378349fae61e87dbf23478900699e74b899ec4eb113cc"
 BASE = f"docker.io/lmsysorg/sglang@{BASE_DIGEST}"
 BASE_CONFIG = "sha256:5af2363e87d8bfb4974aa964d66f9dca42aeaea3dbf991fd8b8d06239b605b03"
-TAG = "sglang-v1.0.1-phala-r1"
+TAG = "sglang-v1.0.1-phala-r2"
 RECIPE = "docker/phala/v1.0.1"
 HELPER = f"{RECIPE}/dsv41-models"
 ACCEPTANCE = f"{RECIPE}/kimi/acceptance.json"
@@ -193,7 +193,7 @@ def check_acceptance(revision, manifest):
 
 
 def check_qualification(tag, record):
-    if tag == "sglang-v1.0.1-phala-r1":
+    if tag == "sglang-v1.0.1-phala-r2":
         if (
             record.get("canary_approval")
             != {
@@ -201,13 +201,13 @@ def check_qualification(tag, record):
                 "operator": "user",
                 "approved_on": "2026-12-21",
                 "gpu_qualification": "pending production canaries",
-                "deepseek": "usw27 bridge",
+                "deepseek": "unchanged from r1",
                 "kimi": "one replica",
                 "rollback": "r12/r13",
             }
             or "gpu" in record
         ):
-            raise ValueError("Invalid unified r1 canary approval")
+            raise ValueError("Invalid unified r2 canary approval")
         if record.get("pending_deepseek_canary") != {
             "default_profile": "normal-8k",
             "profiles": {

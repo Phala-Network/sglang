@@ -17,6 +17,7 @@ from sglang.srt.function_call.kimik3_format import (
     RESPONSE_OPEN,
     THINK_CLOSE,
     THINK_OPEN,
+    TOOLS_CLOSE,
     TOOLS_OPEN,
     partial_suffix_len,
     strip_partial_marker_suffix,
@@ -899,8 +900,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
     (``force_reasoning=True`` covers this).
 
     Post-reasoning content is unwrapped from the XTML ``response`` /
-    ``message`` markers; a ``tools`` channel is passed through raw for the
-    kimi_k3 tool-call detector.
+    ``message`` markers. Only an active tool-call parser receives the raw
+    ``tools`` channel.
 
     The model does not always honour the pre-filled think channel: on very long
     prompts (~1M tokens) it sometimes emits a zero-length think section and
@@ -919,6 +920,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        tool_call_parser_active: bool = False,
     ):
         # strict-thinking flattens these to single token ids, so the full marker
         # "<|open|>response<|sep|>" is inexpressible. The bare name works: it
@@ -948,6 +950,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         # skipped-think and truncated marker-free reasoning end up identical.
         self._force_nonempty_content = force_nonempty_content
         self._reasoning_done = False
+        self._tool_call_parser_active = tool_call_parser_active
+        self._discarding_tools = False
         self._tools_passthrough = False
         self._stream_text = ""
         self._streamed_reasoning: list[str] = []
@@ -955,10 +959,18 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         self._discard_delayed_think_close = False
 
     def _clean_content(self, text: str) -> str:
-        tools_idx = text.find(TOOLS_OPEN)
-        if tools_idx != -1:
-            return strip_response_wrappers(text[:tools_idx]) + text[tools_idx:]
-        return strip_response_wrappers(text)
+        if self._tool_call_parser_active:
+            head, marker, tail = text.partition(TOOLS_OPEN)
+            return strip_response_wrappers(head) + marker + tail
+
+        parts = []
+        while TOOLS_OPEN in text:
+            head, _, tail = text.partition(TOOLS_OPEN)
+            parts.append(strip_response_wrappers(head))
+            _, _, text = tail.partition(TOOLS_CLOSE)
+            text = text.replace(self.think_end_token, "")
+        parts.append(strip_response_wrappers(text))
+        return "".join(parts)
 
     def _next_channel_idx(self, text: str, start: int = 0) -> int:
         found = [
@@ -1091,9 +1103,6 @@ class KimiK3Detector(BaseReasoningFormatDetector):
                 self._in_reasoning = False
                 self._reasoning_done = True
                 self._streamed_reasoning.clear()
-                self._tools_passthrough = buf.startswith(
-                    self.tool_start_token, channel_idx
-                )
                 return StreamingParseResult(
                     reasoning_text=reasoning_text or None,
                     normal_text=self._drain_content() or None,
@@ -1122,6 +1131,10 @@ class KimiK3Detector(BaseReasoningFormatDetector):
     def finish(self) -> StreamingParseResult:
         streamed_chars = sum(map(len, self._streamed_reasoning))
         self._streamed_reasoning.clear()
+        if self._discarding_tools:
+            self._buffer = ""
+        elif not self._tool_call_parser_active:
+            self._buffer = strip_partial_marker_suffix(self._buffer)
         if not self._force_nonempty_content:
             return super().finish()
         text, self._stream_text = self._stream_text, ""
@@ -1132,31 +1145,24 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             self._buffer = ""
             self.replayed_reasoning_chars = streamed_chars
             return StreamingParseResult(normal_text=self._clean_content(text))
-        if self._in_reasoning and not self.stream_reasoning and self._buffer:
-            # super().finish() would emit this buffer as content under
-            # force_nonempty_content — the leak the flag exists to prevent.
+        # Release held text in its original channel. The base implementation
+        # would reclassify buffered reasoning under force_nonempty_content.
+        if self._buffer and (
+            not self._tool_call_parser_active
+            or (self._in_reasoning and not self.stream_reasoning)
+        ):
             buffer, self._buffer = self._buffer, ""
-            return StreamingParseResult(reasoning_text=buffer)
+            if self._in_reasoning:
+                return StreamingParseResult(reasoning_text=buffer)
+            return StreamingParseResult(normal_text=buffer)
         return StreamingParseResult()
 
     def _drain_content(self) -> str:
         buf = self._buffer
         if not buf:
             return ""
-        if self._tools_passthrough:
-            holdback = (
-                partial_suffix_len(buf, [self.think_end_token])
-                if self._discard_delayed_think_close
-                else 0
-            )
-            emit = buf[: len(buf) - holdback] if holdback else buf
-            self._buffer = buf[len(emit) :]
-            if self._discard_delayed_think_close:
-                emit = emit.replace(self.think_end_token, "")
-            return emit
-
-        tools_idx = buf.find(TOOLS_OPEN)
-        if tools_idx != -1:
+        tools_idx = 0 if self._tools_passthrough else buf.find(TOOLS_OPEN)
+        if self._tool_call_parser_active and tools_idx != -1:
             holdback = (
                 partial_suffix_len(buf, [self.think_end_token])
                 if self._discard_delayed_think_close
@@ -1174,16 +1180,30 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             self._tools_passthrough = True
             return head + tail
 
+        parts = []
+        while self._discarding_tools or TOOLS_OPEN in buf:
+            if not self._discarding_tools:
+                head, _, buf = buf.partition(TOOLS_OPEN)
+                parts.append(head)
+                self._discard_delayed_think_close = True
+            body, close, buf = buf.partition(TOOLS_CLOSE)
+            self._discarding_tools = not close
+            if self._discarding_tools:
+                # Only a split closing marker can matter in the next chunk.
+                held = partial_suffix_len(body, [TOOLS_CLOSE])
+                self._buffer = body[-held:] if held else ""
+                break
+
         markers = [RESPONSE_OPEN, RESPONSE_CLOSE, MESSAGE_CLOSE, TOOLS_OPEN]
         if self._discard_delayed_think_close:
             markers.append(self.think_end_token)
-        holdback = partial_suffix_len(buf, markers)
-        emit = buf[: len(buf) - holdback] if holdback else buf
-        self._buffer = buf[len(emit) :]
-        for marker in (RESPONSE_OPEN, RESPONSE_CLOSE, MESSAGE_CLOSE):
+        if not self._discarding_tools:
+            holdback = partial_suffix_len(buf, markers)
+            parts.append(buf[: len(buf) - holdback])
+            self._buffer = buf[len(buf) - holdback :]
+        emit = "".join(parts)
+        for marker in markers:
             emit = emit.replace(marker, "")
-        if self._discard_delayed_think_close:
-            emit = emit.replace(self.think_end_token, "")
         return emit
 
 

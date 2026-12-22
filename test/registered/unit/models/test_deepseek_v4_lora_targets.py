@@ -187,6 +187,7 @@ class TestEncoderReplayUnderLoRA(CustomTestCase):
 class TestLoRAProjectionInputs(CustomTestCase):
     def test_wq_b_receives_unquantized_normalized_input(self):
         layer = SimpleNamespace(
+            is_dsv41=True,
             wq_b=MagicMock(spec=ColumnParallelLinearWithLoRA),
             q_norm=torch.nn.LayerNorm(4),
         )

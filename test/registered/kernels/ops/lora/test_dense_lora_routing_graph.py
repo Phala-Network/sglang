@@ -30,6 +30,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
     set_tc_piecewise_forward_context,
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.test_utils import published_topology
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -261,6 +262,7 @@ def _compressor_inputs(ratio, rows):
 
 
 @pytest.mark.parametrize("ratio", [1, 2])
+@published_topology()
 @torch.inference_mode()
 def test_dsv41_compressor_replay(ratio):
     from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
@@ -346,6 +348,7 @@ def test_dsv41_compressor_padded_prefill_replay():
     manager, comp, x = _compressor_inputs(ratio=2, rows=256)
     manager.lora_backend.init_prefill_cuda_graph_batch_info(len(x), 2)
     layer = SimpleNamespace(compressor=comp)
+    positions = torch.arange(len(x), device=x.device)
     bufs = {"kv_score": torch.empty_like(x, dtype=torch.float32)}
 
     def prepare(live, ids):
@@ -363,7 +366,7 @@ def test_dsv41_compressor_padded_prefill_replay():
     def forward():
         # Both captured segments reuse the bucket route across the live-row break.
         before = comp.project_fused(x)
-        _bcg_low_ratio_source_projections(layer, x, None, None, bufs, True, False)
+        _bcg_low_ratio_source_projections(layer, x, None, positions, bufs, True, False)
         return before, comp.project_fused(x)
 
     graph, stream = BreakableCUDAGraph(), torch.cuda.Stream()

@@ -139,11 +139,14 @@ class TestConfidentialComputeStaging(CustomTestCase):
 
     def test_async_d2h_stages_pageable_under_cc(self):
         src = torch.arange(4, device="cuda")
+        hardware_cc = is_confidential_compute()
         for cc in (False, True):
             with (
                 self.subTest(cc=cc),
                 envs.SGLANG_FORCE_CONFIDENTIAL_COMPUTE.override(cc),
             ):
+                if hardware_cc and not cc:
+                    self.skipTest("CC hardware cannot emulate pinned host staging")
                 is_confidential_compute.cache_clear()
                 self.assertEqual(is_pin_memory_available(src.device), not cc)
                 host = async_d2h(src)
@@ -211,8 +214,11 @@ class TestSchedulerReadbackRouting(CustomTestCase):
             "cc-dspark-worker": (True, False, True),
             "cc-dspark-hidden-inline": (True, True, True),
         }
+        hardware_cc = is_confidential_compute()
         for name, (cc, hidden, dspark) in cases.items():
             with self.subTest(name):
+                if hardware_cc and not cc:
+                    self.skipTest("CC hardware cannot emulate pinned host staging")
                 result, hidden_states, value = self._readback(cc, hidden, dspark)
                 offloaded = cc and not hidden
                 self.assertEqual(isinstance(result.copy_done, HostCopyDone), offloaded)

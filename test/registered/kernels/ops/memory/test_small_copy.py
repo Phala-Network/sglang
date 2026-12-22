@@ -12,6 +12,7 @@ from sglang.kernels.ops.memory.small_copy import (
 )
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.environ import envs
+from sglang.srt.utils.device import is_confidential_compute
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -326,11 +327,19 @@ class TestSmallFieldCopy(CustomTestCase):
         """The post-verify graphs stage a host-drawn scalar with their device inputs
         in one launch: a plan that allows it reads page-locked host memory, and every
         other host source is refused without a write."""
-        host = torch.zeros(1, dtype=torch.int64, pin_memory=True)
+        cc = is_confidential_compute()
+        host = torch.zeros(1, dtype=torch.int64, pin_memory=not cc)
         src = torch.arange(8, device="cuda")
-        d0 = torch.empty(8, device="cuda", dtype=torch.int64)
+        d0 = torch.full_like(src, -1)
         d1 = torch.full((1,), -1, device="cuda", dtype=torch.int64)
         plan = SmallFieldCopyPlan(allow_pinned_src=True)
+        if cc:
+            # CC supplies pageable inputs. Refusal must leave both fields intact.
+            self.assertFalse(host.is_pinned())
+            self.assertFalse(plan([d0, d1], [src, host]))
+            self.assertTrue((d0 == -1).all().item())
+            self.assertEqual(d1.item(), -1)
+            return
         for value in (3, 5):
             host[0] = value
             self.assertTrue(plan([d0, d1], [src, host]))

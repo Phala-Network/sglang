@@ -67,8 +67,7 @@ def test_trace_hides_generated_frames(filename):
             try:
                 scope["private_symbol"]()
             except ValueError as error:
-                group = ExceptionGroup("private-prompt", [error])
-                raise RuntimeError("private-prompt") from group.exceptions[0]
+                raise RuntimeError("private-prompt") from error
         trace = safe_exception_trace(caught.value)
         assert "private" not in trace and "\n" not in trace
         if filename != __file__:

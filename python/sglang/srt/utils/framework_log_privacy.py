@@ -80,10 +80,8 @@ def _frame_location(tb):
     out: generated code can choose them."""
     code = tb.tb_frame.f_code
     module = sys.modules.get(tb.tb_frame.f_globals.get("__name__"))
-    if (
-        getattr(module, "__file__", None) != code.co_filename
-        or not _SOURCE_PATH.fullmatch(code.co_filename)
-    ):
+    source = getattr(module, "__file__", None)
+    if source != code.co_filename or not _SOURCE_PATH.fullmatch(source):
         return "<unknown>"
     path = "/".join(code.co_filename.split("/")[-3:])
     return f"{path}:{tb.tb_lineno}"

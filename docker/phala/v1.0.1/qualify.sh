@@ -114,6 +114,8 @@ done
 unit=test/registered/unit
 engram_test=test/registered/kernels/ops/embeddings/test_engram_gather.py
 ds_tests=(
+    managers/test_stop_str_speculative.py
+    managers/test_finish_length_speculative.py
     sampling/test_identity_grammar_mask.py
     sampling/test_sampling_params.py::TestSamplingParamsVerify::test_unsupported_request_static_yarn
     entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_reasoning_budget_forces_thinking_end

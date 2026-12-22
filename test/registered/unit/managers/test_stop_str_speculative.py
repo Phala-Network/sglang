@@ -9,6 +9,7 @@ import unittest
 from array import array
 
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -28,6 +29,11 @@ ID_TO_TEXT = {
     63: ".",
     70: "X",
     71: "Y",
+    72: ")\n",
+    73: "hello ",
+    74: "A",
+    75: " x ",
+    76: "B",
 }
 
 # "STOP" (index 3) sits 6 tokens back: outside the old (stop_str_max_len + 1)
@@ -67,6 +73,97 @@ def _make_req(output_ids, stop=None, stop_regex=None, eos_token_ids=frozenset())
 
 
 class TestStopStrSpeculative(unittest.TestCase):
+    def test_literal_stop_precedes_earlier_regex_and_trims_output(self):
+        from sglang.srt.managers.detokenizer_manager import DetokenizerManager
+
+        req = _make_req([74, 76], stop=["AB"], stop_regex=["A$"])
+        req.update_finish_state(2)
+        self.assertEqual(req.finished_reason.matched, "AB")
+        self.assertEqual(req.finished_len, 2)
+        text = req.tokenizer.decode(req.output_ids_through_stop)
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(
+                None, text, req.finished_reason.to_json(), no_stop_trim=False
+            ),
+            "",
+        )
+
+    def test_regex_list_order_without_literal_match(self):
+        req = _make_req([74, 76], stop=["X"], stop_regex=["B", "A$"])
+        req.update_finish_state(2)
+        self.assertEqual(req.finished_reason.matched, "B")
+        self.assertEqual(req.finished_len, 2)
+
+    def test_earliest_literal_wins_across_list_orders_and_cap(self):
+        for strings in (["B", "A"], ["A", "B"]):
+            for cap in (1, 2, 3, 4):
+                with self.subTest(strings=strings, cap=cap):
+                    req = _make_req([73, 74, 75, 76], stop=strings)
+                    req.sampling_params.max_new_tokens = cap
+                    req.update_finish_state(4)
+                    self.assertEqual(req.finished_len, min(2, cap))
+                    if cap == 1:
+                        self.assertIsInstance(req.finished_reason, FINISH_LENGTH)
+                    else:
+                        self.assertEqual(req.finished_reason.matched, "A")
+
+    def test_eos_before_stop_string(self):
+        req = _make_req([10, 11, EOS_ID, 72], stop=["\n"], eos_token_ids={EOS_ID})
+        req.update_finish_state(new_accepted_len=3)
+        self.assertEqual(list(req.output_ids_through_stop), [10, 11, EOS_ID])
+        self.assertIsInstance(req.finished_reason, FINISH_MATCHED_TOKEN)
+        self.assertEqual(req.finished_reason.matched, EOS_ID)
+
+    def test_stop_string_before_or_at_eos(self):
+        for eos in (EOS_ID, STOP_ID):
+            with self.subTest(eos=eos):
+                req = _make_req(
+                    [10, STOP_ID, EOS_ID], stop=["STOP"], eos_token_ids={eos}
+                )
+                req.update_finish_state(3)
+                self.assertEqual(req.finished_len, 2)
+                self.assertEqual(req.finished_reason.matched, "STOP")
+
+    def test_string_spanning_eos_cannot_finish_after_it(self):
+        req = _make_req([70, EOS_ID, 71], stop=["XY"], eos_token_ids={EOS_ID})
+        req.update_finish_state(3)
+        self.assertEqual(req.finished_len, 2)
+        self.assertEqual(req.finished_reason.matched, EOS_ID)
+
+    def test_stop_token_before_string(self):
+        req = _make_req([10, 70, 72], stop=["\n"])
+        req.sampling_params.stop_token_ids = {70}
+        req.update_finish_state(3)
+        self.assertEqual(req.finished_len, 2)
+        self.assertEqual(req.finished_reason.matched, 70)
+
+    def test_regex_and_eos_in_either_order(self):
+        for ids, winner in (([60, 61, EOS_ID], r"\.$"), ([60, EOS_ID, 61], EOS_ID)):
+            with self.subTest(ids=ids):
+                req = _make_req(ids, stop_regex=[r"\.$"], eos_token_ids={EOS_ID})
+                req.update_finish_state(3)
+                self.assertEqual(req.finished_len, 2)
+                self.assertEqual(req.finished_reason.matched, winner)
+
+    def test_ignore_eos_allows_later_string(self):
+        req = _make_req([10, EOS_ID, STOP_ID], stop=["STOP"], eos_token_ids={EOS_ID})
+        req.sampling_params.ignore_eos = True
+        req.update_finish_state(3)
+        self.assertEqual(req.finished_len, 3)
+        self.assertEqual(req.finished_reason.matched, "STOP")
+
+    def test_eos_and_later_string_across_cap(self):
+        for cap in (1, 2, 3):
+            with self.subTest(cap=cap):
+                req = _make_req([10, EOS_ID, 72], stop=["\n"], eos_token_ids={EOS_ID})
+                req.sampling_params.max_new_tokens = cap
+                req.update_finish_state(3)
+                self.assertEqual(req.finished_len, min(cap, 2))
+                if cap == 1:
+                    self.assertIsInstance(req.finished_reason, FINISH_LENGTH)
+                else:
+                    self.assertEqual(req.finished_reason.matched, EOS_ID)
+
     # --- _locate_str_stop_finished_len: loop match / fallback / empty loop / span ---
     def test_stop_str_midchunk(self):
         # Loop match: "STOP" (index 3) finishes; finished_len lands just past it,

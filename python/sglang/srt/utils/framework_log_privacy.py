@@ -53,7 +53,6 @@ _EXCEPTIONS = frozenset(
 )
 _MAX_TRACE_FRAMES = 12
 _SOURCE_PATH = re.compile(r"[\w./+-]+\.py", re.ASCII)
-_SYMBOL = re.compile(r"\w+|<\w+>", re.ASCII)
 _STATIC_EVENTS = frozenset(
     {
         "Application startup complete.",
@@ -77,17 +76,17 @@ def safe_exception_type(error):
 
 
 def _frame_location(tb):
-    """Name a frame only if it runs the source file of an imported module."""
+    """Locate a frame in an imported module's source file. Symbol names are left
+    out: generated code can choose them."""
     code = tb.tb_frame.f_code
     module = sys.modules.get(tb.tb_frame.f_globals.get("__name__"))
     if (
         getattr(module, "__file__", None) != code.co_filename
         or not _SOURCE_PATH.fullmatch(code.co_filename)
-        or not _SYMBOL.fullmatch(code.co_name)
     ):
         return "<unknown>"
     path = "/".join(code.co_filename.split("/")[-3:])
-    return f"{path}:{tb.tb_lineno} {code.co_name}"
+    return f"{path}:{tb.tb_lineno}"
 
 
 def _exception_trace(error):
@@ -116,7 +115,7 @@ def safe_exception_trace(error):
     """
     try:
         return _exception_trace(error)
-    except Exception:
+    except BaseException:
         return "trace unavailable"
 
 

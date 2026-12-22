@@ -6,7 +6,7 @@ from image import check_qualification
 
 
 class ReleaseApprovalTest(unittest.TestCase):
-    def test_legacy_gpu_record_cannot_replace_r2_approval(self):
+    def test_legacy_gpu_record_cannot_replace_r3_approval(self):
         record = {
             "gpu": {
                 "operator_passed": True,
@@ -17,8 +17,8 @@ class ReleaseApprovalTest(unittest.TestCase):
             }
         }
         check_qualification("sglang-v1.0.0-phala-r13", record)
-        with self.assertRaisesRegex(ValueError, "Invalid unified r2 canary approval"):
-            check_qualification("sglang-v1.0.1-phala-r2", record)
+        with self.assertRaisesRegex(ValueError, "Invalid unified r3 canary approval"):
+            check_qualification("sglang-v1.0.1-phala-r3", record)
 
 
 if __name__ == "__main__":

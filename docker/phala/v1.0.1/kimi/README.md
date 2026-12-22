@@ -62,7 +62,12 @@ with rollback to r12/r13. DeepSeek retains the r1 canary requirements. GPU
 qualification remains pending. Remove the r1 acceptance record in the source
 commit and add the r2 record as the only change after qualification.
 
-For r2, bind `source_commit`, `source_tree` and `manifest_sha256` to the tested
+For `sglang-v1.0.1-phala-r3`, retain the same Kimi canary and rollback plan.
+Run the [private Engram GPU checks](../README.md) for DeepSeek. Remove the r2
+record in the source commit and add the r3 record as the only change after
+qualification.
+
+Bind `source_commit`, `source_tree` and `manifest_sha256` to the tested
 revision and its installed file manifest. Use the exact `canary_approval` and
 `pending_deepseek_canary` objects required by `image.py`. Record positive integer
 pass counts in `cpu.deepseek.passed` and `cpu.kimi.passed`. Omit the `gpu` key.

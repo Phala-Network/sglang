@@ -189,6 +189,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.multimodal.media_budget import media_budget
+from sglang.srt.multimodal.media_errors import process_media, sanitize_media_errors
 from sglang.srt.multimodal.mm_utils import has_valid_data
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
@@ -1821,12 +1822,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
                 ):
                     if get_disagg().language_only:
-                        mm_inputs = await self.mm_receiver.recv_mm_data(
-                            request_obj=obj,
-                            mm_processor=self.mm_processor,
-                            prompt=mm_processor_input,
-                            need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
-                        )
+                        with sanitize_media_errors("Could not receive media"):
+                            mm_inputs = await self.mm_receiver.recv_mm_data(
+                                request_obj=obj,
+                                mm_processor=self.mm_processor,
+                                prompt=mm_processor_input,
+                                need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
+                            )
                         _reject_missing_dispatched_encoder_embedding(obj, mm_inputs)
                     if mm_inputs is None:
                         if get_disagg().language_only:
@@ -1834,7 +1836,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 "Encoder embedding not available, "
                                 "falling back to local mm processing"
                             )
-                        mm_inputs = await self.mm_processor.process_mm_data_async(
+                        mm_inputs = await process_media(
+                            self.mm_processor,
                             image_data=obj.image_data,
                             audio_data=obj.audio_data,
                             input_text=mm_processor_input,
@@ -1851,7 +1854,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     _reject_local_mm_without_encoder(
                         mm_needs_remote_encoder=self.mm_needs_remote_encoder
                     )
-                    mm_inputs = await self.mm_processor.process_mm_data_async(
+                    mm_inputs = await process_media(
+                        self.mm_processor,
                         image_data=obj.image_data,
                         audio_data=obj.audio_data,
                         input_text=mm_processor_input,
@@ -1872,7 +1876,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         "the server hashes actual encoder inputs."
                     )
                 if mm_inputs and mm_inputs.mm_items:
-                    self.mm_processor.finalize_cache_identities(mm_inputs)
+                    with sanitize_media_errors("Could not process media"):
+                        self.mm_processor.finalize_cache_identities(mm_inputs)
                     if isinstance(obj, GenerateReqInput) and obj.cache_salt:
                         for item in mm_inputs.mm_items:
                             item.embedding_cache_salt = obj.cache_salt

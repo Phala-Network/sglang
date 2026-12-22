@@ -75,6 +75,28 @@ class _LoadingProcessor(KimiGridMMDataMixin, BaseMultimodalProcessor):
 
 
 class TestKimiImageIdentity(CustomTestCase):
+    def test_resource_failure_drops_original_exception_chain(self):
+        import errno
+
+        for code in (errno.EMFILE, errno.EACCES):
+            with (
+                self.subTest(code=code),
+                patch(
+                    "sglang.srt.multimodal.media_io.read_local_media_file",
+                    side_effect=OSError(
+                        code, "PRIVATE_OS", "/PRIVATE_DIR/PRIVATE_NAME.png"
+                    ),
+                ),
+                self.assertRaisesRegex(
+                    RuntimeError, "^Could not load media$"
+                ) as failure,
+            ):
+                snapshot_media("file:///PRIVATE_DIR/PRIVATE_NAME.png")
+            self.assertIsNone(failure.exception.__context__)
+            self.assertNotIn(
+                "PRIVATE_", "".join(traceback.format_exception(failure.exception))
+            )
+
     def test_image_failure_hides_signed_url_and_cause(self):
         from sglang.srt.utils import logger
 

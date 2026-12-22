@@ -196,15 +196,11 @@ class MiMoAudioPipeline:
                         if dl_elapsed_ms > 1000.0:
                             logger.warning(
                                 f"Slow audio download: {dl_elapsed_ms:.2f}ms, "
-                                f"size={len(content) / 1024:.1f}KB, url={audio}"
+                                f"size={len(content) / 1024:.1f}KB"
                             )
                         file = io.BytesIO(content)
-                    except Exception as e:
-                        dl_elapsed_ms = (time.perf_counter() - dl_start) * 1000
-                        logger.error(
-                            f"Failed to download audio: {dl_elapsed_ms:.2f}ms, "
-                            f"error={type(e).__name__}: {e}, url={audio}"
-                        )
+                    except Exception:
+                        logger.error("Failed to download audio")
                         raise
                 elif audio.startswith("file://"):
                     file = media_io.local_media_decoder_source(
@@ -218,17 +214,8 @@ class MiMoAudioPipeline:
                 )
             try:
                 samples = AudioDecoder(file).get_all_samples()
-            except RuntimeError as e:
-                audio_source = (
-                    audio
-                    if isinstance(audio, str)
-                    and (audio.startswith("http://") or audio.startswith("https://"))
-                    else "<bytes or base64>"
-                )
-                logger.error(f"Failed to decode audio: {e}, source={audio_source}")
-                raise ValueError(
-                    f"Invalid audio format: source={audio_source}, detail={e}"
-                ) from e
+            except RuntimeError:
+                raise ValueError("Invalid audio format") from None
             waveform = samples.data
             original_sr = samples.sample_rate
 

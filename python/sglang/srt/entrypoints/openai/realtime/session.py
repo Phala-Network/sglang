@@ -217,7 +217,7 @@ class RealtimeConnection:
         except WebSocketDisconnect:
             logger.info("[realtime] client disconnected: %s", self.session_id)
         except Exception:
-            logger.exception("[realtime] unexpected error: %s", self.session_id)
+            logger.error("[realtime] unexpected error")
             try:
                 await self._send_error(
                     "inference_failed",
@@ -595,18 +595,11 @@ class RealtimeConnection:
                 is_last=is_last,
             )
         except Exception:
-            logger.exception(
-                "[realtime] inference failed: session=%s item=%s buffer_bytes=%d",
-                self.session_id,
-                self.item.current_item_id,
-                len(self.audio.pcm_buffer),
-            )
+            logger.error("[realtime] inference failed")
             if is_last:
                 # Commit-time failure: committed + created already emitted,
                 # so the item exists client-side and transcription.failed
-                # can reference it. Wire message is hardcoded "Transcription
-                # failed" — don't leak backend traces to the client; full
-                # error is in the logger.exception above.
+                # can reference it.
                 await self._send(
                     ConversationItemInputAudioTranscriptionFailedEvent(
                         event_id=f"event_{random_uuid()}",

@@ -187,11 +187,11 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 try:
                     item.close()
                 except Exception:
-                    logger.warning("Failed to close a video decoder", exc_info=True)
+                    logger.warning("Failed to close a video decoder")
         failures = [f for f in item_features if isinstance(f, BaseException)]
         if failures:
-            for failure in failures[1:]:
-                logger.warning("Another media item also failed", exc_info=failure)
+            if len(failures) > 1:
+                logger.warning("%d media items failed", len(failures))
             raise failures[0]
         return item_features
 

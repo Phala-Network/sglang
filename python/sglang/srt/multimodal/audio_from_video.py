@@ -132,11 +132,9 @@ def decode_audio_container(
             )
             if skipped_packets:
                 logger.warning(
-                    "Skipped %d undecodable audio packet(s); kept %d decoded "
-                    "chunk(s). First decode error: %s",
+                    "Skipped %d undecodable audio packet(s); kept %d decoded chunk(s).",
                     skipped_packets,
                     len(chunks),
-                    first_decode_error,
                 )
     except (AudioContainerDecodeError, MediaBudgetExceeded):
         raise
@@ -169,5 +167,5 @@ def extract_audio_from_video_bytes(
     except MediaBudgetExceeded:
         raise
     except Exception:
-        logger.warning("Error extracting audio from video", exc_info=True)
+        logger.warning("Error extracting audio from video")
         return None

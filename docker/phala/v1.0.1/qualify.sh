@@ -216,8 +216,12 @@ ds_tests=(
     utils/test_common.py::TestIntsByKernel
 )
 kimi_tests=(
+    entrypoints/openai/test_serving_chat.py::KimiK3ThinkingTestCase::test_media_errors_are_private_before_first_chunk
     entrypoints/openai/test_serving_chat.py::KimiK3ThinkingTestCase::test_reasoning_budget_errors
     multimodal/test_kimi_image_identity.py::TestKimiImageIdentity::test_image_failure_hides_signed_url_and_cause
+    multimodal/test_kimi_image_identity.py::TestKimiImageIdentity::test_resource_failure_drops_original_exception_chain
+    multimodal/test_media_input_errors.py
+    multimodal/test_media_artifact_processor.py::TestMediaArtifactProcessor::test_default_image_decoder_rejects_lazy_pil_failure
     mem_cache/test_hicache_direct.py
     lora/test_kimi_output.py
     lora/test_native_request_keys.py

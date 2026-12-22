@@ -92,7 +92,7 @@ def prepare_kimi_k3_encoder_inputs(
         content_digest = None
         if isinstance(image, dict):
             if image.get("type") != "image" or "image" not in image:
-                raise ValueError(f"Unsupported Kimi-K3 encoder media item: {image}")
+                raise ValueError("Unsupported Kimi-K3 encoder media item")
             content_digest = image.get("content_hash")
             image = image["image"]
         concrete_images.append(image)

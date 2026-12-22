@@ -812,7 +812,13 @@ class PythonMmFallback:
         if not self._mm_processor.prefer_tokenized_input:
             # The Python frontend hands these processors the prompt text.
             prompt = self._tokenizer.decode(input_ids)
-        coro = self._mm_processor.process_mm_data_async(
+        from sglang.srt.multimodal.media_errors import (
+            process_media,
+            sanitize_media_errors,
+        )
+
+        coro = process_media(
+            self._mm_processor,
             image_data=request.image_data,
             audio_data=request.audio_data,
             input_text=prompt,
@@ -821,7 +827,8 @@ class PythonMmFallback:
         )
         output = asyncio.run_coroutine_threadsafe(coro, self._loop).result()
         # The drain requires a full identity on every item; hash here, off the scheduler loop.
-        self._mm_processor.finalize_cache_identities(output)
+        with sanitize_media_errors("Could not process media"):
+            self._mm_processor.finalize_cache_identities(output)
         for item in output.mm_items:
             item.set_pad_value()
         ids = input_ids if output.input_ids is None else output.input_ids

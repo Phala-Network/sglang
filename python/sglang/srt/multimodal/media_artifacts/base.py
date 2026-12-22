@@ -48,8 +48,8 @@ from sglang.srt.multimodal.media_budget import (
     wait_for_all,
     worker_result,
 )
+from sglang.srt.multimodal.media_errors import sanitize_media_errors
 from sglang.srt.multimodal.media_io import (
-    CLIENT_MEDIA_EXCEPTIONS,
     load_image,
     smart_to_rgb,
 )
@@ -175,7 +175,7 @@ class MediaArtifactCacheMixin:
             return data
         if isinstance(data, np.ndarray):
             return torch.from_numpy(data)
-        try:
+        with sanitize_media_errors("Could not decode image"):
             with decoding_admitted_media(data):
                 image, _ = load_image(
                     data,
@@ -184,9 +184,7 @@ class MediaArtifactCacheMixin:
                 )
             if isinstance(image, Image.Image):
                 image.load()
-        except CLIENT_MEDIA_EXCEPTIONS as e:
-            raise ValueError(f"Could not load image: {e}") from e
-        return self._ensure_rgb_image(image)
+            return self._ensure_rgb_image(image)
 
     def _ensure_rgb_image(self, image: Any) -> Any:
         """Match the default legacy loader RGB conversion before processing."""

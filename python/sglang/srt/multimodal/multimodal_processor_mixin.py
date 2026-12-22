@@ -548,24 +548,23 @@ class MultimodalProcessorMixin:
                 result = await worker_result(future, group)
             except ValueError as e:
                 logger.info(
-                    "[load_mm_data(simple)] invalid %s data at index=%d: %s",
+                    "[load_mm_data(simple)] invalid %s data at index=%d",
                     modality.name,
                     idx,
-                    e,
                 )
                 raise ValueError(
                     f"An exception occurred while loading {modality.name} data "
                     f"at index {idx}: {e}"
                 ) from e
-            except Exception as e:
-                logger.exception(
+            except Exception:
+                logger.error(
                     "[load_mm_data(simple)] error loading %s data at index=%d",
                     modality.name,
                     idx,
                 )
                 raise RuntimeError(
-                    f"An exception occurred while loading {modality.name} data at index {idx}: {e}"
-                )
+                    f"An exception occurred while loading {modality.name} data at index {idx}"
+                ) from None
 
             if modality == Modality.IMAGE:
                 images[idx] = result

@@ -5,7 +5,6 @@ processor only handles the special-token contract and content interleaving.
 """
 
 import asyncio
-import logging
 import re
 from dataclasses import dataclass
 from typing import List, Literal, Union
@@ -24,8 +23,6 @@ from sglang.srt.multimodal.processors.mimo_audio import (
     AudioInput,
     MiMoAudioPipeline,
 )
-
-logger = logging.getLogger(__name__)
 
 TextInput = str | list[int]
 
@@ -236,9 +233,10 @@ class MiMoV2ASRProcessor(BaseMultimodalProcessor):
                 self.io_executor,
                 lambda: self._process_contents(contents),
             )
-        except RuntimeError as e:
-            logger.error(f"MiMo ASR processor failed in process_mm_data_async: {e}")
-            raise ValueError(f"Multimodal data is corrupted or cannot be decoded: {e}")
+        except RuntimeError:
+            raise ValueError(
+                "Multimodal data is corrupted or cannot be decoded"
+            ) from None
 
         input_ids_flat = input_ids.flatten()
         if audio_inputs:

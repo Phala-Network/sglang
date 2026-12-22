@@ -128,6 +128,7 @@ from sglang.srt.hf_transformers.mistral_utils import (
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
+from sglang.srt.multimodal.media_errors import sanitize_media_errors
 from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.parser.hunyuan_reasoning import (
     normalize_hunyuan_reasoning_effort,
@@ -2686,11 +2687,12 @@ class OpenAIServingChat(OpenAIServingBase):
             mm_processor = (
                 self.tokenizer_manager.mm_processor if is_multimodal else None
             )
-            normalized = (
-                mm_processor.normalize_chat_messages(messages, template_kwargs)
-                if mm_processor is not None
-                else None
-            )
+            normalized = None
+            if mm_processor is not None:
+                with sanitize_media_errors("Could not process media"):
+                    normalized = mm_processor.normalize_chat_messages(
+                        messages, template_kwargs
+                    )
             if normalized is not None:
                 messages = normalized
             elif (

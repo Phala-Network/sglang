@@ -196,8 +196,7 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
         ):
             raise
         logger.warning(
-            "CUDA video decoding failed, falling back to CPU. error=%s, frames=%d",
-            e,
+            "CUDA video decoding failed, falling back to CPU. frames=%d",
             len(indices),
         )
         # The traceback pins the failed worker's decoder and the successful

@@ -107,6 +107,7 @@ for profile in normal-8k max decode transfers prefill max-replay fast fast-32k f
 done
 # Mount only Git-exported tests. Runtime imports must come from the image.
 unit=test/registered/unit
+engram_test=test/registered/kernels/ops/embeddings/test_engram_gather.py
 ds_tests=(
     entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_allowed_tools_restricts_choices
     entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_hidden_reasoning_auxiliary_channels
@@ -222,7 +223,7 @@ files=("${ds_tests[@]%%::*}" "${kimi_tests[@]%%::*}" entrypoints/openai/utils.py
        mem_cache/unified_radix_cache/test_unified_radix_cache_core.py
        mem_cache/unified_radix_cache/test_decoder_replay_gate.py)
 git archive "$rev" "${files[@]/#/$unit/}" "$recipe/replay_gate.py" \
-  "$recipe/dsv41-models/test_prepare_models.py" "$recipe/kimi" | tar -x -C "$tmp"
+  "$engram_test" "$recipe/dsv41-models/test_prepare_models.py" "$recipe/kimi" | tar -x -C "$tmp"
 model=deepseek-ai/DeepSeek-V4.1-Flash-1017
 tokenizer_rev=1bae0e1088993b9b82de08f59de5be5a34e42170
 tokenizer="$tmp/hub/models--${model/\//--}/snapshots/$tokenizer_rev/tokenizer.json"
@@ -233,6 +234,9 @@ tests=("${run[@]}" "${cpu_env[@]}" -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixt
        -e HF_HUB_CACHE=/fixtures/hub -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider)
 "${tests[@]}" "${ds_tests[@]}"
 printf 'Two B300s are required for live serve validation, CUDA-private Engram, DSPARK, graph capture, LoRA weight loading, and `test_v4_cuda_host_alloc_views_survive_pool_destroy`.\n' >> "$summary"
+"${run[@]}" "${cpu_env[@]}" -e TRITON_INTERPRET=1 -v "$tmp/$engram_test:/checks/test_engram_gather.py:ro" \
+  -w /checks --entrypoint python "$image" -m pytest -q -p no:cacheprovider \
+  test_engram_gather.py::test_engram_dequant_private
 # SWA fixtures allocate through the CPU platform. Keep the other suites on
 # the vendor platform, where importing the encoder needs no CPU-only kernels.
 "${run[@]}" "${cpu_env[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" \

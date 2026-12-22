@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import sys
 import threading
 import warnings
@@ -51,6 +52,8 @@ _EXCEPTIONS = frozenset(
     }
 )
 _MAX_TRACE_FRAMES = 12
+_SOURCE_PATH = re.compile(r"[\w./+-]+\.py", re.ASCII)
+_SYMBOL = re.compile(r"\w+|<\w+>", re.ASCII)
 _STATIC_EVENTS = frozenset(
     {
         "Application startup complete.",
@@ -73,24 +76,48 @@ def safe_exception_type(error):
     return name if name in _EXCEPTIONS else "Exception"
 
 
-def safe_exception_trace(error):
-    """Locate an exception and its chain without messages, source text or locals."""
+def _frame_location(tb):
+    """Name a frame only if it runs the source file of an imported module."""
+    code = tb.tb_frame.f_code
+    module = sys.modules.get(tb.tb_frame.f_globals.get("__name__"))
+    if (
+        getattr(module, "__file__", None) != code.co_filename
+        or not _SOURCE_PATH.fullmatch(code.co_filename)
+        or not _SYMBOL.fullmatch(code.co_name)
+    ):
+        return "<unknown>"
+    path = "/".join(code.co_filename.split("/")[-3:])
+    return f"{path}:{tb.tb_lineno} {code.co_name}"
+
+
+def _exception_trace(error):
     parts, seen = [], set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
         frames = []
         tb = error.__traceback__
         while tb is not None:
-            code = tb.tb_frame.f_code
-            path = "/".join(code.co_filename.replace("\\", "/").split("/")[-3:])
-            frames.append(f"{path}:{tb.tb_lineno} {code.co_name}")
+            frames.append(_frame_location(tb))
             tb = tb.tb_next
         location = " > ".join(frames[-_MAX_TRACE_FRAMES:]) or "no traceback"
         parts.append(f"{safe_exception_type(error)} at {location}")
-        error = error.__cause__ or (
-            None if error.__suppress_context__ else error.__context__
-        )
+        # An exception may define its own truth value: compare with None only.
+        if error.__cause__ is not None:
+            error = error.__cause__
+        else:
+            error = None if error.__suppress_context__ else error.__context__
     return "; caused by ".join(parts)
+
+
+def safe_exception_trace(error):
+    """Locate an exception and its chain without messages, source text or locals.
+
+    Never raises: the scheduler's crash handler still has to notify its parent.
+    """
+    try:
+        return _exception_trace(error)
+    except Exception:
+        return "trace unavailable"
 
 
 def _show_warning(message, category, filename, lineno, file=None, line=None):

@@ -182,14 +182,24 @@ def test_unparsed_tools_channel_is_hidden(text: str, answer: str) -> None:
 
 def test_unparsed_tools_channel_truncated_at_finish() -> None:
     """A generation limit inside the tools opener must not expose its prefix."""
-    for end in range(1, len(TOOLS_OPEN)):
-        text = f"{THINK_CLOSE}answer{TOOLS_OPEN[:end]}"
+    for prefix in ("<|open|>", "<|open|>tools"):
+        text = f"{THINK_CLOSE}answer{prefix}"
         assert KimiK3Detector().detect_and_parse(text).normal_text == "answer"
         assert _stream_with_finish(KimiK3Detector(), list(text)) == ("", "answer")
-        direct = "thought" + TOOLS_OPEN[:end]
+        direct = "thought" + prefix
         assert KimiK3Detector().detect_and_parse(direct).reasoning_text == "thought"
         detector = KimiK3Detector(stream_reasoning=False, force_nonempty_content=True)
         assert _stream_with_finish(detector, list(direct)) == ("thought", "")
+
+
+@pytest.mark.parametrize("force_nonempty", [False, True])
+def test_literal_trailing_angle_bracket_is_preserved(force_nonempty: bool) -> None:
+    """A trailing comparison operator is text even when held for a possible marker."""
+    for text, expected in [(f"{THINK_CLOSE}x <", ("", "x <")), ("x <", ("x <", ""))]:
+        detector = KimiK3Detector(force_nonempty_content=force_nonempty)
+        result = detector.detect_and_parse(text)
+        assert (result.reasoning_text, result.normal_text) == expected
+        assert _stream_with_finish(detector, list(text)) == expected
 
 
 def test_skipped_think_replay_excludes_unparsed_tools() -> None:

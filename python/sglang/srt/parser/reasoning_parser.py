@@ -969,14 +969,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             parts.append(strip_response_wrappers(head))
             _, _, text = tail.partition(TOOLS_CLOSE)
             text = text.replace(self.think_end_token, "")
-        parts.append(strip_response_wrappers(self._strip_unfinished_tools_open(text)))
+        parts.append(strip_response_wrappers(text))
         return "".join(parts)
-
-    def _strip_unfinished_tools_open(self, text: str) -> str:
-        if self._tool_call_parser_active:
-            return text
-        held = partial_suffix_len(text, [TOOLS_OPEN])
-        return text[:-held] if held else text
 
     def _next_channel_idx(self, text: str, start: int = 0) -> int:
         found = [
@@ -1029,9 +1023,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
                     reasoning_text=strip_partial_marker_suffix(text[start:channel_idx]),
                     normal_text=self._clean_content(text[channel_idx:]),
                 )
-            reasoning = self._strip_unfinished_tools_open(text[start:])
             return StreamingParseResult(
-                reasoning_text=strip_partial_marker_suffix(reasoning)
+                reasoning_text=strip_partial_marker_suffix(text[start:])
             )
 
         reasoning_text = text[start:close_idx]
@@ -1140,8 +1133,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         self._streamed_reasoning.clear()
         if self._discarding_tools:
             self._buffer = ""
-        else:
-            self._buffer = self._strip_unfinished_tools_open(self._buffer)
+        elif not self._tool_call_parser_active:
+            self._buffer = strip_partial_marker_suffix(self._buffer)
         if not self._force_nonempty_content:
             return super().finish()
         text, self._stream_text = self._stream_text, ""
@@ -1152,11 +1145,16 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             self._buffer = ""
             self.replayed_reasoning_chars = streamed_chars
             return StreamingParseResult(normal_text=self._clean_content(text))
-        if self._in_reasoning and not self.stream_reasoning and self._buffer:
-            # super().finish() would emit this buffer as content under
-            # force_nonempty_content — the leak the flag exists to prevent.
+        # Release held text in its original channel. The base implementation
+        # would reclassify buffered reasoning under force_nonempty_content.
+        if self._buffer and (
+            not self._tool_call_parser_active
+            or (self._in_reasoning and not self.stream_reasoning)
+        ):
             buffer, self._buffer = self._buffer, ""
-            return StreamingParseResult(reasoning_text=buffer)
+            if self._in_reasoning:
+                return StreamingParseResult(reasoning_text=buffer)
+            return StreamingParseResult(normal_text=buffer)
         return StreamingParseResult()
 
     def _drain_content(self) -> str:

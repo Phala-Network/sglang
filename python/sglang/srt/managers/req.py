@@ -1339,6 +1339,12 @@ class Req(ReqDllmMixin):
                     matched_eos |= token_id in self.tokenizer.additional_stop_token_ids
             if matched_eos:
                 matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
+                # A string or regex ending on this token must still be trimmed.
+                if (
+                    self.finished_len is not None
+                    and self.finished_len <= matched_pos + 1
+                ):
+                    return False
                 if self.sampling_params.ignore_eos:
                     if matched_pos + 1 <= self.sampling_params.max_new_tokens:
                         self.ignored_stop_token_len = matched_pos + 1
@@ -1386,16 +1392,25 @@ class Req(ReqDllmMixin):
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
             tail_str = self.tail_str(new_accepted_len)
+            first_new_len = len(self.output_ids) - new_accepted_len + 1
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
                 for stop_str in self.sampling_params.stop_strs:
                     if stop_str in tail_str:
-                        self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
-                        self.finished_len = self._locate_str_stop_finished_len(
+                        finished_len = self._locate_str_stop_finished_len(
                             new_accepted_len, stop_str=stop_str
                         )
-                        return True
+                        if (
+                            self.finished_len is None
+                            or finished_len < self.finished_len
+                        ):
+                            self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
+                            self.finished_len = finished_len
+                            if finished_len == first_new_len:
+                                return True
+                if self.finished_len is not None:
+                    return True
 
             # Check stop regex
             if len(self.sampling_params.stop_regex_strs) > 0:
@@ -1506,18 +1521,14 @@ class Req(ReqDllmMixin):
             self._cap_finished_len_at_max_new_tokens()
             return
 
-        # Stop string beats EOS/stop-token matched in the same step (speculative
-        # decoding can accept >1 token): token-based would trim only the last
-        # token and leak the stop string.
-        if self._check_str_based_finish(new_accepted_len):
-            self._cap_finished_len_at_max_new_tokens()
-            return
-
-        # Stop token/EOS beats the length cap for the same reason: a spec accept
-        # run can cross max_new_tokens in the very step the EOS lands, and a
-        # length-first finish would keep the over-accepted tokens after the EOS
-        # (up to the cap) in the emitted output.
-        if self._check_token_based_finish(new_accepted_tokens):
+        # Multiple stops can complete in one speculative step. Only an earlier
+        # token stop can replace a text match. Apply the length cap last.
+        text_stop = self._check_str_based_finish(new_accepted_len)
+        if not text_stop or (
+            new_accepted_len > 1 and not self.sampling_params.ignore_eos
+        ):
+            self._check_token_based_finish(new_accepted_tokens)
+        if self.finished_len is not None:
             self._cap_finished_len_at_max_new_tokens()
             return
 

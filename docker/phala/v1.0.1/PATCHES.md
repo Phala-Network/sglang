@@ -105,8 +105,11 @@ and operator inspection of the off-to-on prompt-logprob shift.
 
 ## API compatibility
 
+Two gaps shared with r8 remain open: pending aborts during a step commit and flushing a partial stop string in non-streaming output ([upstream #58215](https://github.com/sgl-project/sglang/pull/58215)).
+
 | Patch and reason | Main files | Switch and previous behavior | Regression guard | Origin | Drop when | Evidence |
 |---|---|---|---|---|---|---|
+| Choose the earliest literal stop, then compare the selected text stop with stop IDs and EOS before applying the length cap. The detokenizer searches regex patterns literally, so regexes retain list order and run only when no literal matches | `managers/req.py` | none | `test_stop_str_speculative.py`, `test_finish_length_speculative.py` | Phala-only #184, r8 and upstream v1.0.1 both prioritized strings | Upstream resolves concurrent stops and trims regex matches correctly | Reproduced by a test |
 | Preserve OpenRouter reasoning controls and explicit template precedence for DeepSeek | `entrypoints/openai/{protocol,serving_chat,serving_deepseek_recipe}.py` | none, omit optional controls for model defaults | `test_reasoning_controls_override_deployment_default` | Phala-only #136 a95f29e716 | Upstream supports the same precedence | Reproduced by a test |
 | Enforce positive `reasoning.max_tokens` with strict thinking and return HTTP 400 when disabled. Validate native budgets and ignore boolean grammar overrides | `entrypoints/openai/{protocol,serving_chat}.py`, `managers/tokenizer_manager.py`, `constrained/grammar_manager.py` | `--enable-strict-thinking` on DeepSeek, off on Kimi | `test_reasoning_budget_forces_thinking_end`, `test_reasoning_budget_errors`, `test_invalid_thinking_budget_rejected_before_dispatch`, `test_boolean_thinking_budget_keeps_default` | Phala-only #184 from DeepSeek r8 | Upstream enforces budgets through grammar admission | Reproduced by a test |
 | Skip identity masks and redundant speculative logit edits after reasoning while preserving tree traversal and synchronization | `constrained/reasoner_grammar_backend.py`, `sampling/{grammar_mask,sampling_batch_info,sampling_pipeline}.py` | none | `test_identity_grammar_mask.py` | Phala-only #184 from DeepSeek r8 | Upstream skips identity work in ordinary and speculative sampling | Reproduced by a test |

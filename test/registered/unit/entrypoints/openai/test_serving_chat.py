@@ -5967,6 +5967,40 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
         self.chat._process_messages(request, is_multimodal=False)
         return self.tm.tokenizer.apply_chat_template.call_args.kwargs
 
+    def test_reasoning_budget_errors(self):
+        from fastapi import FastAPI
+        from fastapi.exceptions import RequestValidationError
+        from fastapi.testclient import TestClient
+
+        from sglang.srt.entrypoints.http_server import (
+            openai_v1_chat_completions,
+            validation_exception_handler,
+        )
+
+        app = FastAPI()
+        app.state.openai_serving_chat = self.chat
+        app.add_exception_handler(RequestValidationError, validation_exception_handler)
+        path = "/v1/chat/completions"
+        app.add_api_route(path, openai_v1_chat_completions, methods=["POST"])
+        with TestClient(app) as client:
+            for value in (None, False, True, 0, -1, 1.5, "3", 3):
+                with self.subTest(value=value):
+                    response = client.post(
+                        path,
+                        json={
+                            "model": "x",
+                            "messages": self.MESSAGES,
+                            "reasoning": {"max_tokens": value},
+                        },
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    expected = (
+                        "reasoning.max_tokens requires --enable-strict-thinking."
+                        if value == 3
+                        else "Invalid request"
+                    )
+                    self.assertIn(expected, response.text)
+
     def test_keep_is_accepted(self):
         request = ChatCompletionRequest(
             model="x", messages=self.MESSAGES, thinking={"keep": "none"}

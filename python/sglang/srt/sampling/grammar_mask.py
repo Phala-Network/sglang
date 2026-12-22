@@ -48,21 +48,24 @@ def build_grammar_mask(
     if not grammars:
         return None
 
-    first_grammar = next(grammar for grammar in grammars if grammar)
-
-    vocab_mask = first_grammar.allocate_vocab_mask(
-        vocab_size=vocab_size,
-        batch_size=len(grammars),
-        device=device,
-    )
-
     # Rows omitted here (finished / terminated / non-grammar requests) retain
     # the freshly allocated buffer's unconstrained value.
     entries = [
         GrammarRow(row=row, grammar=grammar)
         for row, grammar in enumerate(grammars)
-        if grammar and not grammar.finished and not grammar.is_terminated()
+        if grammar
+        and getattr(grammar, "vocab_mask_is_unconstrained", False) is not True
+        and not grammar.finished
+        and not grammar.is_terminated()
     ]
+    if not entries:
+        return None
+    first_grammar = entries[0].grammar
+    vocab_mask = first_grammar.allocate_vocab_mask(
+        vocab_size=vocab_size,
+        batch_size=len(grammars),
+        device=device,
+    )
     first_grammar.fill_vocab_mask_batched(entries, vocab_mask)
 
     vocab_mask = first_grammar.move_vocab_mask(vocab_mask, device)
@@ -239,12 +242,17 @@ def build_verify_grammar_mask(
     """Call after the target verify launch: the host work overlaps that forward.
     Under overlap, call it after the sampling barrier, which advances the FSM.
     """
+    # Even an identity mask must resolve the tree and accept/roll back its tokens.
+    unconstrained = all(
+        g is None or getattr(g, "vocab_mask_is_unconstrained", False) is True
+        for g in grammars
+    )
     vocab_mask, grammar = _generate_token_bitmask(
         grammars,
         *tree.resolve(),
         vocab_size,
     )
-    if vocab_mask is None:
+    if unconstrained or vocab_mask is None:
         return None
 
     # non_blocking is safe: the bitmask is pinned and stream order precedes apply_vocab_mask.

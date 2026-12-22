@@ -11,7 +11,9 @@ register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 import asyncio
 import base64
 import binascii
+import errno
 import io
+import os
 import threading
 import traceback
 import unittest
@@ -109,6 +111,42 @@ class TestBadInputIsClientError(CustomTestCase):
 
 
 class TestBadInputDoesNotLeakMedia(CustomTestCase):
+    def test_image_source_os_error(self):
+        with (
+            patch(
+                "sglang.srt.multimodal.media_io.get_image_bytes",
+                side_effect=OSError(
+                    errno.EMFILE, "too many open files", "private-image.png"
+                ),
+            ),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            _StubProcessor._load_single_item(
+                "file:///private-image.png", Modality.IMAGE
+            )
+        self.assertIn(os.strerror(errno.EMFILE), str(ctx.exception))
+        self.assertNotIn(
+            "private-image.png", "".join(traceback.format_exception(ctx.exception))
+        )
+
+    def test_os_failure_during_pil_decode_stays_server_error(self):
+        image = Image.new("RGB", (1, 1))
+        with (
+            patch.object(
+                image,
+                "load",
+                side_effect=OSError(
+                    errno.ENOMEM, "allocation failed", "private-image.png"
+                ),
+            ),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            _StubProcessor._load_single_item(image, Modality.IMAGE)
+        self.assertIn(os.strerror(errno.ENOMEM), str(ctx.exception))
+        self.assertNotIn(
+            "private-image.png", "".join(traceback.format_exception(ctx.exception))
+        )
+
     """Loader failures must not expose request media in formatted exceptions."""
 
     def test_malformed_url_preserves_sanitized_client_error(self):

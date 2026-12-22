@@ -498,6 +498,18 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         self.assertIs(req.grammar, grammar_obj)
         self.assertEqual(req.grammar.max_think_tokens, 3)
 
+    def test_boolean_thinking_budget_keeps_default(self):
+        mgr = self._make_mgr()
+        mgr._enable_strict_thinking = True
+        for budget, expected in ((True, 99), (False, 99), (0, 0)):
+            with self.subTest(budget=budget):
+                grammar = ReasonerGrammarObject(None, [0], max_think_tokens=99)
+                mgr.grammar_backend.init_strict_reasoning_grammar.return_value = grammar
+                req = _make_req(custom_params={"thinking_budget": budget})
+                req.require_reasoning = True
+                mgr.process_req_with_grammar(req)
+                self.assertEqual(req.grammar.max_think_tokens, expected)
+
 
 class TestAbortRequests(unittest.TestCase):
     def setUp(self):

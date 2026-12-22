@@ -178,6 +178,7 @@ with (
     hf = model_config.hf_config
     assert hf.model_type == "deepseek_v41" and checkpoint_bundles_dspark_draft(hf)
     assert not cfg.enable_request_time_stats_logging and not cfg.allow_local_media_files
+    assert cfg.enable_strict_thinking
     assert cfg.boundary_reduction == cfg.speculative_boundary_reduction == "rs+rsv"
     assert cfg.mem_fraction_static == 0.75
     assert cfg.device == "cuda" and cfg.tp_size == cfg.ep_size == 2

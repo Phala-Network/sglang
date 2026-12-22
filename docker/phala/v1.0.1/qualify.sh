@@ -109,6 +109,10 @@ done
 unit=test/registered/unit
 engram_test=test/registered/kernels/ops/embeddings/test_engram_gather.py
 ds_tests=(
+    sampling/test_identity_grammar_mask.py
+    sampling/test_sampling_params.py::TestSamplingParamsVerify::test_unsupported_request_static_yarn
+    entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_reasoning_budget_forces_thinking_end
+    managers/test_tokenizer_manager_rid_cleanup.py::TestGenerateRequestCleanupOnDispatchFailure::test_invalid_thinking_budget_rejected_before_dispatch
     entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_allowed_tools_restricts_choices
     entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_hidden_reasoning_auxiliary_channels
     function_call/test_normalize_json_schema_types.py::TestNormalizeJsonSchemaTypes
@@ -207,6 +211,8 @@ ds_tests=(
     utils/test_common.py::TestIntsByKernel
 )
 kimi_tests=(
+    entrypoints/openai/test_serving_chat.py::KimiK3ThinkingTestCase::test_reasoning_budget_errors
+    multimodal/test_kimi_image_identity.py::TestKimiImageIdentity::test_image_failure_hides_signed_url_and_cause
     mem_cache/test_hicache_direct.py
     lora/test_kimi_output.py
     lora/test_native_request_keys.py

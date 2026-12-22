@@ -236,7 +236,10 @@ class VerifyStep(msgspec.Struct, frozen=True):
                     [pending_output_ids.get(req, []) for req in batch.reqs]
                 )
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
-        if facts.edits_logits and not batch.forward_mode.is_idle():
+        # Only the post-barrier mask tells us whether grammar edits this step.
+        if (
+            grammar_mask is not None or facts.edits_logits_without_grammar
+        ) and not batch.forward_mode.is_idle():
             logits, sampling_info = self._run_stages(
                 logits_output.gather_vocab_shard(),
                 grammar_mask=grammar_mask,

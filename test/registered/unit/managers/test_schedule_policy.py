@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.common import ceil_div
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -210,6 +211,50 @@ class TestSchedulePolicyMediaIdentity(CustomTestCase):
 
 
 class TestHrrn(_ServerArgsTestCase):
+    def test_priority_hrrn_server_args(self):
+        ServerArgs(
+            model_path="dummy",
+            served_model_name="dummy",
+            device="cpu",
+            chunked_prefill_size=-1,
+            schedule_policy="hrrn",
+            enable_priority_scheduling=True,
+            disable_priority_preemption=True,
+            default_priority_value=1,
+        ).check_server_args()
+
+    def test_duplicate_last_within_tier(self):
+        cold = self.make_req("cold", 100)
+        warm = self.make_req("warm", 100, cached=90)
+        duplicate = self.make_req("duplicate", 100, cached=100)
+        other = self.make_req("other", 5, cached=5)
+        cold.priority = warm.priority = duplicate.priority = 2
+        other.priority = 1
+        for low_first, expected in (
+            (False, [warm, cold, duplicate, other]),
+            (True, [other, warm, cold, duplicate]),
+        ):
+            planner = _make_planner("hrrn", priority=True, low_first=low_first)
+            with patch.object(
+                planner, "_compute_prefix_matches", return_value={duplicate.rid}
+            ):
+                order = planner.calc_priority(
+                    [cold, duplicate, other, warm], processed_tokens=1000
+                )
+                self.assertEqual(list(order), expected)
+
+    def test_large_queue_fcfs_within_tier(self):
+        queue = _mixed_queue(129)
+        for low_first in (False, True):
+            planner = _make_planner("hrrn", priority=True, low_first=low_first)
+            expected = sorted(
+                queue, key=lambda req: req.priority, reverse=not low_first
+            )
+            with patch.object(planner, "_compute_prefix_matches") as match:
+                order = planner.calc_priority(queue[::-1], processed_tokens=1000)
+                self.assertEqual(list(order), expected)
+                match.assert_not_called()
+
     def test_priority_precedes_cache_hit(self):
         cold = self.make_req("cold", 100)
         warm = self.make_req("warm", 1, cached=1)

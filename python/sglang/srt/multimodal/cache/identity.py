@@ -172,18 +172,16 @@ def snapshot_media(media: Any) -> MediaSnapshot:
             media = media["image"]
 
     if isinstance(media, (str, bytes)):
-        from sglang.srt.multimodal.media_io import (
-            CLIENT_MEDIA_EXCEPTIONS,
-            shorten_media_source,
-        )
+        from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS
 
         try:
             payload = _read_media_bytes(media)
-        except CLIENT_MEDIA_EXCEPTIONS as e:
-            raise ValueError(
-                f"Could not load media {shorten_media_source(str(media))}: {e}"
-            ) from e
-        return MediaSnapshot(payload, _digest_bytes(payload), len(payload), "bytes")
+        except CLIENT_MEDIA_EXCEPTIONS:
+            # Raise outside the handler so even the exception context is safe.
+            pass
+        else:
+            return MediaSnapshot(payload, _digest_bytes(payload), len(payload), "bytes")
+        raise ValueError("Could not load media")
     if isinstance(media, Image.Image):
         return _snapshot_pil(media)
     if isinstance(media, torch.Tensor):

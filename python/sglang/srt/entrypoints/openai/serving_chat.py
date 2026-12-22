@@ -1485,6 +1485,11 @@ class OpenAIServingChat(OpenAIServingBase):
 
         if request.reasoning_exclude and not request.separate_reasoning:
             return "Reasoning output exclusion requires separate_reasoning=true."
+        if (
+            request.reasoning_max_tokens is not None
+            and not get_serving().enable_strict_thinking
+        ):
+            return "reasoning.max_tokens requires --enable-strict-thinking."
 
         template_error = request_chat_template_error(
             request.chat_template_kwargs, self.default_chat_template_kwargs
@@ -1843,6 +1848,7 @@ class OpenAIServingChat(OpenAIServingBase):
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
             require_reasoning=processed_messages.require_reasoning,
+            max_thinking_tokens=request.reasoning_max_tokens,
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
             custom_labels=custom_labels,

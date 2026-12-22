@@ -105,12 +105,15 @@ and operator inspection of the off-to-on prompt-logprob shift.
 
 | Patch and reason | Main files | Switch and previous behavior | Regression guard | Origin | Drop when | Evidence |
 |---|---|---|---|---|---|---|
-| Preserve OpenRouter reasoning controls and explicit template precedence for DeepSeek | `entrypoints/openai/{protocol,serving_chat,serving_deepseek_recipe}.py` | none, omit optional controls for model defaults | `test_protocol.py`, `test_serving_deepseek_recipe.py` | Phala-only #136 a95f29e716 | Upstream supports the same precedence and budget behavior | Reproduced by a test |
+| Preserve OpenRouter reasoning controls and explicit template precedence for DeepSeek | `entrypoints/openai/{protocol,serving_chat,serving_deepseek_recipe}.py` | none, omit optional controls for model defaults | `test_reasoning_controls_override_deployment_default` | Phala-only #136 a95f29e716 | Upstream supports the same precedence | Reproduced by a test |
+| Enforce positive `reasoning.max_tokens` with strict thinking and return HTTP 400 when disabled. Validate native budgets and ignore boolean grammar overrides | `entrypoints/openai/{protocol,serving_chat}.py`, `managers/tokenizer_manager.py`, `constrained/grammar_manager.py` | `--enable-strict-thinking` on DeepSeek, off on Kimi | `test_reasoning_budget_forces_thinking_end`, `test_reasoning_budget_errors`, `test_invalid_thinking_budget_rejected_before_dispatch`, `test_boolean_thinking_budget_keeps_default` | Phala-only #184 from DeepSeek r8 | Upstream enforces budgets through grammar admission | Reproduced by a test |
+| Skip identity masks and redundant speculative logit edits after reasoning while preserving tree traversal and synchronization | `constrained/reasoner_grammar_backend.py`, `sampling/{grammar_mask,sampling_batch_info,sampling_pipeline}.py` | none | `test_identity_grammar_mask.py` | Phala-only #184 from DeepSeek r8 | Upstream skips identity work in ordinary and speculative sampling | Reproduced by a test |
+| Reject unsupported request-static YaRN factors before dispatch | `sampling/sampling_params.py` | none | `test_unsupported_request_static_yarn` | Phala-only #184 from DeepSeek r8 | Upstream validates per-request YaRN | Reproduced by a test |
 | Suppress hidden reasoning in JSON, streams, logprobs, internal token provenance, raw output IDs and metadata without changing usage | `entrypoints/openai/{protocol,serving_chat,serving_deepseek_recipe}.py` | none | `test_serving_deepseek_recipe.py` and `test_excluded_reasoning_hides_overlapping_internal_ids` | Phala-only #174 6260e39edd and 876a7e7917 | Upstream covers mixed reasoning and answer chunks on both models | Reproduced by a test |
 | Honor Anthropic omitted thinking display without disabling thinking | `entrypoints/anthropic/{protocol,serving}.py` | none | `test_omitted_display_excludes_reasoning_without_disabling_generation` | Phala-only #174 6baf8e22a4 | Upstream maps omitted display to full reasoning exclusion | Reproduced by a test |
 | Accept allowed_tools and strip null required and properties from schemas | `entrypoints/openai/protocol.py`, `function_call/utils.py` | none | `test_protocol.py`, `test_normalize_json_schema_types.py` | Phala-only #146 4cd569fff6 restored in #174 6260e39edd | Upstream accepts both request shapes | Reproduced by a test |
 | Resolve registered adapter aliases in Responses, continuation, chat and Ollama routes | `entrypoints/openai/{serving_base,serving_responses}.py`, `entrypoints/ollama/serving.py` | none | `test_serving_responses.py` | Phala-only #159 9346625462 and #174 c24dc3528e | Upstream routes base and adapted requests consistently on both models | Reproduced by a test |
-| Handle decoder OS errors as safe invalid media and avoid exposing URLs | `multimodal/media_io.py`, `multimodal/processors/qwen_vl.py` | none | `test_base_processor_bad_input.py` | Phala-only #172 f5a0c41758 and fd481f847c | Upstream consistently rejects malformed media without logging inputs | Reproduced by a test |
+| Redact image sources and decoder failures, keeping resource exhaustion a server error | `multimodal/{media_io,cache/identity,processors/qwen_vl}.py` | none | `test_base_processor_bad_input.py`, `test_image_failure_hides_signed_url_and_cause` | Phala-only #172 f5a0c41758 and fd481f847c, #184 | Upstream consistently rejects malformed media without logging inputs | Reproduced by a test |
 
 ## Build and release
 
@@ -137,6 +140,8 @@ and operator inspection of the off-to-on prompt-logprob shift.
 Phala #147 and #154 target Qwen and Gemma. The shared #146 request handling stays in this line. The unified recipe replaces the tag-specific builds in #148, #149 and #152. Earlier GPU acceptance results apply only to their original images.
 
 The two supported profiles omit the legacy `min_thinking_tokens` and `PIG_AUTH_FROM_TOKEN` integrations. Grouped `wo_a` adapters require `triton_v2` because production validation rejects that target on legacy Triton.
+
+Two LoRA differences from r8 affect other adapters and models. Targeting all three shared-expert projections (`w1`, `w2`, `w3`) now also allocates routed-expert buffers. The deployed `unc` adapter targets only `w2` of those three. The MLA and shared-expert target mappings apply only to DeepSeek V4.1. Plain V4 would need separate mapping and qualification.
 
 ## Next rebase
 

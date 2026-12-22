@@ -166,6 +166,13 @@ class TestSamplingParamsVerify(CustomTestCase):
                     custom_params={REQUEST_REASONING_END_TOKEN_IDS_KEY: value}
                 ).verify(self.VOCAB_SIZE)
 
+    def test_unsupported_request_static_yarn(self):
+        with self.assertRaisesRegex(
+            ValueError, "yarn_factor requires request-static YaRN"
+        ):
+            self._make(custom_params={"yarn_factor": 2}).verify(self.VOCAB_SIZE)
+        self._make(custom_params={"yarn_factor": None}).verify(self.VOCAB_SIZE)
+
     def test_custom_params_must_match_the_declared_type(self):
         """A custom_params the scheduler cannot decode or read as a dict is a 400,
         not a scheduler crash that takes the server down."""

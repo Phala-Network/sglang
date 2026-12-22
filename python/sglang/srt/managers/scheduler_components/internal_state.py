@@ -163,6 +163,9 @@ class SchedulerInternalStateController:
         if not get_lora().enable_lora:
             return
         lora_manager = self.scheduler.tp_worker.model_runner.lora_manager
+        if lora_manager is None:
+            # The Kimi K3.1 output adapter serves LoRA without a manager.
+            return
         state["loaded_lora_ids"] = {
             lora_ref.lora_name: lora_id
             for lora_id, lora_ref in lora_manager.lora_refs.items()

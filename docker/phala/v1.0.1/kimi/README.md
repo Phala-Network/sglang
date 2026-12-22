@@ -57,7 +57,12 @@ replica, with rollback to r12/r13. The release workflow validates the approval
 against the source tree and installed manifest before publication. Commit the
 acceptance record as the only change after verifying that source.
 
-For r1, bind `source_commit`, `source_tree` and `manifest_sha256` to the tested
+For `sglang-v1.0.1-phala-r2` the 2026-12-21 approval covers one Kimi replica
+with rollback to r12/r13. DeepSeek retains the r1 canary requirements. GPU
+qualification remains pending. Remove the r1 acceptance record in the source
+commit and add the r2 record as the only change after qualification.
+
+For r2, bind `source_commit`, `source_tree` and `manifest_sha256` to the tested
 revision and its installed file manifest. Use the exact `canary_approval` and
 `pending_deepseek_canary` objects required by `image.py`. Record positive integer
 pass counts in `cpu.deepseek.passed` and `cpu.kimi.passed`. Omit the `gpu` key.

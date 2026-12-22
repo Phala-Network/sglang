@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import msgspec
 import torch
 
-from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
+from sglang.kernels.ops.speculative.gather_spec_extras import (
+    gather_seq_lens_and_bonus,
+    gather_spec_extras,
+)
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
@@ -14,6 +18,8 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import is_cuda, is_hip, is_npu
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -141,7 +147,12 @@ def resolve_forward_inputs(
     if future_map is not None and not future_map.takes_deferred_relay(batch):
         future_map.flush_deferred_relay()
     if batch.prefill_input_ids_cpu is not None:
-        prefill_gpu = batch.prefill_input_ids_cpu.to(batch.device, non_blocking=True)
+        if future_map is not None and future_map.prefill_ids_stream is not None:
+            prefill_gpu = future_map.copy_prefill_ids(batch.prefill_input_ids_cpu)
+        else:
+            prefill_gpu = batch.prefill_input_ids_cpu.to(
+                batch.device, non_blocking=True
+            )
         if batch.mix_running_indices is not None:
             # Keep mix_running_indices (= the mixed-in running batch's req_pool_indices, freed
             # after merge_batch) alive on the forward stream until this gather completes.
@@ -316,7 +327,11 @@ class FutureMap:
     publish/stash; next iter reads via resolve_forward_inputs / resolve_seq_lens_cpu.
     """
 
-    _relay = None
+    _relay: Optional[FutureRelayBuffers] = None
+    _pregathered_bonus: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+    _bonus_before_publish: bool = False
+    _fuses_relay_gather: bool = False
+    _logged_fused_relay_gather: bool = False
 
     def __init__(
         self,
@@ -365,6 +380,11 @@ class FutureMap:
         else:
             self.new_seq_lens_cpu_pinned = None
             self.fwd_prepare_d2h_stream = None
+        self.prefill_ids_stream = None
+        if _is_cuda and envs.SGLANG_OPT_PREFILL_IDS_SIDE_STREAM.get():
+            self.prefill_ids_stream = torch.cuda.Stream(self.device)
+        # The last side-stream copy's host ids and its event.
+        self._prefill_ids_copy: Optional[tuple[torch.Tensor, torch.cuda.Event]] = None
         self.need_topk = False
         self.need_hidden_states = False
         self.topk_p_buf = None
@@ -394,6 +414,14 @@ class FutureMap:
             tuple[torch.Tensor, RelayPayload, EagleDraftInput]
         ] = None
         self._relay: Optional[FutureRelayBuffers] = None
+        # (future_indices, bonus_tokens) gathered with the committed lengths, taken by
+        # the next _resolve_spec_extras.
+        self._pregathered_bonus: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        # The last stash left its bonus rows to the forward's in-graph relay, written
+        # before publish_ready: a gather behind that event reads them.
+        self._bonus_before_publish = False
+        self._fuses_relay_gather = envs.SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER.get()
+        self._logged_fused_relay_gather = False
         if (
             _offered_relay is not None
             and _offered_relay.new_seq_lens.shape[0] == self.req_pool_size
@@ -445,6 +473,22 @@ class FutureMap:
             self.defer_relay(future_indices, payload, draft_input)
             return
         self.stash(future_indices, payload)
+
+    def copy_prefill_ids(self, host: torch.Tensor) -> torch.Tensor:
+        """``host`` on the device, copied on ``prefill_ids_stream`` and ready for the
+        current stream."""
+        if self._prefill_ids_copy is not None:
+            # The previous host ids are released below; their copy must be over.
+            self._prefill_ids_copy[1].synchronize()
+        with torch.cuda.stream(self.prefill_ids_stream):
+            ids = host.to(self.device, non_blocking=True)
+            copied = self.prefill_ids_stream.record_event()
+        self._prefill_ids_copy = host, copied
+        logger.info_once("Prefill input ids: copied the first batch on a side stream.")
+        stream = torch.cuda.current_stream()
+        stream.wait_event(copied)
+        ids.record_stream(stream)
+        return ids
 
     def takes_deferred_relay(self, batch: ScheduleBatch) -> bool:
         """The batch is the deferred round's own, with its rows unchanged."""
@@ -630,7 +674,7 @@ class FutureMap:
             if self.draft_probs_buf is not None:
                 draft_input.draft_probs = self.draft_probs_buf[indices]
         else:
-            draft_input.bonus_tokens = self.output_tokens_buf[indices]
+            draft_input.bonus_tokens = self._take_bonus_tokens(indices)
         if self.need_hidden_states and not self.need_topk:
             draft_input.hidden_states = self.hidden_states_buf[indices]
         if draft_input.future_dsa_topk_indices_available:
@@ -643,12 +687,42 @@ class FutureMap:
                 draft_input.bonus_tokens, self.output_tokens_buf, indices
             )
 
+    def _take_bonus_tokens(self, indices: torch.Tensor) -> torch.Tensor:
+        pregathered, self._pregathered_bonus = self._pregathered_bonus, None
+        if pregathered is None or pregathered[0] is not indices:
+            return self.output_tokens_buf[indices]
+        bonus_tokens = pregathered[1]
+        if bonus_tokens.device.type != "cpu":
+            bonus_tokens.record_stream(
+                torch.get_device_module(self.device).current_stream()
+            )
+        return bonus_tokens
+
+    def _gathers_bonus_with_seq_lens(self, batch: ScheduleBatch) -> bool:
+        """The bonus gather of _resolve_spec_extras can run with the length gather,
+        behind publish_ready: the bonus rows were relayed in the forward's graph, no
+        stash is deferred, and no other extra is read."""
+        return (
+            self._fuses_relay_gather
+            and self._bonus_before_publish
+            and self.publish_ready is not None
+            and self._deferred_relay is None
+            and not self.spec_algo.is_ngram()
+            and not self.need_topk
+            and not self.need_hidden_states
+            and self.dsa_topk_indices_buf is None
+            and get_schedule().launches_before_result
+            and batch.prefill_input_ids_cpu is None
+        )
+
     def stash_bonus_tokens(
         self, indices: torch.Tensor, bonus_tokens: torch.Tensor
     ) -> None:
         """Write only output_tokens_buf rows; for relays carrying no draft
         extras (stash() would lazy-init the spec bufs from the payload)."""
         self.flush_deferred_relay()
+        self._bonus_before_publish = False
+        self._pregathered_bonus = None
         self.output_tokens_buf[indices] = bonus_tokens.to(self.output_tokens_buf.dtype)
 
     def resolve_mixed_spec_tails(self, batch: ScheduleBatch) -> None:
@@ -722,7 +796,20 @@ class FutureMap:
                 self.publish_ready.synchronize()
             else:
                 self.publish_ready.wait()
-        batch.seq_lens = self.new_seq_lens_buf[fi]
+        self._pregathered_bonus = None
+        if self._gathers_bonus_with_seq_lens(batch):
+            batch.seq_lens, bonus_tokens = gather_seq_lens_and_bonus(
+                fi, self.new_seq_lens_buf, self.output_tokens_buf
+            )
+            self._pregathered_bonus = (fi, bonus_tokens)
+            if not self._logged_fused_relay_gather:
+                self._logged_fused_relay_gather = True
+                logger.info(
+                    "Spec relay: committed lengths and bonus tokens gathered in one "
+                    "launch (first step)."
+                )
+        else:
+            batch.seq_lens = self.new_seq_lens_buf[fi]
 
         if not self.needs_cpu_seq_lens:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
@@ -806,7 +893,11 @@ class FutureMap:
         self._maybe_init_forward_bufs(payload)
         self._maybe_init_dsa_topk_indices_buf(payload)
         relay = self._relay
-        if relay is not None and payload.bonus_tokens is relay.published_bonus:
+        self._pregathered_bonus = None
+        self._bonus_before_publish = (
+            relay is not None and payload.bonus_tokens is relay.published_bonus
+        )
+        if self._bonus_before_publish:
             relay.published_bonus = None
         else:
             self.output_tokens_buf[indices] = payload.bonus_tokens.to(

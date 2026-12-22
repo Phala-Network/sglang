@@ -81,7 +81,6 @@ try:
     )
 except ImportError:
     initialize_mamba_selective_state_update_backend = None
-import traceback
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -442,7 +441,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.server_args import PortArgs, ServerArgs, optimization_switches
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
@@ -477,6 +476,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
@@ -524,6 +524,16 @@ class _MultimodalInputBroadcast:
 
 class _MultimodalInputProcessingError(RuntimeError):
     pass
+
+
+def _order_stream_after(dst_stream, src_stream, ev) -> None:
+    if dst_stream is src_stream:
+        return
+    if ev is None:
+        dst_stream.wait_stream(src_stream)
+        return
+    ev.record(src_stream)
+    dst_stream.wait_event(ev)
 
 
 def _accumulate_decode_moment(
@@ -581,6 +591,11 @@ class Scheduler(
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
+    _sched_to_fwd_event: Optional[Any] = None
+    _fwd_to_sched_event: Optional[Any] = None
+    _fwd_to_copy_event: Optional[Any] = None
+    _copy_done_events: Optional[tuple] = None
+    _copy_done_idx: int = 0
 
     def __init__(
         self,
@@ -2070,6 +2085,14 @@ class Scheduler(
         if not get_schedule().launches_before_result:
             return
 
+        self._sched_to_fwd_event = self.device_module.Event()
+        self._fwd_to_sched_event = self.device_module.Event()
+        self._fwd_to_copy_event = self.device_module.Event()
+        # Overlap keeps at most two unconsumed results. Keep four events so
+        # each result can wait for its own copy before the event is reused.
+        self._copy_done_events = tuple(self.device_module.Event() for _ in range(4))
+        self._copy_done_idx = 0
+
         # Under NVIDIA Confidential Computing (CC) the per-step D2H result readback is
         # forced synchronous and blocks the scheduler thread at issue, serializing the
         # overlap pipeline. Offload it to a worker thread (AsyncD2HCopyWorker).
@@ -2426,6 +2449,14 @@ class Scheduler(
             self.metrics_reporter.start_scheduler_time_accounting()
             dispatch_event_loop(self)
 
+    def _next_copy_done_event(self):
+        events = self._copy_done_events
+        if events is None:
+            return self.device_module.Event()
+        idx = self._copy_done_idx
+        self._copy_done_idx = (idx + 1) & 3
+        return events[idx]
+
     def _apply_war_barrier(self):
         # WAR: keep later schedule_stream writes behind this forward's shared reads.
         # Clearing matters: a phase that skips the publish then falls back to coarse.
@@ -2437,7 +2468,9 @@ class Scheduler(
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
             self.schedule_stream.wait_event(ev)
         else:
-            self.schedule_stream.wait_stream(self.forward_stream)
+            _order_stream_after(
+                self.schedule_stream, self.forward_stream, self._fwd_to_sched_event
+            )
 
     def wait_for_launched_forward(self) -> None:
         """Order later schedule_stream work after every launched forward, not only
@@ -2889,7 +2922,7 @@ class Scheduler(
                         requires_mm_token_modalities=self.model_config.requires_mm_token_modalities,
                     )
             except Exception as error:
-                local_error = f"{type(error).__name__}: {error}"
+                local_error = safe_exception_type(error)
 
             rank_errors = self._gather_vmm_materialization_errors(local_error)
             failed_ranks = [
@@ -3517,7 +3550,7 @@ class Scheduler(
         if self.max_new_tokens_limit is not None and self.max_new_tokens_limit > 0:
             if max_new_tokens > self.max_new_tokens_limit:
                 logger.warning(
-                    f"Capping max_new_tokens of request {req.rid} to "
+                    "Capping max_new_tokens to "
                     f"SGLANG_MAX_NEW_TOKENS_LIMIT={self.max_new_tokens_limit} "
                     f"(requested: {req.sampling_params.max_new_tokens})."
                 )
@@ -3930,7 +3963,7 @@ class Scheduler(
             if is_beam:
                 error_msg = self.beam_coordinator.validate_and_init(req, recv_req)
                 if error_msg:
-                    logger.error(error_msg)
+                    logger.error("Request validation failed")
                     prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
                     self.request_retirer.retire_unadmitted(req)
                     return
@@ -3943,8 +3976,7 @@ class Scheduler(
                     and not self._lacks_decode_peer(req)
                 ):
                     error_msg = (
-                        f"Invalid request: Disaggregated request received without "
-                        f"bootstrap room id. {req.rid=}"
+                        "Disaggregated request received without bootstrap room id."
                     )
                     logger.error(error_msg)
                     prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
@@ -4513,15 +4545,13 @@ class Scheduler(
         max_attempts = get_memory().hicache_storage_prefetch_retry_max_attempts
         if req.storage_prefetch_retry_attempts >= max_attempts:
             logger.warning(
-                "HiCache storage prefetch reissue cap reached req=%s attempts=%d; "
+                "HiCache storage prefetch reissue cap reached attempts=%d; "
                 "the request is admitted without further L3 lookups",
-                req.rid,
                 req.storage_prefetch_retry_attempts,
             )
         else:
             logger.debug(
-                "HiCache storage prefetch re-issue req=%s attempt=%d",
-                req.rid,
+                "HiCache storage prefetch re-issue attempt=%d",
                 req.storage_prefetch_retry_attempts,
             )
         self._prefetch_kvcache(req, storage_hit_end)
@@ -4546,9 +4576,8 @@ class Scheduler(
             req.storage_prefetch_last_match_len = current_match_len
             return False
         logger.warning(
-            "HiCache device prefix shrank before admission req=%s "
+            "HiCache device prefix shrank before admission "
             "lookup_match=%d current_match=%d; reissuing storage lookup",
-            req.rid,
             previous_match_len,
             current_match_len,
         )
@@ -4618,7 +4647,7 @@ class Scheduler(
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""
         self._flush_linker_ingress_batch()
-        logger.error(f"{error_msg}, {req.rid=}")
+        logger.error("Request rejected during validation")
         prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
         self.request_retirer.retire_unadmitted(req)
 
@@ -4931,7 +4960,7 @@ class Scheduler(
         )
 
         self._pending_chunked_abort_req = None
-        logger.debug(f"Abort chunked prefill request. {req.rid=}")
+        logger.debug("Abort chunked prefill request.")
 
     def _build_hisparse_decode_batch(self, reqs):
         """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
@@ -5839,6 +5868,8 @@ class Scheduler(
             )
         else:
             new_lora_set = {req.lora_id} | running_loras
+            if self.tp_worker.model_runner.output_adapter is not None:
+                return len(new_lora_set) <= self.max_device_loras
             return self.tp_worker.model_runner.lora_manager.validate_lora_batch(
                 new_lora_set
             )
@@ -6242,7 +6273,11 @@ class Scheduler(
                     self._confidence_budget_prepare(batch, self.future_map)
 
                 with self.forward_stream_ctx:
-                    self.forward_stream.wait_stream(self.schedule_stream)
+                    _order_stream_after(
+                        self.forward_stream,
+                        self.schedule_stream,
+                        self._sched_to_fwd_event,
+                    )
                     if gpu_only_lens:
                         # publish_ready was recorded on forward_stream: stream order
                         # fences the gather, no host sync / event wait needed.
@@ -6294,7 +6329,7 @@ class Scheduler(
                                 )
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
+                        batch_result.copy_done = self._next_copy_done_event()
                         self._relay_forward_payload(batch, future_indices, batch_result)
                         if _is_hip:
                             # Cross-stream sync costs more than the tiny D2H it
@@ -6479,7 +6514,11 @@ class Scheduler(
             if get_schedule().launches_before_result:
                 self.record_batch_in_overlap(batch)
                 with self.forward_stream_ctx:
-                    self.forward_stream.wait_stream(self.schedule_stream)
+                    _order_stream_after(
+                        self.forward_stream,
+                        self.schedule_stream,
+                        self._sched_to_fwd_event,
+                    )
                     self.resolve_forward_inputs(batch, self.future_map)
                     pooler_output, can_run_cuda_graph = (
                         self.tp_worker.forward_batch_embedding(batch)
@@ -6645,16 +6684,22 @@ class Scheduler(
             return_logprob=batch.return_logprob,
             return_hidden_states=batch.return_hidden_states,
         )
-        self.copy_stream.wait_stream(self.forward_stream)
+        _order_stream_after(
+            self.copy_stream, self.forward_stream, self._fwd_to_copy_event
+        )
         if batch_result.side_stream_done is not None:
             self.copy_stream.wait_event(batch_result.side_stream_done)
         with self.copy_stream_ctx:
-            if not self.enable_async_d2h_copy:
-                copy_fn()
-            elif batch.return_hidden_states or batch.spec_algorithm.is_dspark():
-                # Hidden states and the DSpark accept lengths are views of CUDA
-                # graph buffers that the next replay rewrites; only a copy queued
-                # right behind this forward reads them in time.
+            # Hidden states still alias graph buffers. DSPARK snapshots its
+            # folded accept outputs before the forward stream signals readiness.
+            if (
+                not self.enable_async_d2h_copy
+                or batch.return_hidden_states
+                or (
+                    batch.spec_algorithm.is_dspark()
+                    and not envs.SGLANG_DSPARK_ENABLE_ASYNC_D2H.get()
+                )
+            ):
                 copy_fn()
             else:
                 batch_result.copy_done = self.async_d2h_worker.submit(copy_fn)
@@ -7441,7 +7486,7 @@ class Scheduler(
             self.request_retirer.abort(
                 req, finished_reason=recv_req.finished_reason, checkpoint=is_decode
             )
-            logger.debug(f"Abort queued request. {req.rid=}")
+            logger.debug("Abort queued request.")
 
     def _abort_chunked(self, recv_req: AbortReq) -> None:
         """Mark the chunked request; `process_pending_chunked_abort` aborts it at
@@ -7472,7 +7517,7 @@ class Scheduler(
                 # A running request is finished through `request_finish` and
                 # still runs one decode forward pass.
                 # Then we reuse all existing code to clean up the KV cache allocation.
-                logger.debug(f"Abort running request. {req.rid=}")
+                logger.debug("Abort running request.")
                 if recv_req.abort_message:
                     # Timeout aborts carry an SLA message + 503 for the client.
                     req.request_finish(
@@ -8133,6 +8178,7 @@ def configure_scheduler_process(
     # The PID suffix is parsed by debug_utils/log_parser.py; keep them in sync.
     configure_logger(server_args, prefix=f"{prefix} PID%(process)d")
     suppress_other_loggers()
+    logger.info("Optimization switches: %s", optimization_switches(server_args))
 
     # Set cpu affinity to this gpu process
     if envs.SGLANG_SET_CPU_AFFINITY.get():
@@ -8213,8 +8259,8 @@ def run_scheduler_process(
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
-    except Exception:
-        logger.error(f"Scheduler hit an exception: {traceback.format_exc()}")
+    except Exception as e:
+        logger.error("Scheduler hit an exception (%s)", safe_exception_type(e))
         hit_exception = True
         if scheduler is not None:
             scheduler.dump_requests_before_crash()

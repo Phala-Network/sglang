@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -5,6 +6,7 @@ from unittest.mock import Mock
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
@@ -69,7 +71,6 @@ class TestAcceptTailParity(CustomTestCase):
             seq_lens=prefix_lens,
             cutoff_verify_lens=verify_lens,
         )
-        graph = epilogue.read_accept(BS)
 
         eager_sync = _RecordingTpSync()
         target_worker = SimpleNamespace(
@@ -87,8 +88,24 @@ class TestAcceptTailParity(CustomTestCase):
             model_runner=None,
             kv_injector=None,
             tp_sync=eager_sync,
+            verify_epilogue=epilogue,
             simulated_num_correct_drafts=simulated_num_correct_drafts,
         )
+        graph = executor.accept_and_finalize(
+            folded_accept=True,
+            bs=BS,
+            verify_ids_2d=candidates,
+            target_logits=logits,
+            draft_block=None,
+            sampling_info=None,
+            draft_input=None,
+            layout=None,
+            prefix_lens=prefix_lens,
+            draft_tokens=draft_tokens,
+        )
+        # Replay N+1 overwrites every graph output before N is consumed.
+        for view in msgspec.structs.asdict(epilogue.read_accept(BS)).values():
+            view.fill_(-1)
         eager = executor.accept_and_finalize(
             folded_accept=False,
             bs=BS,
@@ -115,6 +132,17 @@ class TestAcceptTailParity(CustomTestCase):
             self.assertTrue(
                 torch.equal(got[field].cpu().long(), value.cpu().long()), field
             )
+        # A full-width vocab lookup can consume rejected slots in a graph replay.
+        cols = torch.arange(STRIDE)[None, :]
+        expected = torch.zeros_like(graph.tokens)
+        accepted = cols[:, :-1] < graph.num_correct_drafts[:, None]
+        expected[:, :-1] = torch.where(accepted, draft_tokens, 0)
+        expected.scatter_(
+            1,
+            graph.num_correct_drafts.long()[:, None],
+            graph.bonus_tokens.to(expected.dtype)[:, None],
+        )
+        self.assertTrue(torch.equal(graph.tokens, expected))
         self.assertEqual(
             [site for site, _ in graph_sync.calls],
             [SpecTpSyncSite.DSPARK_ACCEPT_GRAPH] * 3,
@@ -131,9 +159,13 @@ class TestAcceptTailParity(CustomTestCase):
     def test_graph_accept_matches_eager_greedy(self):
         # Row 1 has a 2-token budget, so its 2 correct drafts are capped to 1.
         ragged = torch.tensor([STRIDE, 2, 3], dtype=torch.int64)
-        for simulated in (None, 1):
-            for verify_lens in (None, ragged):
-                with self.subTest(simulated=simulated, ragged=verify_lens is not None):
+        for simulated, verify_lens, packed in itertools.product(
+            (None, 1), (None, ragged), (False, True)
+        ):
+            with envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT.override(packed):
+                with self.subTest(
+                    simulated=simulated, ragged=verify_lens is not None, packed=packed
+                ):
                     simulated_num_correct_drafts = (
                         None if simulated is None else torch.tensor([simulated])
                     )
@@ -237,6 +269,83 @@ class TestSimBonusSharedLength(CustomTestCase):
         full = simulated_bonus_partials_graph(correct_len=shared.repeat(bs), **args)
         self.assertTrue(torch.equal(view[0], full[0]))
         self.assertTrue(torch.equal(view[1], full[1]))
+
+    def test_write_simulated_step_packed_h2d_matches_fill(self):
+        """Packed pinned-ring H2D writes match the two-fill_ path across >8 steps."""
+        device = torch.device("cuda")
+        target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(model_type="test")
+                )
+            ),
+            random_seed=42,
+        )
+        tp_sync = _RecordingTpSync()
+
+        sim_step_raw = torch.zeros((4,), dtype=torch.int32, device=device)
+        packed_correct = sim_step_raw[:2].view(torch.int64)
+        packed_seed = sim_step_raw[2:3]
+        packed_epilogue = DsparkVerifyEpilogue(
+            max_bs=BS + 1,
+            verify_num_draft_tokens=STRIDE,
+            device=device,
+            tp_sync=tp_sync,
+            simulated_num_correct_drafts=packed_correct,
+            simulate_fold=True,
+            sim_seed_buf=packed_seed,
+        )
+        packed_exec = TargetVerifyExecutor(
+            target_worker=target_worker,
+            gamma=STRIDE - 1,
+            verify_num_draft_tokens=STRIDE,
+            model_runner=None,
+            kv_injector=None,
+            tp_sync=tp_sync,
+            verify_epilogue=packed_epilogue,
+            simulate_acc_len=3.51,
+            simulated_num_correct_drafts=packed_correct,
+            sim_step_raw=sim_step_raw,
+        )
+        self.assertIsNotNone(packed_exec._sim_step_host_slots)
+
+        ref_correct = torch.zeros((1,), dtype=torch.int64, device=device)
+        ref_epilogue = DsparkVerifyEpilogue(
+            max_bs=BS + 1,
+            verify_num_draft_tokens=STRIDE,
+            device=device,
+            tp_sync=tp_sync,
+            simulated_num_correct_drafts=ref_correct,
+            simulate_fold=True,
+        )
+        ref_exec = TargetVerifyExecutor(
+            target_worker=target_worker,
+            gamma=STRIDE - 1,
+            verify_num_draft_tokens=STRIDE,
+            model_runner=None,
+            kv_injector=None,
+            tp_sync=tp_sync,
+            verify_epilogue=ref_epilogue,
+            simulate_acc_len=3.51,
+            simulated_num_correct_drafts=ref_correct,
+        )
+        self.assertIsNone(ref_exec._sim_step_host_slots)
+
+        seen_lens = set()
+        for _ in range(20):
+            packed_exec.begin_simulated_step()
+            ref_exec.begin_simulated_step()
+            torch.cuda.synchronize()
+            self.assertEqual(
+                int(packed_exec._simulated_num_correct_drafts.item()),
+                int(ref_exec._simulated_num_correct_drafts.item()),
+            )
+            self.assertEqual(
+                int(packed_epilogue.sim_seed_buf.item()),
+                int(ref_epilogue.sim_seed_buf.item()),
+            )
+            seen_lens.add(int(packed_exec._simulated_num_correct_drafts.item()))
+        self.assertGreater(len(seen_lens), 1)
 
 
 if __name__ == "__main__":

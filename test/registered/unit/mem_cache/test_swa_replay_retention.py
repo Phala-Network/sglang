@@ -6,12 +6,16 @@ makes the first repeat fall back to an older checkpoint despite a Full-KV hit.
 """
 
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.kv.advance import retire_window_rows
 from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -137,6 +141,33 @@ class TestComponentPassesReplayTail(unittest.TestCase):
             self.assertEqual(advance.call_args.args, (req, 32575))
             self.assertEqual(advance.call_args.kwargs["reprefill_tail_tokens"], replay)
             component.cache.window_reprefill_tail_tokens.assert_called_with(req)
+
+
+class TestPromptLogprobsSkipCachedPrefix(unittest.TestCase):
+    """Rows that return logprobs read whole windows, so under decoder replay
+    they must not sit behind a cached prefix whose late-layer rows are unwritten."""
+
+    def match_limit(self, replay, logprob_start, outputs=0):
+        prompt = array("q", range(1024))
+        req = Req("r", "", prompt, SamplingParams(), return_logprob=True)
+        req.logprob_start_len = logprob_start
+        with get_context().override_server_args(
+            enable_decoder_swa_bounded_replay=replay
+        ):
+            return req._compute_max_prefix_len(len(prompt) + outputs)
+
+    def test_match_limit(self):
+        for replay, start, outputs, expected in (
+            (True, 700, 0, 0),
+            # Output logprobs of a request that was never retracted.
+            (True, 1024, 0, 1023),
+            # A retracted request recomputes the rows of its earlier outputs.
+            (True, 1024, 300, 0),
+            (False, 700, 0, 700),
+            (False, 1024, 300, 1024),
+        ):
+            with self.subTest(replay=replay, start=start, outputs=outputs):
+                self.assertEqual(self.match_limit(replay, start, outputs), expected)
 
 
 if __name__ == "__main__":

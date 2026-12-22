@@ -41,6 +41,62 @@ def _meta_info(stats: rts.SchedulerReqTimeStats) -> dict:
     return _round_trip(stats.to_output_time_stats()).to_meta_info()
 
 
+class TestSchedulerRequestDiagnostics(CustomTestCase):
+    def test_watchdog_repr_and_unified_time_stats_exclude_payload(self):
+        from array import array
+
+        from sglang.srt.managers.req import Req, logger
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.test.test_utils import published_topology
+
+        params = SamplingParams(max_new_tokens=8)
+        params.normalize(None)
+        with published_topology():
+            req = Req(
+                "correlation-id",
+                "private-prompt",
+                array("q", [7654321, 7654322]),
+                params,
+            )
+        req.output_ids.append(7654323)
+        req.grammar = "private-schema-marker"
+        req.bootstrap_room = None
+        req.cached_tokens = 1
+        req.prefill_attempt_count = 1
+        req.has_log_time_stats = False
+        req.time_stats = rts.SchedulerReqTimeStats(
+            disagg_mode=rts.DisaggregationMode.NULL
+        )
+
+        self.assertEqual(
+            repr([req]), "[Req(input_tokens=2, output_tokens=1, has_grammar=True)]"
+        )
+        with self.assertLogs(logger, level="INFO") as captured:
+            req.log_time_stats()
+            req.log_time_stats()
+        self.assertEqual(len(captured.records), 1)
+        message = captured.records[0].getMessage()
+        for field in (
+            "input_len=2",
+            "cached_input_len=1",
+            "output_len=1",
+            "attempts=1",
+            "type=unified",
+            "queue_duration=",
+            "forward_duration=",
+            "entry_time=",
+        ):
+            self.assertIn(field, message)
+        for payload in (
+            "correlation-id",
+            "7654321",
+            "7654322",
+            "7654323",
+            "private-schema-marker",
+        ):
+            self.assertNotIn(payload, message)
+
+
 class TestOutputMetaInfo(CustomTestCase):
     def test_first_token_latency_requires_valid_timestamps(self):
         for created, first, expected in (

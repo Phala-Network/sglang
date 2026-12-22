@@ -57,6 +57,7 @@ from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_METHOD,
+    SimulatedAccLenDraw,
     sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
@@ -145,6 +146,7 @@ class TargetVerifyExecutor:
         simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         block_verification: bool = False,
         rejection_noise: Optional[RejectionNoise] = None,
+        sim_step_raw: Optional[torch.Tensor] = None,
     ) -> None:
         self.target_worker = target_worker
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
@@ -169,6 +171,40 @@ class TargetVerifyExecutor:
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
+        self._sim_seed_cpu_buf = torch.empty((1,), dtype=torch.int64)
+        self._sim_seed_cpu_np = self._sim_seed_cpu_buf.numpy()
+        self._sim_step_raw = sim_step_raw
+        self._sim_step_host_ring: Optional[torch.Tensor] = None
+        self._sim_step_host_slots = None
+        self._sim_step_np_correct = None
+        self._sim_step_np_seed = None
+        self._sim_step_ring_idx = 0
+        if (
+            sim_step_raw is not None
+            and verify_epilogue is not None
+            and simulated_num_correct_drafts is not None
+            and simulated_num_correct_drafts.data_ptr() == sim_step_raw[:2].data_ptr()
+            and verify_epilogue.sim_seed_buf.data_ptr() == sim_step_raw[2:3].data_ptr()
+            and torch.device(sim_step_raw.device).type == "cuda"
+        ):
+            from sglang.srt.utils.device import is_pin_memory_available
+
+            if is_pin_memory_available(sim_step_raw.device):
+                ring = torch.zeros((8, 4), dtype=torch.int32, pin_memory=True)
+                self._sim_step_host_ring = ring
+                self._sim_step_host_slots = tuple(ring[i] for i in range(8))
+                self._sim_step_np_correct = tuple(
+                    ring[i, :2].view(torch.int64).numpy() for i in range(8)
+                )
+                self._sim_step_np_seed = tuple(ring[i, 2:3].numpy() for i in range(8))
+        self._simulated_acc_len_draw: Optional[SimulatedAccLenDraw] = (
+            SimulatedAccLenDraw(
+                self._simulate_acc_len, SIMULATE_ACC_METHOD, self.gamma + 1
+            )
+            if simulated_num_correct_drafts is not None
+            and envs.SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN.get()
+            else None
+        )
 
     def accept_and_finalize(
         self,
@@ -193,7 +229,7 @@ class TargetVerifyExecutor:
         override drawn by begin_simulated_step.
         """
         if folded_accept:
-            return self.verify_epilogue.read_accept(bs)
+            return self.verify_epilogue.snapshot_accept(bs)
 
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,
@@ -237,11 +273,33 @@ class TargetVerifyExecutor:
         if self._simulated_num_correct_drafts is None:
             return
         rng = self._simulated_acc_len_rng
-        simulated_acc_len = sample_simulated_acc_len(
-            self._simulate_acc_len, SIMULATE_ACC_METHOD, self.gamma + 1, generator=rng
-        )
-        self._simulated_num_correct_drafts.fill_(simulated_acc_len - 1)
-        self._simulated_bonus_seed = int(torch.randint(0, 2**31, (1,), generator=rng))
+        if self._simulated_acc_len_draw is not None:
+            simulated_acc_len = self._simulated_acc_len_draw.acc_len(rng)
+        else:
+            simulated_acc_len = sample_simulated_acc_len(
+                self._simulate_acc_len,
+                SIMULATE_ACC_METHOD,
+                self.gamma + 1,
+                generator=rng,
+            )
+        seed_buf = self._sim_seed_cpu_buf
+        if seed_buf is not None:
+            torch.randint(0, 2**31, (1,), generator=rng, out=seed_buf)
+            self._simulated_bonus_seed = int(self._sim_seed_cpu_np[0])
+        else:
+            self._simulated_bonus_seed = int(
+                torch.randint(0, 2**31, (1,), generator=rng)
+            )
+        correct_len = simulated_acc_len - 1
+        host_slots = self._sim_step_host_slots
+        if host_slots is not None:
+            idx = self._sim_step_ring_idx
+            self._sim_step_ring_idx = (idx + 1) & 7
+            self._sim_step_np_correct[idx][0] = correct_len
+            self._sim_step_np_seed[idx][0] = self._simulated_bonus_seed
+            self._sim_step_raw.copy_(host_slots[idx], non_blocking=True)
+            return
+        self._simulated_num_correct_drafts.fill_(correct_len)
         if self.verify_epilogue is not None:
             self.verify_epilogue.sim_seed_buf.fill_(self._simulated_bonus_seed)
 
@@ -355,13 +413,14 @@ class TargetVerifyExecutor:
             verify_input.candidate_max_seq_len_upper_bound = (
                 candidate_request_length_bound(batch.reqs, self.verify_num_draft_tokens)
             )
+        defer_metadata_init = not _is_npu and not self._target_forward_waits_for_ids()
         verify_forward_batch, _ = verify_input.prepare_for_verify(
-            batch, self.target_worker
+            batch, self.target_worker, defer_metadata_init=defer_metadata_init
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
 
-        if not _is_npu:
+        if not _is_npu and not defer_metadata_init:
             verify_forward_batch.mark_forward_metadata_ready()
         target_out = self.target_worker.forward_batch_generation(
             batch=None,
@@ -372,6 +431,12 @@ class TargetVerifyExecutor:
             logits_output=target_out.logits_output,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
         )
+
+    def _target_forward_waits_for_ids(self) -> bool:
+        """Whether staging blocks the target forward until the draft has run. The
+        GPU is idle after that wait, so metadata is planned before it."""
+        stager = self.target_worker.model_runner.ngram_embedding_manager.engram_stager
+        return stager is not None and stager.forward_waits_for_ids
 
     def commit_hidden(
         self,
@@ -564,6 +629,10 @@ class CommitInjectCtx(msgspec.Struct):
 
 
 class DsparkVerifyEpilogue:
+    _sim_greedy_bs: Optional[int] = None
+    _sim_temp_ref: Optional[torch.Tensor] = None
+    _sim_temp_sig: Optional[tuple] = None
+
     def __init__(
         self,
         *,
@@ -575,6 +644,7 @@ class DsparkVerifyEpilogue:
         simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         simulate_fold: bool = False,
         post_fold: bool = False,
+        sim_seed_buf: Optional[torch.Tensor] = None,
     ) -> None:
         self.max_bs = int(max_bs)
         # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
@@ -590,8 +660,14 @@ class DsparkVerifyEpilogue:
         self.sim_temperatures_buf = torch.zeros(
             (self.max_bs,), dtype=torch.float32, device=device
         )
-        self.sim_seed_buf = torch.zeros((1,), dtype=torch.int32, device=device)
+        self.sim_seed_buf = (
+            sim_seed_buf
+            if sim_seed_buf is not None
+            else torch.zeros((1,), dtype=torch.int32, device=device)
+        )
         self._sim_greedy_bs: Optional[int] = None
+        self._sim_temp_ref: Optional[torch.Tensor] = None
+        self._sim_temp_sig: Optional[tuple] = None
         self.stride = int(verify_num_draft_tokens)
         self.gamma = self.stride - 1
         self.commit_ctx = commit_ctx
@@ -605,21 +681,17 @@ class DsparkVerifyEpilogue:
         self.draft_tokens_buf = torch.zeros(
             (self.max_bs * self.gamma,), dtype=torch.int64, device=device
         )
-        self.num_correct_drafts_buf = torch.zeros(
-            (self.max_bs,), dtype=torch.int64, device=device
+        # The accept outputs share one allocation, so one copy snapshots them all.
+        self._accept_storage = torch.zeros(
+            (self.max_bs * (self.stride + 4),), dtype=torch.int64, device=device
         )
-        self.bonus_buf = torch.zeros((self.max_bs,), dtype=torch.int64, device=device)
-        self.cap_trim_lens_buf = torch.zeros(
-            (self.max_bs,), dtype=torch.int32, device=device
-        )
-        self.accept_lens_buf = torch.zeros(
-            (self.max_bs,), dtype=torch.int32, device=device
-        )
-        self.new_seq_lens_buf = torch.zeros(
-            (self.max_bs,), dtype=torch.int64, device=device
-        )
-        self.out_tokens_buf = torch.zeros(
-            (self.max_bs, self.stride), dtype=torch.int64, device=device
+        outputs = self._accept_views(self._accept_storage, self.max_bs)
+        self.bonus_buf = outputs.bonus_tokens
+        self.accept_lens_buf = outputs.accept_lens
+        self.new_seq_lens_buf = outputs.new_seq_lens
+        self.out_tokens_buf = outputs.tokens
+        self._packs_accept_snapshot = (
+            envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT.get()
         )
         self.block_accept_lens_buf = (
             torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
@@ -678,16 +750,36 @@ class DsparkVerifyEpilogue:
         self.inject_gate_buf.fill_(int(armed))
         self._static_step_state = state
 
-    def begin_sim_bonus(self, bs: int, temperatures: Optional[torch.Tensor]) -> None:
+    def begin_sim_bonus(self, bs: int, temperatures: Optional[torch.Tensor]) -> bool:
         """The step's bonus temperatures (None: greedy), before replay; the seed is
-        TargetVerifyExecutor.begin_simulated_step's."""
+        TargetVerifyExecutor.begin_simulated_step's. Returns True if device work ran."""
         if temperatures is None:
+            self._sim_temp_ref = None
+            self._sim_temp_sig = None
             if self._sim_greedy_bs != bs:
                 self.sim_temperatures_buf.zero_()
                 self._sim_greedy_bs = bs
-            return
+                return True
+            return False
         self._sim_greedy_bs = None
+        if not temperatures.is_inference():
+            sig = (
+                temperatures.data_ptr(),
+                temperatures._version,
+                bs,
+                temperatures.shape,
+                temperatures.stride(),
+                temperatures.dtype,
+            )
+            if self._sim_temp_ref is not None and self._sim_temp_sig == sig:
+                return False
+            self._sim_temp_ref = temperatures
+            self._sim_temp_sig = sig
+        else:
+            self._sim_temp_ref = None
+            self._sim_temp_sig = None
         self.sim_temperatures_buf[:bs].copy_(temperatures.view(-1))
+        return True
 
     def _static_epilogue(self, out, forward_batch) -> None:
         bs = forward_batch.batch_size
@@ -803,13 +895,35 @@ class DsparkVerifyEpilogue:
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
 
     def read_accept(self, bs: int) -> BlockAccept:
+        """Writable views used as the in-graph accept kernel's output."""
+        return self._accept_views(self._accept_storage, bs)
+
+    def _accept_views(self, storage: torch.Tensor, bs: int) -> BlockAccept:
+        sizes = [self.max_bs] * 3 + [self.max_bs * self.stride, self.max_bs]
+        correct, bonus, seq_lens, tokens, lens = storage.split(sizes)
+        cap_trim_lens, accept_lens = lens.view(torch.int32).split(self.max_bs)
         return BlockAccept(
-            num_correct_drafts=self.num_correct_drafts_buf[:bs],
-            bonus_tokens=self.bonus_buf[:bs],
-            cap_trim_lens=self.cap_trim_lens_buf[:bs],
-            accept_lens=self.accept_lens_buf[:bs],
-            new_seq_lens=self.new_seq_lens_buf[:bs],
-            tokens=self.out_tokens_buf[:bs],
+            num_correct_drafts=correct[:bs],
+            bonus_tokens=bonus[:bs],
+            cap_trim_lens=cap_trim_lens[:bs],
+            accept_lens=accept_lens[:bs],
+            new_seq_lens=seq_lens[:bs],
+            tokens=tokens.view(self.max_bs, self.stride)[:bs],
+        )
+
+    def snapshot_accept(self, bs: int) -> BlockAccept:
+        """Clone on the forward stream before the next replay reuses the buffers."""
+        # Async D2H can outlive the next replay. Keep both paths cloned (upstream #58130).
+        if self._packs_accept_snapshot:
+            return self._accept_views(self._accept_storage.clone(), bs)
+        views = self.read_accept(bs)
+        return BlockAccept(
+            num_correct_drafts=views.num_correct_drafts.clone(),
+            bonus_tokens=views.bonus_tokens.clone(),
+            cap_trim_lens=views.cap_trim_lens.clone(),
+            accept_lens=views.accept_lens.clone(),
+            new_seq_lens=views.new_seq_lens.clone(),
+            tokens=views.tokens.clone(),
         )
 
     def read_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
@@ -817,6 +931,10 @@ class DsparkVerifyEpilogue:
         if self.block_accept_lens_buf is None:
             return None
         return self.block_accept_lens_buf[:bs]
+
+    def snapshot_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
+        view = self.read_block_accept_lens(bs)
+        return None if view is None else view.clone()
 
     @property
     def folds_commit(self) -> bool:

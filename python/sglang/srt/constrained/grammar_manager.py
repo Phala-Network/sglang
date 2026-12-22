@@ -27,6 +27,7 @@ from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_in_grammar,
     get_request_reasoning_open,
 )
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
@@ -120,15 +121,12 @@ class GrammarManager:
         try:
             grammar_obj = req.grammar.result()
         except Exception as e:
-            logger.error(
-                f"Grammar compilation raised an exception: {e}, "
-                f"grammar_key={req.grammar_key}"
-            )
-            grammar_obj = InvalidGrammarObject(f"Grammar compilation failed: {e}")
+            logger.error("Grammar compilation failed (%s)", safe_exception_type(e))
+            grammar_obj = InvalidGrammarObject("Grammar compilation failed")
             outcome = (grammar_obj, grammar_obj.error_message, False)
         else:
             if isinstance(grammar_obj, InvalidGrammarObject):
-                outcome = (grammar_obj, grammar_obj.error_message, True)
+                outcome = (grammar_obj, "Grammar compilation failed", True)
             else:
                 outcome = (grammar_obj, None, False)
         self._resolved_futures[req.grammar] = outcome
@@ -196,7 +194,7 @@ class GrammarManager:
         # `set_finish_with_abort` cuts to one token.
         for req in self.grammar_queue:
             if recv_req.matches(req.rid):
-                logger.debug(f"Abort grammar queue request. {req.rid=}")
+                logger.debug("Abort grammar queue request")
                 if isinstance(req.grammar, futures.Future) and req.grammar:
                     self._resolved_futures.pop(req.grammar, None)
                     req.grammar.cancel()
@@ -277,10 +275,7 @@ class GrammarManager:
                     if isinstance(
                         value, InvalidGrammarObject
                     ):  # We hit a cached invalid grammar.
-                        error_msg = (
-                            f"Failed to compile {key[0]} grammar: {value.error_message}"
-                        )
-                        req.set_finish_with_abort(error_msg)
+                        req.set_finish_with_abort("Failed to compile grammar")
                     else:
                         self._apply_request_reasoning_config(req)
         elif self._enable_strict_thinking:
@@ -481,12 +476,9 @@ class GrammarManager:
                     req.grammar = req.grammar.result()
                 except Exception as e:
                     logger.error(
-                        f"Grammar compilation raised an exception: {e}, "
-                        f"grammar_key={req.grammar_key}"
+                        "Grammar compilation failed (%s)", safe_exception_type(e)
                     )
-                    req.grammar = InvalidGrammarObject(
-                        f"Grammar compilation failed: {e}"
-                    )
+                    req.grammar = InvalidGrammarObject("Grammar compilation failed")
                     # On PP1+, PP0 already admitted and cached this key; keep the
                     # cache-hit path aligned across stages so retries cannot
                     # leave PP1+ blocked in recv_object.
@@ -495,8 +487,7 @@ class GrammarManager:
                 self.grammar_backend.set_cache(req.grammar_key, req.grammar.copy())
             self._apply_request_reasoning_config(req)
             if isinstance(req.grammar, InvalidGrammarObject):
-                error_msg = f"Failed to compile {req.grammar_key[0]} grammar: {req.grammar.error_message}"
-                req.set_finish_with_abort(error_msg)
+                req.set_finish_with_abort("Failed to compile grammar")
 
         # Return failed requests
         for i in sorted(synced_failed_req_idxs):
@@ -519,9 +510,9 @@ class GrammarManager:
                     if isinstance(local_obj, InvalidGrammarObject)
                     else InvalidGrammarObject(synced_compile_errors[i])
                 )
-                error_msg = f"Failed to compile {req.grammar_key[0]} grammar: {req.grammar.error_message}"
+                error_msg = "Failed to compile grammar"
             else:
-                error_msg = f"Grammar preprocessing timed out: {req.grammar_key=}"
+                error_msg = "Grammar preprocessing timed out"
             req.set_finish_with_abort(error_msg)
 
         return return_reqs

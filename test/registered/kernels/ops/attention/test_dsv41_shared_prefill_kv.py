@@ -28,6 +28,7 @@ def test_shared_compressed_dequant_lifetime():
         ratio: SparsePrefillKVBuffer(device) for ratio in (1, 2)
     }
     obj.softmax_scale = 0.1
+    obj.shared_index_sources = {}
     obj.head_dim_v = WORKSPACE_DIM
     sources = {0: 0, 1: 1, 2: 0, 3: 1, 4: 4, 5: 4, 6: 6, 7: 7}
     ratios = {0: 1, 1: 2, 2: 1, 3: 2, 4: 1, 5: 1, 6: 0, 7: 4}
@@ -78,7 +79,7 @@ def test_shared_compressed_dequant_lifetime():
             c0_combined_indices=indices,
             c0_combined_lens=lengths,
         )
-        cache.layer_inputs = lambda ratio, core, page: (
+        cache.layer_inputs = lambda ratio, core, page, **_: (
             gathers[ratio].flat_token_ids,
             indices,
             lengths,

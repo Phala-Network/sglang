@@ -106,6 +106,12 @@ If SGLang is already running with HiCache and the Store transport environment co
 
 4. Check the worker logs for `Mooncake store setup successfully` and `data_op_type=device_sdma`. On an idle test instance, warm a long shared prefix with repeated requests and wait for `sglang:backuped_tokens_total` to increase in `/metrics`. Call `POST /flush_cache?timeout=30` to clear the local cache, then send the same prefix to `/generate`. A positive `meta_info.cached_tokens_details.storage` confirms that the request restored tokens from L3.
 
+### CUDA confidential computing
+
+Set `SGLANG_HICACHE_CUDA_HOST_ALLOC=1` before starting SGLang to allocate native CUDA HiCache host tensors with PyTorch. Keep PyTorch's `pinned_use_cuda_host_register` at its default (`False`) so pinned allocations use `cudaHostAlloc`. PyTorch manages their lifetime, including views held by in-flight transfers. This option uses ordinary host RAM. Storage-specific allocators such as `shm` continue to own their buffers.
+
+For a DeepSeek V4 L1/L2 deployment, leave `--hicache-storage-backend` unset. A smaller L2 can use `--hicache-host-memory-mode cache --hicache-ratio 0.25 --hicache-io-backend direct --hicache-mem-layout page_first_direct --hicache-write-policy write_through_selective`. An explicit ratio fixes the requested capacity. At startup, each rank takes a snapshot of its host memory share before any rank starts allocating host pools. V4 paged and state pools charge their mappings against the same share. Leave headroom for rounding in PyTorch's pinned allocator and for other workloads.
+
 ## Key Configurations with Storage Backends Enabled
 
 ### Host Pool Sizing

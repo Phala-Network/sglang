@@ -249,11 +249,16 @@ def build_replay_fb_view(
 
 def _should_record_nolora_graph(model_runner, explicitly_requested=False) -> bool:
     manager = model_runner.lora_manager
-    return explicitly_requested or (
-        manager is not None
-        and manager.lora_backend.skip_inactive_dense_lora
-        and envs.SGLANG_ENABLE_LORA_DUAL_GRAPH.get()
-    )
+    if explicitly_requested:
+        return True
+    if manager is None or not manager.lora_backend.skip_inactive_dense_lora:
+        return False
+    switch = envs.SGLANG_ENABLE_LORA_DUAL_GRAPH
+    if switch.is_set():
+        return switch.get()
+    from sglang.srt.lora.lora_config import is_dsv41_lora_config
+
+    return is_dsv41_lora_config(manager.base_hf_config)
 
 
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
@@ -315,7 +320,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # The env only opts in to the automatic LoRA variant pair; explicit
         # requests (the UNO runner) are honoured regardless.
         self.record_nolora_graph = _should_record_nolora_graph(
-            model_runner, record_nolora_graph
+            model_runner, record_nolora_graph or model_runner.output_adapter is not None
         )
 
         # In-graph metadata prep: shared buffers -> in-graph private data
@@ -508,6 +513,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.lora_manager.init_decode_cuda_graph_batch_info(
                 max_bs_in_cuda_graph=self.max_bs,
                 num_tokens_per_req=self.captured_req_width,
+                nolora_graph=self.record_nolora_graph,
             )
 
         enable_mamba_track = (
@@ -2043,8 +2049,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
     def _resolve_skips_prefilled_inputs(self) -> bool:
-        """The DSpark target verify runner, whose verify batches are pre-planned by
-        prepare_for_verify and then replayed from the same tensors."""
+        """The DSpark target verify runner. Its idle DP batches, and every batch when
+        private Engram staging waits inside the forward, are planned ahead by
+        prepare_for_verify and replayed from the same tensors."""
         return (
             envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
             and not self.model_runner.is_draft_worker
@@ -2106,6 +2113,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._publish_read_done(in_graph=False)
 
             output = self.backend.replay(self._replay_graph_key, forward_batch)
+            if self.model_runner.output_adapter is not None:
+                self.model_runner.output_adapter.record_replay(
+                    forward_batch, self._replay_graph_key.variant_label
+                )
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)

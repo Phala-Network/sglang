@@ -351,10 +351,7 @@ class SchedulerRequestReceiver:
                 ):
                     self.mm_input_validator(req.mm_inputs)
             except Exception:
-                logger.exception(
-                    "Failed to prepare multimodal features for rid=%s",
-                    req.rid,
-                )
+                logger.error("Failed to prepare multimodal features")
                 discard_shm_features(req)
                 failed[index] = 1
 

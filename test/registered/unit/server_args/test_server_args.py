@@ -3426,6 +3426,23 @@ class TestHiCacheArgs(CustomTestCase):
                 )
                 self.assertEqual(resolution_result(args, "hicache_size"), expected_size)
 
+    def test_hicache_min_prefix_requires_local_write_through(self):
+        with envs.SGLANG_HICACHE_MIN_PREFIX_TOKENS.override(20000):
+            for opts in (
+                dict(hicache_write_policy="write_back"),
+                dict(hicache_storage_backend="file"),
+                dict(hicache_host_memory_mode="buffer_only"),
+            ):
+                with (
+                    self.subTest(opts=opts),
+                    self.assertRaisesRegex(
+                        ValueError, "SGLANG_HICACHE_MIN_PREFIX_TOKENS"
+                    ),
+                ):
+                    handle_hicache(
+                        self._make_args(enable_hierarchical_cache=True, **opts)
+                    )
+
     def test_buffer_only_accepts_both_tree_cores(self):
         for backend in ("python", "rust"):
             args = self._make_args(
@@ -6052,6 +6069,46 @@ class TestAccessKeyRedaction(CustomTestCase):
         self.assertIsNone(unset["api_key"])
         self.assertIsNone(unset["admin_api_key"])
         self.assertIsNone(unset["ssl_keyfile_password"])
+
+    def test_optimization_summary_uses_fixed_switches(self):
+        sentinel = "private-configuration-sentinel"
+        args = prepare_server_args(["--model-path", sentinel, "--api-key", sentinel])
+        with (
+            patch.dict(os.environ, {"SGLANG_OPT_UNRELATED": sentinel}),
+            envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.override(True),
+            envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT.override(False),
+        ):
+            values = server_args_module.optimization_switches(args)
+        self.assertTrue(values["SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH"])
+        self.assertFalse(values["SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT"])
+        self.assertNotIn("random_seed", values)
+        self.assertNotIn(sentinel, str(values))
+
+    def test_sampling_seed_is_private(self):
+        from sglang.srt.entrypoints.engine import _server_args_for_logging
+        from sglang.srt.entrypoints.server_utils import build_server_info
+
+        sentinel = 3949281735
+        for argv in (
+            [],
+            [f"--random-seed={sentinel}"],
+            ["--random-see", str(sentinel)],
+        ):
+            args = prepare_server_args(
+                ["--model-path", "/tmp/x", "--device", "cuda", *argv]
+            )
+            with patch.object(
+                serving_hook.secrets, "randbits", return_value=0 if argv else sentinel
+            ):
+                serving_hook.handle_missing_default_values(args)
+            self.assertEqual(resolution_result(args, "random_seed"), sentinel)
+            for surface in (
+                build_server_info(args, {}),
+                _server_args_for_logging(args),
+            ):
+                self.assertNotIn("random_seed", surface)
+                self.assertNotIn(str(sentinel), json.dumps(surface, default=str))
+            self.assertNotIn(str(sentinel), repr(args))
 
     def test_startup_log_and_repr(self):
         from sglang.srt.entrypoints.engine import _server_args_for_logging

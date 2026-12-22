@@ -146,7 +146,7 @@ class SchedulePlanner:
             elif p == SchedulePolicy.DFS_WEIGHT:
                 return DfsWeightRanker(tree_cache)
             elif p == SchedulePolicy.HRRN:
-                return HrrnRanker()
+                return HrrnRanker(priority_sign)
             elif p == SchedulePolicy.SHORTEST_PREFILL_FIRST:
                 return ShortestPrefillFirstRanker(
                     tree_cache, shortest_prefill_aging_factor, priority_sign
@@ -188,7 +188,9 @@ class SchedulePlanner:
             if policy_enum == SchedulePolicy.LPM and bounded_lpm_enabled
             else None
         )
-        self._fcfs_fallback = FcfsRanker()
+        self._fcfs_fallback = FcfsRanker(
+            priority_sign if policy_enum == SchedulePolicy.HRRN else None
+        )
         self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
 

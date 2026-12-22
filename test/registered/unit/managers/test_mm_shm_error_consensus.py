@@ -524,6 +524,25 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
 
 
 class TestShmRequestFailureConsensus(CustomTestCase):
+    def test_multimodal_failure_excludes_rid_and_diagnostic(self):
+        rid = "private-multimodal-rid"
+        sentinel = "private-image-url-sentinel"
+        req = _request(torch.ones(1), rid=rid)
+
+        def reject(inputs):
+            raise ValueError(sentinel)
+
+        with self.assertLogs(
+            "sglang.srt.managers.scheduler_components.request_receiver", "ERROR"
+        ) as logs:
+            _receiver(reject)._finalize_shm_features([req])
+        self.assertIsInstance(req.mm_inputs, MMInputsProcessError)
+        output = "".join(logs.output) + str(req.mm_inputs)
+        self.assertIn("Failed to prepare multimodal features", output)
+        self.assertNotIn(rid, output)
+        self.assertNotIn(sentinel, output)
+        self.assertIsNone(logs.records[0].exc_info)
+
     def test_local_materialization_failure_becomes_request_error(self):
         req = _request(_failed_pointer())
         parallel = SimpleNamespace(attn_dp_enabled=False, tp_size=1)

@@ -5,7 +5,7 @@ import functools
 import logging
 import time
 from array import array
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -229,6 +229,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_lora,
     get_parallel,
     get_platform,
 )
@@ -1086,6 +1087,12 @@ class MqaAttentionBase(nn.Module):
             not in quant_config.quant_description
         ):
             fuse = False
+        if (
+            self.is_dsv41
+            and get_lora().enable_lora
+            and not get_lora().dsv41_lora_can_fuse_wqa_wkv
+        ):
+            fuse = False
         fp8: bool = (
             wo_a_fp8_gemm_enabled(quant_config) if wo_a_fp8 is None else wo_a_fp8
         )
@@ -1394,7 +1401,8 @@ class MqaAttentionBase(nn.Module):
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
-        method = self.wq_b.quant_method
+        # A LoRA wrapper needs the BF16 input and quantizes inside its base layer.
+        method = getattr(self.wq_b, "quant_method", None)
         if (
             _is_cuda
             and self.is_dsv41
@@ -2822,7 +2830,11 @@ class MQALayer(MqaAttentionBase):
                     # Other MXFP8 backends may share mutable GEMM workspace.
                     and (
                         _is_gfx95_supported
-                        or getattr(self.wq_b.quant_method, "mxfp8_dense_backend", None)
+                        or getattr(
+                            getattr(self.wq_b, "quant_method", None),
+                            "mxfp8_dense_backend",
+                            None,
+                        )
                         == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
                     )
                 )
@@ -3047,7 +3059,19 @@ class MQALayer(MqaAttentionBase):
         else:
             attn_q = q_padded if q_padded is not None else q
             save_kv_cache = False
-            if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+            in_graph = (
+                forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
+            )
+            if in_graph and attn_backend.captures_prefill_attention():
+                assert q_rope_freqs is None, "captured attention takes a roped q"
+                o = attn_backend.forward_captured_prefill(
+                    attn_q,
+                    self.attn_mqa,
+                    forward_batch,
+                    compress_ratio=self.compress_ratio,
+                    attn_sink=attn_sink,
+                )
+            elif in_graph:
                 assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
@@ -3126,11 +3150,18 @@ class MQALayer(MqaAttentionBase):
                 self.wo_a.weight_scale_inv.data,
             )
         else:
+            # Grouped wo_a reads the weight directly, bypassing the linear
+            # wrapper. Its adapter needs the inverse-rotated input and BF16 output.
+            wo_a_lora = getattr(self.wo_a, "lora_active", False)
             fuse_mxfp8_quant = (
-                self.use_flashinfer_mxfp8_wo_b and not get_forward().sp_active
+                not wo_a_lora
+                and self.use_flashinfer_mxfp8_wo_b
+                and not get_forward().sp_active
             )
             fuse_rope_wo_a = (
-                self.use_fused_wo_a and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
+                not wo_a_lora
+                and self.use_fused_wo_a
+                and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
             )
 
             fuse_rope_quant = (
@@ -3249,6 +3280,12 @@ class MQALayer(MqaAttentionBase):
                         wo_a = wo_a_weight.view(
                             self.n_local_groups, self.o_lora_rank, -1
                         )
+                        if wo_a_lora:
+                            from sglang.srt.lora.dense import mla_correction
+
+                            correction = mla_correction.prepare_grouped_correction(
+                                self.wo_a, o
+                            )
                         o = _apply_wo_a_bf16_matmul(
                             o,
                             wo_a,
@@ -3261,6 +3298,8 @@ class MQALayer(MqaAttentionBase):
                             emit_fp8=_is_hip
                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
                         )
+                        if wo_a_lora:
+                            mla_correction.apply_correction(correction, o)
                 else:
                     o = _apply_gguf_grouped_wo_a(
                         o,
@@ -3426,6 +3465,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self.ffn_hc: Optional[mhc.HcSubLayer] = None
         self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
         self._hc_attn_bf16_parts = self._hc_ffn_bf16_parts = None
+        self._hc_attn_sm103_packed = self._hc_ffn_sm103_packed = None
         self._init_hyper_connections()
         self.engram = None
         if engram_layout is not None and layer_id in engram_layout.layer_ids:
@@ -3471,6 +3511,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             self.input_layernorm,
             self._hc_attn_tf32_parts,
             self._hc_attn_bf16_parts,
+            self._hc_attn_sm103_packed,
         )
         self.ffn_hc = mhc.HcSubLayer(
             self.hc_cfg,
@@ -3480,6 +3521,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             self.post_attention_layernorm,
             self._hc_ffn_tf32_parts,
             self._hc_ffn_bf16_parts,
+            self._hc_ffn_sm103_packed,
         )
 
     def refresh_mhc_norm_weight_cache(self):
@@ -3496,6 +3538,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         # The original FP32 parameters stay intact for small rows and invariant mode.
         self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
         self._hc_attn_bf16_parts = self._hc_ffn_bf16_parts = None
+        self._hc_attn_sm103_packed = self._hc_ffn_sm103_packed = None
         if (
             self.hc_pre_from_prev_sublayer
             and (
@@ -3539,6 +3582,22 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         self._hc_ffn_bf16_parts = split_bf16_hc_weight(
                             self.hc_ffn_fn.data
                         )
+                        if (
+                            get_platform().device_sm == 103
+                            and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+                        ):
+                            from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
+                                pack_hc_weight_sm103,
+                            )
+
+                            self._hc_attn_sm103_packed = pack_hc_weight_sm103(
+                                self._hc_attn_bf16_parts[0],
+                                self._hc_attn_bf16_parts[1],
+                            )
+                            self._hc_ffn_sm103_packed = pack_hc_weight_sm103(
+                                self._hc_ffn_bf16_parts[0],
+                                self._hc_ffn_bf16_parts[1],
+                            )
         if self.hc_pre_from_prev_sublayer:
             self._init_hyper_connections()
         # The fuse gates and boundaries snapshot load-time facts; weight updates
@@ -4007,6 +4066,7 @@ class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level defaults for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
+    lora_bounded_replay = False
     engram_kv_stream = None
 
     def __init__(
@@ -4175,7 +4235,12 @@ class DeepseekV4Model(nn.Module):
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
         )
-        self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        # The standalone tail graph has no replay buffer for adapter slots.
+        self.lora_bounded_replay = (
+            self.late_layer_start is not None and get_lora().enable_lora
+        )
+        if not self.lora_bounded_replay:
+            self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4242,6 +4307,26 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay tail misses prompt-logprob rows"
             )
 
+    def _engram_lookup_can_hash(self, forward_batch: ForwardBatch) -> bool:
+        """Whether the first Engram break can commit the hash history: private tables
+        read only the shape of the hash ids, and that break sees every token."""
+        if not envs.SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP.get():
+            return False
+        layer_id, engram = next(
+            (i, self.layers[i].engram)
+            for i in range(self.start_layer, self.end_layer)
+            if self.layers[i].engram is not None
+        )
+        can_hash = (
+            engram.embed.records is not None
+            and engram.breaks_graph(forward_batch)
+            and (self.late_layer_start is None or layer_id < self.late_layer_start)
+        )
+        logger.info_once(
+            "Engram hash in the first lookup break of the prefill graph: %s", can_hash
+        )
+        return can_hash
+
     def _hoist_engram_kv(
         self,
         hash_ids: Optional[torch.Tensor],
@@ -4299,9 +4384,13 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        *,
+        lora_scope: Optional[ExitStack] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
+        # The hasher the first Engram break runs, when it has no break of its own.
+        commit_hasher = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
@@ -4329,7 +4418,12 @@ class DeepseekV4Model(nn.Module):
                 forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
             ):
                 hash_ids = self.engram_hasher.new_hash_ids(input_ids)
-                bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
+                if self._engram_lookup_can_hash(forward_batch):
+                    commit_hasher = self.engram_hasher
+                else:
+                    bcg_deepseek_v4_engram_hash_ids(
+                        self.engram_hasher, input_ids, hash_ids
+                    )
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
         tail = None
@@ -4460,6 +4554,16 @@ class DeepseekV4Model(nn.Module):
                         return residual, pre, tail
                 else:
                     saved_full = attn_backend.enter_late_layer_tail(forward_batch)
+                if lora_scope is not None:
+                    # Keep source KV on the full mapping. Graph padding gathers
+                    # row zero but scatters past the current bucket.
+                    padding_mask = None
+                    if tail.scatter_indices is not None:
+                        padding_mask = tail.scatter_indices >= input_ids.shape[0]
+                    backend = attn_backend.model_runner.lora_manager.lora_backend
+                    lora_scope.enter_context(
+                        backend.use_token_rows(tail.rows, padding_mask=padding_mask)
+                    )
                 state = state.take_rows(tail.rows)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4531,7 +4635,9 @@ class DeepseekV4Model(nn.Module):
                         input_ids=input_ids,
                         cp_all_tokens=cp_extend,
                         gate_basis=gate_basis,
+                        commit_hasher=commit_hasher,
                     )
+                    commit_hasher = None
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4849,15 +4955,23 @@ class DeepseekV4Model(nn.Module):
             # layer loop can free it once the first residual replaces it.
             layer_input = [hidden_states]
             del hidden_states
-            hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
-                positions,
-                layer_input.pop(),
-                forward_batch,
-                input_ids,
-                input_ids_global,
-                capture_dspark,
-                dspark_aux_hidden_states,
-            )
+            # Restore the original adapter rows before logits, also on errors.
+            with (
+                ExitStack()
+                if self.lora_bounded_replay
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                else nullcontext()
+            ) as lora_scope:
+                hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
+                    positions,
+                    layer_input.pop(),
+                    forward_batch,
+                    input_ids,
+                    input_ids_global,
+                    capture_dspark,
+                    dspark_aux_hidden_states,
+                    lora_scope=lora_scope,
+                )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
             # disabled here (each layer self-contained), so no trailing hc_post.
@@ -5251,6 +5365,8 @@ class DeepseekV4ForCausalLM(
         """V4 only fuses when explicitly asked to, and then the checkpoint must
         carry exactly one shared expert. Asked once per model role, before the
         model is built."""
+        if get_lora().enable_lora:
+            return "LoRA attaches to the shared expert's gate/up and down projections."
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified
         if quant_config is not None and not quant_config.can_fuse_shared_expert():

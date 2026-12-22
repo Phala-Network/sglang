@@ -328,8 +328,8 @@ class DeepSeekRecipeChatEncodingAdapter:
             model=request.model,
             index=index,
             usage=usage,
-            logprobs=choice_logprobs,
-            reasoning=delta.reasoning,
+            logprobs=(None if request.reasoning_exclude else choice_logprobs),
+            reasoning="" if request.reasoning_exclude else delta.reasoning,
             content=delta.content,
             tool_calls=[
                 ToolCall(

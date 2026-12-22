@@ -1,7 +1,10 @@
 """finalize_symm_workspaces() allocates pending workspaces in registration order."""
 
+import os
 import unittest
 from unittest.mock import patch
+
+import torch
 
 from sglang.srt.distributed.device_communicators import symm_workspace
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -17,6 +20,17 @@ class _PendingWorkspace:
 
     def finalize(self) -> None:
         self.finalized.append(self.label)
+
+
+class TestMulticast(CustomTestCase):
+    def test_confidential_compute_skips_multicast_probe(self):
+        with (
+            patch.dict(os.environ, {"TORCH_SYMM_MEM_DISABLE_MULTICAST": "0"}),
+            patch.object(symm_workspace, "is_confidential_compute", return_value=True),
+            patch.object(torch.cuda, "current_device") as current_device,
+        ):
+            self.assertFalse(symm_workspace._device_has_multicast(torch.device("cuda")))
+            current_device.assert_not_called()
 
 
 class TestFinalizeOrder(CustomTestCase):

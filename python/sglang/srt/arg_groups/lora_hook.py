@@ -139,6 +139,16 @@ def check_lora_server_args(server_args: Any):
                 "Expected a list or a dictionary."
             )
 
+        if cfg.lora_paths and (
+            model_config_of(server_args).hf_config.architectures[0]
+            == "KimiK31ForConditionalGeneration"
+        ):
+            from sglang.srt.lora.kimi_k31 import resolve_adapter
+
+            declare_resolution(
+                server_args, "check_lora_server_args", lora_paths=[resolve_adapter(cfg)]
+            )
+
         # Normalize target modules to a set; keep {"all"} as a sentinel
         # that gets resolved model-awarely in lora_manager.init_lora_shapes().
         if cfg.lora_target_modules:
@@ -197,16 +207,21 @@ def _adapter_paths(lora_paths: Any) -> list[str]:
     return [path for path in paths if path]
 
 
-def _targets_routed_experts(cfg: Any) -> bool:
+def resolve_lora_targets(cfg: Any, base_hf_config=None) -> set[str]:
+    """Use the server target list (including hot loads), or the preload union."""
     if cfg.lora_target_modules:
-        names = get_normalized_target_modules(cfg.lora_target_modules)
-    else:
-        names = set()
-        for path in _adapter_paths(cfg.lora_paths):
-            # The LoRA manager reports an adapter without a target list.
-            names |= get_normalized_target_modules(
-                load_adapter_config(path).get("target_modules") or []
-            )
+        return get_normalized_target_modules(cfg.lora_target_modules, base_hf_config)
+    names = set()
+    for path in _adapter_paths(cfg.lora_paths):
+        # The LoRA manager reports an adapter without a target list.
+        names |= get_normalized_target_modules(
+            load_adapter_config(path).get("target_modules") or [], base_hf_config
+        )
+    return names
+
+
+def _targets_routed_experts(cfg: Any) -> bool:
+    names = resolve_lora_targets(cfg)
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
 
 

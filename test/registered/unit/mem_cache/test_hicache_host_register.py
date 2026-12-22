@@ -8,8 +8,10 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4StateBufferInfo
 from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4PagedHostPool,
+    DeepSeekV4StateHostPool,
 )
 from sglang.srt.mem_cache.pool_host import base
 from sglang.srt.mem_cache.pool_host import common as host_common
@@ -185,6 +187,103 @@ class TestHiCacheHostRegister(unittest.TestCase):
                 slot_page_size=2,
                 layout="page_first",
             )
+
+    def test_cuda_host_alloc_uses_torch_storage_and_plain_ram(self):
+        allocator = host_common.HostTensorAllocator()
+        buffer = torch.empty(8, dtype=torch.uint8)
+        with (
+            envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.override(True),
+            mock.patch.object(torch.version, "cuda", "13.0"),
+            mock.patch.object(torch.cuda, "cudart") as cudart,
+            mock.patch.object(torch, "empty", return_value=buffer) as allocate,
+        ):
+            for pin in (True, False):
+                got = ALLOC_MEMORY_FUNCS["cuda"](
+                    (8,), torch.uint8, "cpu", pin, allocator
+                )
+                self.assertIs(got, buffer)
+                allocate.assert_called_with(
+                    (8,), dtype=torch.uint8, device="cpu", pin_memory=pin
+                )
+                _cuda_host_unregister(got)
+            cudart.assert_not_called()
+            for source in (allocator, type(allocator)):
+                self.assertFalse(
+                    base._hugetlb_supported(source, torch.device("cuda:1"))
+                )
+
+    @unittest.skipUnless(
+        torch.version.cuda and torch.cuda.is_available(), "requires CUDA"
+    )
+    def test_v4_cuda_host_alloc_views_survive_pool_destroy(self):
+        from cuda.bindings import runtime
+
+        def cuda_memory_type(tensor):
+            status, attrs = runtime.cudaPointerGetAttributes(
+                tensor.untyped_storage().data_ptr()
+            )
+            self.assertEqual(status, runtime.cudaError_t.cudaSuccess)
+            return attrs.type
+
+        pages = torch.arange(16, dtype=torch.uint8, device="cuda").reshape(2, 8)
+        control = torch.empty(
+            pages.shape, dtype=pages.dtype, device="cpu", pin_memory=True
+        )
+        expected_type = cuda_memory_type(control)
+        # On confidential B300 GPUs, CUDA classifies PyTorch's requested
+        # pinned host storage as Managed. On conventional CUDA it is Host.
+        self.assertIn(
+            expected_type,
+            (
+                runtime.cudaMemoryType.cudaMemoryTypeHost,
+                runtime.cudaMemoryType.cudaMemoryTypeManaged,
+            ),
+        )
+        state = DSV4StateBufferInfo(pages=pages, ring_size=1, dtype=pages.dtype)
+        with (
+            envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.override(True),
+            base.host_memory_budget_scope(32),
+        ):
+            pools = (
+                DeepSeekV4PagedHostPool("swa", [pages], 8, 2, 1, "page_first_direct"),
+                DeepSeekV4StateHostPool("state", [state], 2, 1, "page_first_direct"),
+            )
+            for pool in pools:
+                with self.subTest(pool=pool.pool_name):
+                    view = pool.kv_buffer.view_as(pages)
+                    view.copy_(pages, non_blocking=True)
+                    pool.destroy()
+                    self.assertEqual(cuda_memory_type(view), expected_type)
+                    self.assertTrue(
+                        torch.equal(view.to(pages.device, non_blocking=True), pages)
+                    )
+
+    def test_cuda_host_alloc_preserves_registration_and_storage_allocators(self):
+        for enabled, cuda_version, allocator_type in (
+            (False, "13.0", host_common.HostTensorAllocator),
+            (True, None, host_common.HostTensorAllocator),  # ROCm's "cuda" key
+            (True, "13.0", host_common.ShmHostTensorAllocator),
+        ):
+            with self.subTest(
+                enabled=enabled, cuda=cuda_version, allocator=allocator_type
+            ):
+                allocator = allocator_type()
+                with (
+                    envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.override(enabled),
+                    mock.patch.object(torch.version, "cuda", cuda_version),
+                    mock.patch.object(
+                        host_common, "alloc_with_host_register"
+                    ) as register,
+                ):
+                    ALLOC_MEMORY_FUNCS["cuda"](
+                        (8,), torch.uint8, "cpu", True, allocator, 4
+                    )
+                    register.assert_called_once_with(
+                        (8,), torch.uint8, "cpu", True, allocator, 4
+                    )
+                    self.assertTrue(
+                        host_common.device_uses_allocator("cuda:0", allocator)
+                    )
 
     def test_unregister_releases_every_registered_chunk_once(self):
         gib = 1024**3

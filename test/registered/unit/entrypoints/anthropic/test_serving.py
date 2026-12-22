@@ -227,6 +227,67 @@ class TestAnthropicServing(unittest.TestCase):
                     )
                     self.assertEqual(converted.cache_salt, expected)
 
+    def test_warning_logs_exclude_tool_and_stream_content(self):
+        sentinel = "private-anthropic-sentinel"
+        delta = {"tool_calls": [{"index": 0, "function": {"arguments": sentinel}}]}
+        response = ChatCompletionResponse.model_validate(
+            {
+                "id": "chatcmpl-test",
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call-test",
+                                    "type": "function",
+                                    "function": {
+                                        "name": sentinel,
+                                        "arguments": sentinel,
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+        )
+        with self.assertLogs(
+            "sglang.srt.entrypoints.anthropic.serving", "WARNING"
+        ) as logs:
+            self._serving()._convert_response(response)
+            for line in (
+                _chunk([_choice(delta)]),
+                f"data: {sentinel}\n\n",
+                "data: "
+                + json.dumps({"error": {"message": sentinel, "type": "api_error"}})
+                + "\n\n",
+            ):
+                events = asyncio.run(
+                    _collect_anthropic_events(
+                        self._serving([line]), self._anthropic_request()
+                    )
+                )
+                self.assertNotIn(sentinel, json.dumps(events))
+        output = "\n".join(logs.output)
+        for warning in (
+            "Invalid JSON tool",
+            "Dropping tool_call",
+            "Failed to parse",
+            "Forwarding upstream",
+        ):
+            self.assertIn(warning, output)
+        self.assertNotIn(sentinel, output)
+
     def test_stream_closes_tool_block_before_text_delta(self):
         serving = self._serving(
             [
@@ -863,6 +924,16 @@ class TestAnthropicServing(unittest.TestCase):
                     self._anthropic_request(thinking=thinking, stream=False)
                 self.assertIn(field, str(ctx.exception))
 
+    def test_omitted_display_excludes_reasoning_without_disabling_generation(self):
+        for stream in (False, True):
+            serving = self._serving()
+            request = self._anthropic_request(
+                thinking={"type": "adaptive", "display": "omitted"}, stream=stream
+            )
+            chat = serving._convert_to_chat_completion_request(request)
+            self.assertTrue(chat.reasoning_exclude)
+            self.assertEqual(serving.openai_serving_chat.apply_reasoning_calls, [True])
+
     def test_request_claude_code_display_updates_is_accepted(self):
         """Claude Code's opening request (beta ``display="updates"`` with
         ``output_config`` and ``context_management``) must not 400."""
@@ -1195,7 +1266,7 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(message_delta["delta"]["stop_reason"], "max_tokens")
 
     def test_stream_upstream_error_envelope_is_forwarded(self):
-        """OpenAI handler streaming-error JSON must surface real type/message."""
+        """Map the upstream status and discard diagnostic text."""
         upstream_error = {
             "error": {
                 "object": "error",
@@ -1215,7 +1286,8 @@ class TestAnthropicServing(unittest.TestCase):
         )
         err = next(e for e in events if e["type"] == "error")
         self.assertEqual(err["error"]["type"], "invalid_request_error")
-        self.assertEqual(err["error"]["message"], "context length exceeded")
+        self.assertEqual(err["error"]["message"], "Stream processing error")
+        self.assertNotIn("context length exceeded", json.dumps(events))
         # message_stop must still close the stream
         self.assertEqual(events[-1]["type"], "message_stop")
 
@@ -1250,7 +1322,7 @@ class TestAnthropicServing(unittest.TestCase):
                 self, adapted_request, processed_request, raw_request
             ):
                 async def _gen():
-                    raise ValueError("tokenization failed")
+                    raise ValueError("private-tokenization-sentinel")
                     yield  # pragma: no cover
 
                 return _gen()
@@ -1264,7 +1336,8 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertIn("error", types)
         err = next(e for e in events if e["type"] == "error")
         self.assertEqual(err["error"]["type"], "invalid_request_error")
-        self.assertIn("tokenization failed", err["error"]["message"])
+        self.assertEqual(err["error"]["message"], "Invalid request")
+        self.assertNotIn("private-tokenization-sentinel", json.dumps(events))
         self.assertEqual(types[-1], "message_stop")
 
     def test_server_tool_only_with_tool_choice_any_raises_400(self):

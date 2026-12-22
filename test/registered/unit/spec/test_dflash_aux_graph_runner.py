@@ -1,11 +1,13 @@
 import contextlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.speculative import dflash_worker_v2 as dw
 from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -160,6 +162,33 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
                 worker = self._worker(decode_bs=decode_bs, max_running_requests=running)
                 self.assertEqual(self._init(worker), [expected])
                 self.assertEqual(worker._aux_graph_runner.capture_bs, expected)
+
+    def test_disable_aux_graph_keeps_draft_decode_capture(self):
+        worker = self._worker(decode_bs=[1, 2], max_running_requests=2)
+        worker.lilicorr = None
+        worker._draft_worker = Mock()
+        worker._megakernel_dflash_runtime = None
+        worker._tp_sync = Mock()
+        worker._tp_sync.available_memory_gb.return_value = 16
+        worker.gpu_id = 0
+        with (
+            envs.SGLANG_DISABLE_DFLASH_AUX_GRAPH.override(True),
+            patch.object(dw, "is_cuda", return_value=True),
+            patch.object(dw, "get_exec") as config,
+            patch.object(dw, "get_parallel") as parallel,
+            patch.object(dw, "draft_pp_context", contextlib.nullcontext),
+            patch.object(
+                dw, "draft_tp_context", lambda layout: contextlib.nullcontext()
+            ),
+            patch.object(worker, "_maybe_build_draft_sampler", return_value=None),
+        ):
+            config.return_value.graph.cuda_graph_config.decode.backend = Backend.FULL
+            parallel.return_value.attn_dp_enabled = False
+            worker.init_cuda_graphs()
+        self.assertIsNone(worker._aux_graph_runner)
+        worker._draft_worker.init_cuda_graphs.assert_called_once_with(
+            capture_decode_cuda_graph=True
+        )
 
     def test_no_runner_without_decode_graphs(self):
         worker = self._worker(decode_bs=[], max_running_requests=8)

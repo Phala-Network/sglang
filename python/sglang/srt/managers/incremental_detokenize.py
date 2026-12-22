@@ -184,7 +184,7 @@ class DetokenizeState(msgspec.Struct):
         if num_received + num_new != completion_tokens:
             # Outside CI an alarm only: the row is still decoded and routed.
             msg = (
-                f"Output ids of {rid=} do not continue the "
+                "Output ids do not continue the "
                 f"{num_received} received: {num_new} new for "
                 f"{completion_tokens} in all."
             )

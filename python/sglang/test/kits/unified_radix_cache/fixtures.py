@@ -122,8 +122,12 @@ def build_fixture(
     tree_core_backend: Optional[str] = None,
     kv_event_lora_names: Optional[KvEventLoraNames] = None,
     enable_media_prefix: bool = False,
+    use_inspector: bool = True,
 ):
     """Create (tree, allocator, req_to_token_pool) from a CacheConfig.
+
+    Tests using only the public cache API can use the production bindings with
+    use_inspector=False. The Rust inspection extension needs a build toolchain.
 
     ``tree_page_size`` stands in for DCP but only reaches values derived from the
     tree page; the allocator keeps ``cfg.page_size``, so do not read insert or
@@ -296,12 +300,16 @@ def build_fixture(
         envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override(requested_backend),
         mock.patch.dict(
             _TREE_CORE_REGISTRY,
-            {"python": python_inspector_factory, "rust": rust_inspector_factory},
+            {"python": python_inspector_factory, "rust": rust_inspector_factory}
+            if use_inspector
+            else {},
         ),
     ):
         cache = UnifiedRadixCache(params=cache_init_params)
     assert cache._tree_core_backend == selected_backend
-    assert isinstance(cache.tree_core, UnifiedTreeCoreInspectionInterface), (
+    assert not use_inspector or isinstance(
+        cache.tree_core, UnifiedTreeCoreInspectionInterface
+    ), (
         "The shared unified radix-cache unit suite requires a TreeCore backend "
         "that implements UnifiedTreeCoreInspectionInterface"
     )

@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import random
 import threading
 import unittest
 import unittest.mock
@@ -534,6 +535,46 @@ class TestLazyHostPoolRelease(CustomTestCase):
         self.assertTrue(torch.equal(pool.alloc(4), torch.tensor([0, 1, 2, 3])))
         self.assertEqual(pool.num_release_slots, 0)
         self.assertEqual(pool.release_slots, [])
+
+    def test_reallocated_prefixes_form_one_run(self):
+        """Out-of-order frees fragmented restores even with all pages available."""
+        mla = MLATokenToKVPoolHost(
+            MLAHostAllocation(
+                dtype=torch.bfloat16,
+                kv_lora_rank=4,
+                qk_rope_head_dim=2,
+                kv_cache_dim=6,
+                size_per_token=12,
+            ),
+            device_capacity_tokens=8,
+            start_layer=0,
+            end_layer=1,
+            target_layer_num=1,
+            host_to_device_ratio=0,
+            host_size=0,
+            page_size=2,
+            layout="page_first",
+            pin_memory=False,
+            host_token_capacity=8,
+        )
+        for pool in (
+            mla,
+            self._make_logical_pool(),
+            self._make_mamba_pool(),
+            self._make_deepseek_v4_pool(),
+        ):
+            with self.subTest(pool=type(pool).__name__):
+                slots = pool.alloc(8)
+                prefixes = list(slots.split(2))
+                random.Random(42).shuffle(prefixes)
+                for prefix in prefixes:
+                    pool.free(prefix)
+                reused = pool.alloc(8)
+                self.assertTrue(torch.equal(reused, torch.arange(8)), reused)
+
+                # A single release can also contain out-of-order pages.
+                pool.free(torch.cat([reused[4:], reused[:4]]))
+                self.assertTrue(torch.equal(pool.alloc(8), torch.arange(8)))
 
     def test_mamba_pool_lazy_release(self):
         self._assert_lazy_release(self._make_mamba_pool())

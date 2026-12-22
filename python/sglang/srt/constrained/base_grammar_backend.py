@@ -183,7 +183,7 @@ class InvalidGrammarObject(BaseGrammarObject):
         self.error_message = error_message
 
     def __repr__(self):
-        return f"InvalidGrammarObject(error_message={self.error_message!r})"
+        return "InvalidGrammarObject()"
 
     def memory_size_bytes(self) -> int:
         # The scheduler caches failed compilations too, so a stream of distinct
@@ -224,7 +224,7 @@ class BaseGrammarBackend:
         self.cache_size_bytes = 0
 
     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
-        logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
+        logger.warning("Skip unsupported grammar")
         return InvalidGrammarObject()
 
     @property

@@ -744,6 +744,7 @@ def _declared_default(name: str):
 # display, log or dump of the configuration carries them.
 SERVER_ARGS_SECRET_FIELD_NAMES = frozenset(
     {
+        "random_seed",
         "api_key",
         "admin_api_key",
         "ssl_keyfile_password",
@@ -754,9 +755,71 @@ SERVER_ARGS_SECRET_FIELD_NAMES = frozenset(
 _REDACTED = "<redacted>"
 
 
+def optimization_switches(server_args: ServerArgs) -> dict[str, Any]:
+    """Only these settings may appear in the per-rank startup summary."""
+    cfg = resolving_view(server_args)
+    switches = (
+        envs.SGLANG_DISABLE_DFLASH2_FUSED_SELECT,
+        envs.SGLANG_DISABLE_DFLASH_AUX_GRAPH,
+        envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND,
+        envs.SGLANG_DSPARK_ENABLE_ASYNC_D2H,
+        envs.SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT,
+        envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING,
+        envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16,
+        envs.SGLANG_ENABLE_LORA_DUAL_GRAPH,
+        envs.SGLANG_ENABLE_MLP_SYNC_METADATA_FILL,
+        envs.SGLANG_ENABLE_RANK_CONSENSUS_CHECKER,
+        envs.SGLANG_ENABLE_SM103_MHC_MIX,
+        envs.SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER,
+        envs.SGLANG_ENGRAM_DROP_PAGE_CACHE,
+        envs.SGLANG_ENGRAM_PREFAULT_THREADS,
+        envs.SGLANG_HICACHE_CUDA_HOST_ALLOC,
+        envs.SGLANG_HICACHE_MIN_PREFIX_TOKENS,
+        envs.SGLANG_K3_AR_FUSION,
+        envs.SGLANG_LOG_PREFILL_GRAPH_TIMING,
+        envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH,
+        envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION,
+        envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD,
+        envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD,
+        envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE,
+        envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS,
+        envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH,
+        envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS,
+        envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS,
+        envs.SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES,
+        envs.SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD,
+        envs.SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP,
+        envs.SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING,
+        envs.SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING,
+        envs.SGLANG_OPT_H2D_INTS_BY_KERNEL,
+        envs.SGLANG_OPT_PREFILL_IDS_SIDE_STREAM,
+        envs.SGLANG_OPT_SCHEDULER_SHM_SYNC,
+        envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST,
+        envs.SGLANG_RAGGED_VERIFY_MODE,
+    )
+    values = {switch.name: switch.get() for switch in switches}
+    values.update(
+        lora_backend=cfg.lora_backend,
+        boundary_reduction=cfg.boundary_reduction,
+        speculative_boundary_reduction=cfg.speculative_boundary_reduction,
+        enable_decoder_swa_bounded_replay=cfg.enable_decoder_swa_bounded_replay,
+        schedule_policy=cfg.schedule_policy,
+        dsa_prefill_backend=cfg.dsa_prefill_backend,
+        dsa_decode_backend=cfg.dsa_decode_backend,
+        enable_hierarchical_cache=cfg.enable_hierarchical_cache,
+        hicache_mem_layout=cfg.hicache_mem_layout,
+        hicache_io_backend=cfg.hicache_io_backend,
+        engram_placement=getattr(cfg.engram_config, "placement", None),
+    )
+    if cfg.cuda_graph_config is not None:
+        values["cuda_graph_backend_prefill"] = cfg.cuda_graph_config.prefill.backend
+        values["cuda_graph_max_bs_prefill"] = cfg.cuda_graph_config.prefill.max_bs
+    return values
+
+
 def redact_server_args_secrets(values: dict[str, Any]) -> dict[str, Any]:
-    """A copy of a server-args mapping with the credentials and the watermark
-    secrets replaced. An unset credential stays None, so readers can still
+    """Omit the shared sampling seed and replace credentials and watermark
+    secrets. An unset credential stays None, so readers can still
     tell whether one is configured."""
     return redact_watermark_secrets(
         {
@@ -766,6 +829,7 @@ def redact_server_args_secrets(values: dict[str, Any]) -> dict[str, Any]:
                 else value
             )
             for name, value in values.items()
+            if name != "random_seed"
         }
     )
 

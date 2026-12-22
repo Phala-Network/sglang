@@ -3256,7 +3256,8 @@ class ServingChatTestCase(CustomTestCase):
                 error_chunk_data = json.loads(c[len("data: ") :])
                 break
         self.assertIsNotNone(error_chunk_data, "Error chunk not found in stream")
-        self.assertEqual(error_chunk_data["error"]["message"], err_msg)
+        self.assertEqual(error_chunk_data["error"]["message"], "Generation aborted.")
+        self.assertNotIn(err_msg, "".join(chunks))
         self.assertEqual(error_chunk_data["error"]["code"], err_code.value)
 
         # Ensure the stream stops after the abort error
@@ -5368,6 +5369,118 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         self.assertEqual(end[0]["choices"][0]["finish_reason"], "server_interrupted")
         self.assertIsInstance(end[0]["choices"][0]["usage"], dict)
 
+    def test_validation_and_unmatched_metrics_exclude_request_data(self):
+        from fastapi import FastAPI
+        from fastapi.exceptions import RequestValidationError
+        from fastapi.testclient import TestClient
+
+        from sglang.srt.entrypoints.http_server import validation_exception_handler
+        from sglang.srt.observability import http_request_metrics as metrics
+
+        app = FastAPI()
+        app.state.openai_serving_chat = self.chat
+        app.add_exception_handler(RequestValidationError, validation_exception_handler)
+        metrics.add_http_request_metrics_middleware(app)
+        sentinel = "private-path-and-prompt-sentinel"
+
+        async def invalid():
+            raise RequestValidationError(
+                [
+                    {
+                        "loc": ("body", "messages", sentinel),
+                        "type": "value_error",
+                        "input": sentinel,
+                        "msg": sentinel,
+                        "ctx": {"error": sentinel},
+                    }
+                ]
+            )
+
+        paths = (
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/systemone",
+            "/generate",
+        )
+        for path in paths:
+            app.add_api_route(path, invalid, methods=["POST"])
+        with (
+            patch.object(metrics, "_http_request_metrics") as counters,
+            TestClient(app) as client,
+        ):
+            self.assertEqual(client.get("/" + sentinel).status_code, 404)
+            counters.requests_total.labels.assert_called_once_with(
+                endpoint="unmatched", method="GET"
+            )
+            for path in paths:
+                response = client.post(path, json={"messages": sentinel})
+                self.assertEqual(
+                    response.status_code, 422 if path == "/v1/systemone" else 400
+                )
+                self.assertNotIn(sentinel, response.text)
+            self.assertNotIn(sentinel, repr(counters.mock_calls))
+
+    def test_openai_sse_redacts_failure(self):
+        from sglang.srt.function_call.core_types import ToolCallParseError
+
+        _use_chat_encoding(self.chat, None)
+        sentinel = "private-openai-stream-sentinel"
+        safe = "Malformed Qwen4 tool call: missing function name"
+        for failure, code, kind, message in (
+            (ValueError(sentinel), 400, "BadRequestError", "Invalid request"),
+            (
+                ToolCallParseError(safe, error_type="malformed_tool_call"),
+                500,
+                "malformed_tool_call",
+                safe,
+            ),
+        ):
+            self._engine([self._event(text="partial"), failure])
+
+            async def run():
+                return [
+                    chunk
+                    async for chunk in self.chat._generate_chat_stream(
+                        Mock(), self._req(), self.fastapi_request
+                    )
+                ]
+
+            chunks = get_or_create_event_loop().run_until_complete(run())
+            self.assertNotIn(sentinel, "".join(chunks))
+            self.assertEqual(chunks[-1], "data: [DONE]\n\n")
+            error = self._frames(chunks)[-1]["error"]
+            self.assertEqual(
+                (error["code"], error["type"], error["message"]), (code, kind, message)
+            )
+
+    def test_native_tool_debug_excludes_output(self):
+        self.chat.tool_call_parser = "qwen3_coder"
+        tools = [Tool(type="function", function={"name": "lookup"})]
+        sentinel = "private-native-tool-sentinel"
+        for text, choice, diagnostic in (
+            ("<tool_call>" + sentinel, "auto", "Unparsed tool call output"),
+            (sentinel, "required", "Unparsed required tool call output"),
+        ):
+            with self.assertLogs(
+                "sglang.srt.entrypoints.openai.serving_chat", "DEBUG"
+            ) as logs:
+                self.chat._process_tool_calls(text, tools, {"type": "length"}, choice)
+            output = "\n".join(logs.output)
+            self.assertIn(diagnostic, output)
+            self.assertNotIn(sentinel, output)
+
+    def test_tool_debug_excludes_output(self):
+        sentinel = "private-tool-args-sentinel"
+        self.chat.tool_call_parser = None
+        with self.assertLogs(
+            "sglang.srt.entrypoints.openai.serving_chat", "DEBUG"
+        ) as logs:
+            self.chat._process_tool_calls(sentinel, [], {"type": "stop"}, "required")
+        output = "\n".join(logs.output)
+        self.assertIn("Unparsed required tool call output", output)
+        self.assertNotIn(sentinel, output)
+
     def test_mid_stream_failure_ends_every_open_choice(self):
         abort = self._event(
             index=0,
@@ -5378,7 +5491,8 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                 "message": "oom",
             },
         )
-        for name, failure in (("abort", abort), ("exception", RuntimeError("died"))):
+        sentinel = "private-stream-failure-sentinel"
+        for name, failure in (("abort", abort), ("exception", RuntimeError(sentinel))):
             with self.subTest(failure=name):
                 req = self._req(n=2)
                 self._engine(
@@ -5398,9 +5512,17 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                         )
                     ]
 
-                frames = self._frames(
-                    get_or_create_event_loop().run_until_complete(_run())
-                )
+                if name == "exception":
+                    with self.assertLogs(
+                        "sglang.srt.entrypoints.openai.serving_chat", level="WARNING"
+                    ) as logs:
+                        chunks = get_or_create_event_loop().run_until_complete(_run())
+                    self.assertIn("RuntimeError", "\n".join(logs.output))
+                    self.assertNotIn(sentinel, "\n".join(logs.output))
+                    self.assertTrue(all(r.exc_info is None for r in logs.records))
+                else:
+                    chunks = get_or_create_event_loop().run_until_complete(_run())
+                frames = self._frames(chunks)
                 ends = {
                     f["choices"][0]["index"]: f["choices"][0]["finish_reason"]
                     for f in frames
@@ -5605,6 +5727,34 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         self.assertEqual(len(increments), 2)
         self.assertEqual(increments[0]["internal_content"], [{"token_ids": [0]}])
         self.assertEqual(increments[1]["internal_content"], [{"token_ids": [3]}])
+
+    def test_excluded_reasoning_hides_overlapping_internal_ids(self):
+        """A visible prefix of a private token must never identify that token."""
+        self.chat.reasoning_parser = "kimi_k3"
+        self.template_manager.force_reasoning = True
+        pieces = [
+            "Answer-private-c381",
+            "<|close|>think<|sep|>",
+            "<|open|>response<|sep|>",
+            "A",
+        ]
+        self.tm.tokenizer.model.decode_single_token_bytes.side_effect = lambda i: (
+            pieces[i].encode()
+        )
+        event = self._event(
+            text="".join(pieces), finish={"type": "stop"}, completion_tokens=4
+        )
+        event["output_ids"] = list(range(4))
+        req = self._req(
+            stream_options={"include_internal_content": True},
+            reasoning={"exclude": True},
+        )
+        frames = self._frames(self._stream([event], req))
+        choices = [choice for frame in frames for choice in frame["choices"]]
+        self.assertEqual("".join(c["delta"].get("content") or "" for c in choices), "A")
+        self.assertNotIn(pieces[0], json.dumps(frames))
+        for choice in choices:
+            self.assertIsNone(choice.get("internal_content"))
 
     def test_reclassified_reasoning_keeps_original_token_ids(self):
         self.chat.reasoning_parser = "kimi_k3"

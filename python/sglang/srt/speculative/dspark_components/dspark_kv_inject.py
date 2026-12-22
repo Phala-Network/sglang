@@ -1,4 +1,4 @@
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 
@@ -18,6 +18,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.utils import is_pin_memory_available
+from sglang.srt.utils.device import async_h2d, ints_by_kernel
 
 
 class PrefillPlacement(NamedTuple):
@@ -31,12 +32,14 @@ class PrefillPlacement(NamedTuple):
     mrope_positions: Optional[torch.Tensor] = (
         None  # rotary axes, separate from cache ids
     )
+    # Per newly placed request, not per token: (batch rows, first valid SWA position).
+    swa_valid_from: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
     def select(self, token_indices: torch.Tensor) -> "PrefillPlacement":
         return PrefillPlacement(
             *(
-                None
-                if tensor is None
+                tensor
+                if tensor is None or name == "swa_valid_from"
                 else tensor[..., token_indices]
                 if name == "mrope_positions"
                 else tensor[token_indices]
@@ -89,12 +92,18 @@ class TargetHiddenKvInjector:
 
         device = self.model_runner.device
         pin_memory = is_pin_memory_available(device)
-        ctx_lens = torch.tensor(
-            batch.extend_lens, dtype=torch.int32, pin_memory=pin_memory
-        ).to(device, non_blocking=True)
-        draft_seq_lens = torch.tensor(
-            batch.prefix_lens, dtype=torch.int32, pin_memory=pin_memory
-        ).to(device, non_blocking=True)
+        lens = ints_by_kernel(
+            [*batch.extend_lens, *batch.prefix_lens], dtype=torch.int32, device=device
+        )
+        if lens is not None:
+            ctx_lens, draft_seq_lens = lens.view(2, -1)
+        else:
+            ctx_lens = torch.tensor(
+                batch.extend_lens, dtype=torch.int32, pin_memory=pin_memory
+            ).to(device, non_blocking=True)
+            draft_seq_lens = torch.tensor(
+                batch.prefix_lens, dtype=torch.int32, pin_memory=pin_memory
+            ).to(device, non_blocking=True)
         positions, _ = compute_position(
             self.model_runner.prefill_attention_backend_str,
             draft_seq_lens,
@@ -147,17 +156,50 @@ class TargetHiddenKvInjector:
                 host = host.pin_memory()
             mrope_positions = host.to(device, non_blocking=pin_memory)
         return PrefillPlacement(
-            cache_loc, positions, state_slot, final_pos, swa_loc, mrope_positions
+            cache_loc,
+            positions,
+            state_slot,
+            final_pos,
+            swa_loc,
+            mrope_positions,
+            self._swa_valid_from(batch, device=device),
+        )
+
+    def _swa_valid_from(
+        self, batch: ScheduleBatch, *, device: torch.device
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """A newly placed request's ring holds nothing below its cached prefix."""
+        pool = self.draft_model_runner.token_to_kv_pool
+        if (
+            getattr(pool, "swa_valid_from", None) is None
+            or batch.encoder_swa_reset is None
+        ):
+            return None
+        placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
+        if not placed:
+            return None
+        # A pageable copy (Confidential Computing) waits for all queued work,
+        # so copy here and not after the target forward.
+        prefix_lens = [batch.prefix_lens[i] for i in placed]
+        return (
+            async_h2d(placed, dtype=torch.int64, device=device),
+            async_h2d(prefix_lens, dtype=torch.int64, device=device),
         )
 
     def inject_prefill(
         self,
         placement: PrefillPlacement,
         *,
+        req_pool_indices: torch.Tensor,
         target_hidden: torch.Tensor,
         token_indices: Optional[torch.Tensor],
         target_hidden_is_projected: bool,
     ) -> None:
+        if placement.swa_valid_from is not None:
+            placed_rows, valid_from = placement.swa_valid_from
+            self.draft_model_runner.token_to_kv_pool.set_swa_valid_from(
+                req_pool_indices.index_select(0, placed_rows), valid_from
+            )
         if token_indices is not None:
             placement = placement.select(token_indices)
         self._inject(

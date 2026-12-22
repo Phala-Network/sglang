@@ -17,6 +17,7 @@ import mmap
 import os
 import re
 import time
+from concurrent.futures import Future
 from typing import Optional, Protocol, Tuple
 
 import msgspec
@@ -27,6 +28,7 @@ from torch import nn
 from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
 from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
 from sglang.kernels.ops.embeddings.engram_gather import (
+    engram_dequant_private,
     engram_gather,
     engram_rows_to_token_major,
     unpack_mxfp4_rows,
@@ -56,6 +58,7 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
 from sglang.srt.distributed.parallel_state import inplace_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+from sglang.srt.layers import engram_startup
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
     dp_gather_replicate,
@@ -366,8 +369,13 @@ class EngramHasher(nn.Module):
         )
 
     def forward(
-        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        input_ids: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        commit: bool = True,
     ) -> torch.Tensor:
+        """Use commit=False to peek at a batch's rows before the forward updates history."""
         assert self.history is not None, "EngramHasher.init_history was not called"
         n = self.max_ngram_size
         num_tokens = input_ids.shape[0]
@@ -376,7 +384,8 @@ class EngramHasher(nn.Module):
             # A DP-attention idle batch carries pad rows; nothing reads its hashes.
             return self.new_hash_ids(input_ids).zero_()
         if (
-            mode.is_extend()
+            commit
+            and mode.is_extend()
             and not mode.is_target_verify()
             and envs.SGLANG_OPT_ENGRAM_EXTEND_HASH.get()
             and _cuda_kernels(input_ids)
@@ -450,8 +459,10 @@ class EngramHasher(nn.Module):
             commit_rows = torch.where(lens > 0, req_slots, self.pad_row)
             commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
 
+        if not commit:
+            commit_rows = None
         if _cuda_kernels(input_ids):
-            if kmode == MODE_DECODE:
+            if kmode == MODE_DECODE and commit:
                 # out_cache_loc 0 marks the CUDA-graph padded rows that must not commit.
                 assert forward_batch.out_cache_loc is not None
                 return engram_hash_ids_and_commit(
@@ -727,15 +738,20 @@ def _unmap_pages(t: torch.Tensor) -> None:
         )
 
 
-_page_cache_dropped = False
+_drop_cache: Optional[bool] = None
+
+
+def _checkpoint_path() -> str:
+    try:
+        return get_model().model_path
+    except (ValueError, AttributeError):
+        return ""
 
 
 def drop_checkpoint_page_cache() -> tuple[int, int]:
     """posix_fadvise(DONTNEED) on the checkpoint files; returns (files, bytes)."""
-    try:
-        model_path = get_model().model_path
-    except (ValueError, AttributeError):
-        # No published runtime context (unit tests, offline tools): nothing to drop.
+    model_path = _checkpoint_path()
+    if not model_path:
         return 0, 0
     files, nbytes = 0, 0
     for f in sorted(glob.glob(os.path.join(model_path, "*.safetensors"))):
@@ -752,17 +768,21 @@ def drop_checkpoint_page_cache() -> tuple[int, int]:
     return files, nbytes
 
 
-def _drop_page_cache_once(reason: str) -> None:
-    global _page_cache_dropped
-    if _page_cache_dropped:
+def _prepare_page_cache_once(table_bytes: Optional[int] = None) -> None:
+    global _drop_cache
+    if _drop_cache is not None:
         return
-    _page_cache_dropped = True
-    files, nbytes = drop_checkpoint_page_cache()
+    _drop_cache = table_bytes is None or engram_startup.should_drop_cache(
+        envs.SGLANG_ENGRAM_DROP_PAGE_CACHE.get(), _checkpoint_path(), table_bytes
+    )
+    if not _drop_cache:
+        return
+    with engram_startup.load_stage("engram_drop_cache"):
+        files, nbytes = drop_checkpoint_page_cache()
     logger.info(
-        "engram host table: dropped the page cache of %d checkpoint files (%.0f GiB) %s",
+        "engram host table: dropped the page cache of %d checkpoint files (%.0f GiB)",
         files,
         nbytes / 2**30,
-        reason,
     )
 
 
@@ -829,7 +849,9 @@ class _HostTable:
     pin are never released because the table is read by every forward.
     """
 
-    def __init__(self, replication: str, nbytes: int, name: str, group):
+    def __init__(
+        self, replication: str, nbytes: int, name: str, group, *, register: bool = True
+    ):
         self.replication = replication
         self.nbytes = nbytes
         self.group = group
@@ -855,14 +877,18 @@ class _HostTable:
         self.mm.madvise(mmap.MADV_HUGEPAGE)
         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
         if not per_node:
-            # Cached checkpoint pages, left by a previous server or by the loader,
-            # make the 512 MiB huge-page faults fall back, so empty them first.
-            _drop_page_cache_once("before pre-faulting the per-rank shard")
-            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+            _prepare_page_cache_once()
+            if group is None:  # cpu_private passes no registration group.
+                engram_startup.prefault(self.mm)
+            else:
+                np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         if per_node:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
+        if not register:
+            self.device_ptr = None
+            return
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
@@ -918,7 +944,8 @@ class _HostTable:
         if not per_node and huge_kb < mapped_kb * 0.98:
             # The loader's own reads refilled the page cache; empty it again so the
             # collapse can find contiguous memory.
-            drop_checkpoint_page_cache()
+            if _drop_cache:
+                drop_checkpoint_page_cache()
             self._collapse()
             mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
         pct = 100.0 * huge_kb / mapped_kb if mapped_kb else 0.0
@@ -1421,7 +1448,14 @@ class EngramEmbedding(nn.Module):
         # Engram.forward reads it before every lookup; the offload route never
         # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
+        self.records: Optional[torch.Tensor] = None
+        self.private_static: Optional[torch.Tensor] = None
+        self.private_records: Optional[torch.Tensor] = None
         config = resolve_engram_config(len(column_bounds) - 1)
+        if config.placement == EngramPlacement.CPU_PRIVATE:
+            record_bytes = self.row_bytes + dim // FP8_BLOCK_SIZE
+            total_rows = sum(layout.num_embeddings) if layout is not None else 0
+            _prepare_page_cache_once(total_rows * record_bytes)
         int8_storage = storage is not None
         if int8_storage:
             if mxfp4:
@@ -1510,6 +1544,8 @@ class EngramEmbedding(nn.Module):
                 self.rows,
                 self.weight.nbytes + self.scale.nbytes,
             )
+        elif config.placement == EngramPlacement.CPU_PRIVATE:
+            self._init_private_table(layer_id, tp_rank)
         elif config.placement == EngramPlacement.CPU and not config.host_uva:
             self._init_host_table(num_embeddings, dim, layer_id, config.replication)
         else:
@@ -1573,6 +1609,62 @@ class EngramEmbedding(nn.Module):
         self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
         self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
 
+    def _init_private_table(self, layer_id: int, tp_rank: int):
+        assert (
+            self._cols_per_rank is not None and self.lookup == EngramLookup.ALL_REDUCE
+        )
+        self.col_lo = tp_rank * self._cols_per_rank
+        record = self.row_bytes + self.dim // FP8_BLOCK_SIZE
+        size = self.rows * record
+        self.host_table = _HostTable(
+            EngramReplication.NONE,
+            max(1, size),
+            f"sglang_engram_{layer_id}",
+            None,
+            register=False,
+        )
+        self.records = self.host_table.bytes[:size].view(self.rows, record)
+        self.weight = nn.Parameter(
+            self.records[:, : self.row_bytes].view(_table_dtype(self.mxfp4)),
+            requires_grad=False,
+        )
+        self.scale = nn.Parameter(
+            self.records[:, self.row_bytes :].view(torch.float8_e8m0fnu),
+            requires_grad=False,
+        )
+
+    def private_lookup(
+        self,
+        hash_ids: torch.Tensor,
+        layer: int,
+        staged: Optional[
+            tuple[torch.Tensor, torch.cuda.Event]
+            | list[Future[tuple[torch.Tensor, torch.cuda.Event]]]
+        ],
+    ) -> torch.Tensor:
+        """Dequantize this forward's staged rows and combine the TP column shards."""
+        if staged is not None:
+            if isinstance(staged, list):
+                # Pipelined staging: this layer's records alone, once copies are issued.
+                records, copied = staged[layer].result()
+                layer = 0
+            else:
+                records, copied = staged
+            stream = torch.cuda.current_stream()
+            stream.wait_event(copied)
+            records.record_stream(stream)
+        elif torch.cuda.is_current_stream_capturing():
+            records = self.private_static
+        else:
+            records = self.private_records
+        out = self.new_rows(hash_ids)
+        engram_dequant_private(
+            records, layer, self.col_lo, out, FP8_BLOCK_SIZE, self.mxfp4
+        )
+        if self.tp_size > 1 and out.numel():
+            out = self._reduce_owned_rows(out)
+        return out
+
     @property
     def _shared(self) -> bool:
         return (
@@ -1616,7 +1708,10 @@ class EngramEmbedding(nn.Module):
             f"{dst.dtype} {tuple(dst.shape)}; an MXFP4 table needs "
             "quantization_config.engram_embed_quant = 'mxfp4'"
         )
-        if self.host_table is None or not _in_checkpoint_mapping(src):
+        if self.records is not None:
+            unmap = _unmap_pages if _in_checkpoint_mapping(src) else None
+            engram_startup.copy_rows(dst, src, unmap)
+        elif self.host_table is None or not _in_checkpoint_mapping(src):
             dst.copy_(src)
         else:
             # A rank reads a quarter of a ~100 GB checkpoint tensor; its pages would
@@ -2035,21 +2130,20 @@ class Engram(nn.Module):
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
         gate_basis: torch.Tensor | None = None,
+        commit_hasher: Optional[EngramHasher] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
-        layer."""
+        layer. ``commit_hasher`` still has to commit this batch's history."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
-            self.embed.staged_by_scheduler
-            and forward_batch is not None
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and is_in_breakable_cuda_graph()
-        ):
+        if self.breaks_graph(forward_batch):
             # Every replay stages new rows, so the lookup runs between segments.
             emb = self.embed.new_rows(hash_ids)
-            _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
+            _bcg_engram_embed(
+                self, hash_ids, cp_all_tokens, emb, commit_hasher, input_ids
+            )
         else:
+            assert commit_hasher is None
             emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
         if x.shape[0] == 0:
             # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
@@ -2060,6 +2154,15 @@ class Engram(nn.Module):
             self.project(emb),
             input_ids=input_ids,
             gate_basis=gate_basis,
+        )
+
+    def breaks_graph(self, forward_batch: Optional[ForwardBatch]) -> bool:
+        """Whether this forward's lookup is a break of the prefill graph."""
+        return (
+            self.embed.staged_by_scheduler
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and is_in_breakable_cuda_graph()
         )
 
     def project(self, emb: torch.Tensor) -> torch.Tensor:
@@ -2096,6 +2199,17 @@ class Engram(nn.Module):
     ) -> torch.Tensor:
         """The rows the scheduler staged for this batch, else the table lookup."""
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
+        if self.embed.records is not None:
+            if (
+                forward_batch is not None
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and torch.cuda.is_current_stream_capturing()
+                and not is_in_breakable_cuda_graph()
+            ):
+                raise RuntimeError(
+                    "cpu_private Engram needs eager or breakable prefill"
+                )
+            return self.embed.private_lookup(hash_ids, self.layer_hash_index, staged)
         if staged is not None:
             rows = self.embed.dequant_staged(
                 *staged[self.layer_hash_index], hash_ids.shape
@@ -2122,8 +2236,15 @@ class Engram(nn.Module):
 
 @eager_on_graph
 def _bcg_engram_embed(
-    engram: Engram, hash_ids: torch.Tensor, cp_all_tokens: bool, out: torch.Tensor
+    engram: Engram,
+    hash_ids: torch.Tensor,
+    cp_all_tokens: bool,
+    out: torch.Tensor,
+    commit_hasher: Optional[EngramHasher],
+    input_ids: torch.Tensor,
 ) -> None:
     # A replay builds a fresh batch; the capture-time one stages no rows.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    if commit_hasher is not None:
+        commit_hasher(input_ids, forward_batch)
     out.copy_(engram.embed_rows(hash_ids, forward_batch, cp_all_tokens))

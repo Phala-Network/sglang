@@ -28,11 +28,11 @@ import socket
 import sys
 import threading
 import time
-import traceback
 import uuid
+import weakref
 from array import array
 from collections import deque
-from contextlib import nullcontext
+from contextlib import aclosing, nullcontext
 from datetime import datetime
 from enum import Enum
 from http import HTTPStatus
@@ -84,6 +84,7 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.request_disconnect import response_disconnect_watched
 from sglang.srt.entrypoints.request_headers import prefill_received_ts
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
@@ -99,7 +100,7 @@ from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
     parse_decision_layout,
 )
-from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
+from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry, kimi_output_enabled
 from sglang.srt.managers.async_dynamic_batch_tokenizer import AsyncDynamicbatchTokenizer
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.embed_types import (
@@ -135,6 +136,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
+    ReleaseAbortAliasReq,
     RequestOutputStats,
     ScaleElasticEPReqInput,
     ScaleElasticEPReqOutput,
@@ -151,6 +153,7 @@ from sglang.srt.managers.io_struct import (
     flat_top_logprobs_layout,
     row_output_ids,
     sock_send,
+    tokenized_requests,
     unwrap_from_pickle,
     unwrap_object_fields_from_pickle,
 )
@@ -271,8 +274,11 @@ from sglang.srt.utils.aio_rwlock import RWLock
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     collect_scheduler_processes,
-    pyspy_dump_schedulers,
     trigger_cuda_user_coredump,
+)
+from sglang.srt.utils.framework_log_privacy import (
+    log_async_exception,
+    safe_exception_type,
 )
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 from sglang.srt.utils.watchdog import Watchdog
@@ -363,6 +369,7 @@ class ReqState:
     request_stats: Optional[RequestOutputStats] = None
     ttft_observed: bool = False
 
+    engine_rid: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
     dispatched: bool = False
     # The DP rank the request counts toward in ``unsent_to_ranks`` until it is
     # sent (None: not counted, or no longer), and the input ids it counted.
@@ -1057,9 +1064,57 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 unsent_counts_path(port_args.instance_id), num_dp_ranks
             )
 
+    def _engine_request(self, obj):
+        # Keep public IDs local for HTTP response ownership. A copy matters for
+        # parallel sampling, which reuses the tokenized prompt after enqueue.
+        requests = tokenized_requests(obj)
+        if requests:
+            rows = []
+            for request in requests:
+                state = self.rid_to_state[request.rid]
+                self._engine_owners[state.engine_rid] = state
+                rows.append(
+                    msgspec.structs.replace(
+                        request,
+                        rid=state.engine_rid,
+                        client_rid=request.rid
+                        if not is_health_check_request(request.rid)
+                        and (
+                            self.tokenizer_ipc_name is not None
+                            or getattr(request, "session_params", None)
+                        )
+                        else None,
+                    )
+                )
+            if isinstance(
+                obj, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+            ):
+                return msgspec.structs.replace(obj, batch=rows)
+            return rows[0]
+        if isinstance(obj, AbortReq) and not obj.abort_all and not obj.from_non_owner:
+            return msgspec.structs.replace(
+                obj, rid=self.rid_to_state[obj.rid].engine_rid
+            )
+        return obj
+
+    def _engine_owner(self, engine_rid, *, finished):
+        state = self._engine_owners.get(engine_rid)
+        if state is None or self.rid_to_state.get(state.obj.rid) is not state:
+            return None
+        if finished:
+            del self._engine_owners[engine_rid]
+            if self.tokenizer_ipc_name is not None and not is_health_check_request(
+                engine_rid
+            ):
+                self._dispatch_to_scheduler(
+                    ReleaseAbortAliasReq(rid=engine_rid, client_rid=state.obj.rid)
+                )
+        return state
+
     def _dispatch_to_scheduler(self, obj: Any) -> Optional[asyncio.Future]:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
+        obj = self._engine_request(obj)
         with self._counted_send(obj) as counted:
             future = sock_send(self.send_to_scheduler, obj)
         if counted:
@@ -1083,6 +1138,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def init_running_status(self):
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
+        self._engine_owners = weakref.WeakValueDictionary()
         self._health_check_rids = HealthCheckRids()
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
@@ -1329,6 +1385,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
+        # Reject before batch slicing or acquiring any registry references.
+        if obj.lora_id is not None:
+            raise ValueError("lora_id is internal. Select an adapter with lora_path.")
         self.auto_create_handle_loop()
         if has_health_check_rid(obj.rid):
             # Before any state is created for the request.
@@ -1401,15 +1460,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if obj.input_ids is not None and not self._reads_input_ids_late():
                         obj.input_ids = None
                         state.prompt_released = True
-                    async for response in self._wait_one_response(
-                        obj, request, state=state
-                    ):
-                        yield response
+                    async with aclosing(
+                        self._wait_one_response(obj, request, state=state)
+                    ) as responses:
+                        async for response in responses:
+                            yield response
                 else:
-                    async for response in self._handle_batch_request(
-                        obj, request, request_states
-                    ):
-                        yield response
+                    async with aclosing(
+                        self._handle_batch_request(obj, request, request_states)
+                    ) as responses:
+                        async for response in responses:
+                            yield response
         except BaseException:
             # _init_req_state created a rid_to_state entry per (sub-)request up
             # front. The normal remover is the scheduler-response path
@@ -1725,6 +1786,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             contains_mm_input or is_mossvl
         )
 
+        # Reject over-context text before downloading or decoding any media.
+        if (
+            should_run_mm_processor
+            and not self.allow_auto_truncate
+            and input_ids is not None
+        ):
+            self._validate_token_budget(obj, input_ids)
+
         if should_run_mm_processor:
             if obj.image_data is not None and not isinstance(obj.image_data, list):
                 obj.image_data = [obj.image_data]
@@ -1805,6 +1874,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 if mm_inputs and mm_inputs.mm_items:
                     self.mm_processor.finalize_cache_identities(mm_inputs)
+                    if isinstance(obj, GenerateReqInput) and obj.cache_salt:
+                        for item in mm_inputs.mm_items:
+                            item.embedding_cache_salt = obj.cache_salt
                 if mm_inputs and isinstance(obj, GenerateReqInput):
                     attach_mm_routing_labels(
                         mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
@@ -2025,6 +2097,70 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         return input_ids, token_type_ids, mm_inputs
 
+    def _validate_token_budget(
+        self, obj, input_ids, *, is_multimodal=False, token_type_ids=None
+    ):
+        input_len = len(input_ids) if input_ids is not None else 0
+        is_bidir = isinstance(obj, GenerateReqInput) and (
+            obj.bidir_prefix_len not in (None, -1)
+        )
+        error_msg = get_input_length_error(
+            input_len=input_len,
+            max_req_input_len=self.max_req_input_len,
+            is_multimodal=is_multimodal,
+            is_bidir=is_bidir,
+        )
+        if error_msg is not None:
+            if is_multimodal or is_bidir or not self.allow_auto_truncate:
+                raise ValueError(error_msg)
+            logger.warning(
+                f"The input ({input_len} tokens) is longer than the maximum "
+                f"allowed length ({self.max_req_input_len} tokens on this "
+                "server). Truncating the input."
+            )
+            truncated = truncate_input_ids(
+                input_ids,
+                max_len=self.max_req_input_len,
+                preserve_last_token_id=self._embedding_preserve_last_token_id,
+            )
+            if token_type_ids is not None:
+                # The model adds one type embedding per token. The last slot
+                # holds the trailing separator, so it takes that token's type id.
+                last_type_id = token_type_ids[-1]
+                del token_type_ids[len(truncated) :]
+                preserved_id = self._embedding_preserve_last_token_id
+                if truncated and input_ids[-1] == preserved_id:
+                    token_type_ids[-1] = last_type_id
+            input_ids[:] = truncated
+
+        input_token_num = len(input_ids) if input_ids is not None else 0
+        input_token_num += self.num_reserved_tokens
+        max_new_tokens = obj.sampling_params.get("max_new_tokens")
+        context_max_new_tokens = self.max_req_len - input_token_num
+        if (
+            self.validate_total_tokens
+            and max_new_tokens is not None
+            and max_new_tokens > context_max_new_tokens
+        ):
+            if self.allow_auto_truncate:
+                logger.warning(
+                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
+                    f"exceeds the model's context length ({self.max_req_len} tokens "
+                    "on this server). Truncating max_new_tokens."
+                )
+                obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
+            else:
+                total_tokens = max_new_tokens + input_token_num
+                error_msg = (
+                    "Requested token count exceeds the model's maximum context length. "
+                    f"{get_context_length_sentence(self.max_req_len)} "
+                    f"You requested a total of {total_tokens} "
+                    f"tokens: {input_token_num} tokens from the input messages and "
+                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
+                    f"of tokens in the input messages or the completion to fit within the limit."
+                )
+                raise ValueError(error_msg)
+
     def _validate_one_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -2096,66 +2232,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "Nemotron Decision supports single-token reads only; "
                     "use /v1/systemone or max_new_tokens <= 1."
                 )
-        input_len = len(input_ids) if input_ids is not None else 0
-        is_bidir = isinstance(obj, GenerateReqInput) and (
-            obj.bidir_prefix_len not in (None, -1)
+        self._validate_token_budget(
+            obj, input_ids, is_multimodal=is_multimodal, token_type_ids=token_type_ids
         )
-        error_msg = get_input_length_error(
-            input_len=input_len,
-            max_req_input_len=self.max_req_input_len,
-            is_multimodal=is_multimodal,
-            is_bidir=is_bidir,
-        )
-        if error_msg is not None:
-            if is_multimodal or is_bidir or not self.allow_auto_truncate:
-                raise ValueError(error_msg)
-            logger.warning(
-                f"The input ({input_len} tokens) is longer than the maximum "
-                f"allowed length ({self.max_req_input_len} tokens on this "
-                "server). Truncating the input."
-            )
-            truncated = truncate_input_ids(
-                input_ids,
-                max_len=self.max_req_input_len,
-                preserve_last_token_id=self._embedding_preserve_last_token_id,
-            )
-            if token_type_ids is not None:
-                # The model adds one type embedding per token. The last slot
-                # holds the trailing separator, so it takes that token's type id.
-                last_type_id = token_type_ids[-1]
-                del token_type_ids[len(truncated) :]
-                preserved_id = self._embedding_preserve_last_token_id
-                if truncated and input_ids[-1] == preserved_id:
-                    token_type_ids[-1] = last_type_id
-            input_ids[:] = truncated
-
-        input_token_num = len(input_ids) if input_ids is not None else 0
-        input_token_num += self.num_reserved_tokens
-        max_new_tokens = obj.sampling_params.get("max_new_tokens")
-        context_max_new_tokens = self.max_req_len - input_token_num
-        if (
-            self.validate_total_tokens
-            and max_new_tokens is not None
-            and max_new_tokens > context_max_new_tokens
-        ):
-            if self.allow_auto_truncate:
-                logger.warning(
-                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
-                    f"exceeds the model's context length ({self.max_req_len} tokens "
-                    "on this server). Truncating max_new_tokens."
-                )
-                obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
-            else:
-                total_tokens = max_new_tokens + input_token_num
-                error_msg = (
-                    "Requested token count exceeds the model's maximum context length. "
-                    f"{get_context_length_sentence(self.max_req_len)} "
-                    f"You requested a total of {total_tokens} "
-                    f"tokens: {input_token_num} tokens from the input messages and "
-                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
-                    f"of tokens in the input messages or the completion to fit within the limit."
-                )
-                raise ValueError(error_msg)
 
         # Validate embedding requests
         if isinstance(obj, EmbeddingReqInput) and self.is_generation:
@@ -2832,7 +2911,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request],
     ):
-        if request is None or obj.background:
+        if request is None or obj.background or response_disconnect_watched(request):
             return await send
 
         owner = asyncio.current_task()
@@ -3178,9 +3257,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """
         if len(out_list) >= 20:
             logger.warning(
-                "Streaming backlog: rid=%s, coalescing %d queued chunks into one. "
+                "Streaming backlog: coalescing %d queued chunks into one. "
                 "This may inflate P99 ITL for affected requests.",
-                rid,
                 len(out_list),
             )
         out = dict(out_list[-1])
@@ -3291,12 +3369,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if (
                     request is not None
                     and not obj.background
+                    and not response_disconnect_watched(request)
                     and await request.is_disconnected()
                 ):
                     # Abort the request for disconnected requests (non-streaming, waiting queue)
                     self.abort_request(obj.rid)
                     # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
+                    raise RequestDisconnected(
                         f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
                     )
                 continue
@@ -3383,6 +3462,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if (
                 request is not None
                 and not obj.background
+                and not response_disconnect_watched(request)
                 and now >= next_disconnect_poll
             ):
                 next_disconnect_poll = now + _REQUEST_STATE_WAIT_TIMEOUT
@@ -3390,7 +3470,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     # Abort the request for disconnected requests (running)
                     self.abort_request(obj.rid)
                     # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
+                    raise RequestDisconnected(
                         f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
                     )
 
@@ -3630,6 +3710,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             logger.warning("Ignore abort_request with empty rid and abort_all=False")
             return
         state = None if abort_all else self.rid_to_state.get(rid)
+        if not abort_all and state is None:
+            target = AbortReq(rid=rid)
+            children = [key for key in self.rid_to_state if target.matches(key)]
+            if children:
+                for child in children:
+                    self.abort_request(child)
+                return
         if not abort_all:
             if state is not None:
                 if state.abort_sent:
@@ -3888,10 +3975,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Abort the request if the client is disconnected.
         async def abort_request():
             await asyncio.sleep(2)
-            rids = [obj.rid] if obj.is_single else obj.rid
-            for rid in rids:
-                if rid in self.rid_to_state:
-                    self.abort_request(rid)
+            # A caller can reuse a completed RID during the grace period. Batch
+            # children are the same objects cached by __getitem__ at registration.
+            owners = (
+                (obj,)
+                if getattr(obj, "is_single", False)
+                else obj.__dict__.get("_sub_obj_cache", {}).values()
+            )
+            for owner in owners:
+                state = self.rid_to_state.get(owner.rid)
+                if state is not None and state.obj is owner:
+                    self.abort_request(owner.rid)
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)
@@ -3903,6 +3997,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Create and start the handle_loop task
         loop = get_or_create_event_loop()
+        loop.set_exception_handler(log_async_exception)
         self.asyncio_tasks.add(
             loop.create_task(print_exception_wrapper(self.handle_loop))
         )
@@ -3931,11 +4026,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 recv_obj,
                 (BatchStrOutput, BatchEmbeddingOutput, BatchTokenIDOutput),
             ):
-                await self._handle_batch_output(recv_obj)
+                await self._handle_batch_output(recv_obj, engine_ids=True)
+            elif isinstance(recv_obj, AbortReq):
+                self._handle_engine_abort(recv_obj)
             else:
                 self._result_dispatcher(recv_obj)
             self.last_receive_tstamp = real_time()
             self.soft_watchdog.feed()
+
+    def _handle_engine_abort(self, recv_obj: AbortReq):
+        state = self._engine_owner(recv_obj.rid, finished=True)
+        if state is not None:
+            recv_obj.rid = state.obj.rid
+            self._handle_abort_req(recv_obj)
 
     async def _handle_batch_output(
         self,
@@ -3944,6 +4047,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             BatchEmbeddingOutput,
             BatchTokenIDOutput,
         ],
+        *,
+        engine_ids=False,
     ):
         if isinstance(recv_obj, (BatchStrOutput, BatchTokenIDOutput)):
             customized_info = unwrap_from_pickle(recv_obj.customized_info)
@@ -3952,20 +4057,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         pending_notify: dict[str, ReqState] = {}
         batch_notify_size = get_serving().batch_notify_size
         for i, rid in enumerate(recv_obj.rids):
-            state = self.rid_to_state.get(rid, None)
+            if engine_ids:
+                state = self._engine_owner(
+                    rid, finished=recv_obj.finished_reasons[i] is not None
+                )
+                if state is not None:
+                    rid = state.obj.rid
+            else:
+                state = self.rid_to_state.get(rid)
             if state is None:
                 # Known race: /health_generate pops its rid as soon as ANY message bumps last_receive_tstamp.
                 if rid.startswith(HEALTH_CHECK_RID_PREFIX):
                     continue
-                logger.warning(
-                    f"Received output for {rid=} but the state was deleted in TokenizerManager."
-                )
+                logger.warning("Received output after the request state was deleted.")
                 continue
 
             request_stats = state.update_request_stats(recv_obj.request_stats, i)
             if request_stats is None:
                 # A late row of an aborted request whose rid was reused.
-                logger.warning(f"Received output for {rid=} before its request stats.")
+                logger.warning("Received output before its request stats.")
                 continue
 
             if (hook := self.canary_info_hook) is not None and isinstance(
@@ -4384,9 +4494,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         # shared batch-output loop; degrade to nested instead.
                         state.input_top_logprobs_flat_fields = None
                         logger.error(
-                            "Falling back to nested input top logprobs for rid=%s: %s",
-                            meta_info.get("id"),
-                            e,
+                            "Falling back to nested input top logprobs (%s)",
+                            safe_exception_type(e),
                         )
                     state.input_top_logprobs_flat_num_rows = len(
                         state.input_top_logprobs_val
@@ -4437,9 +4546,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 except ValueError as e:
                     use_flat_output = False
                     logger.error(
-                        "Falling back to nested output top logprobs for rid=%s: %s",
-                        meta_info.get("id"),
-                        e,
+                        "Falling back to nested output top logprobs (%s)",
+                        safe_exception_type(e),
                     )
             if not use_flat_output:
                 if len(state.output_top_logprobs_val) > len(state.output_top_logprobs):
@@ -4828,12 +4936,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def dump_requests_before_crash(
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())
     ):
-        should_dump_pyspy = envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.get()
         should_dump_cuda_coredump = (
             envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.get() and current_platform.is_cuda()
         )
-        should_dump_diagnostics = should_dump_pyspy or should_dump_cuda_coredump
-        if not self.crash_dump_folder and not should_dump_diagnostics:
+        if not self.crash_dump_folder and not should_dump_cuda_coredump:
             return
 
         if self.crash_dump_performed:
@@ -4894,32 +5000,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"Dumped {len(self.crash_dump_request_list)} finished and {len(unfinished_requests)} unfinished requests before crash to {filename}"
                 )
 
-        # Dump pyspy and cuda coredump
-        if should_dump_diagnostics:
+        # Trigger the explicitly enabled CUDA coredump
+        if should_dump_cuda_coredump:
             logger.info(
                 "Sleeping 5 seconds before crash diagnostics to let GPU activity settle."
             )
             time.sleep(5)
 
-            scheduler_procs = collect_scheduler_processes()
-            if scheduler_procs:
-                if should_dump_pyspy:
-                    pyspy_dump_schedulers(scheduler_only=True)
-
-                if should_dump_cuda_coredump:
-                    trigger_cuda_user_coredump(scheduler_only=True)
-                    cuda_coredump_wait_secs = (
-                        envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.get()
+            if collect_scheduler_processes():
+                trigger_cuda_user_coredump(scheduler_only=True)
+                cuda_coredump_wait_secs = (
+                    envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.get()
+                )
+                if cuda_coredump_wait_secs > 0:
+                    logger.info(
+                        "Waiting %.1f seconds for CUDA coredumps before exiting.",
+                        cuda_coredump_wait_secs,
                     )
-                    if cuda_coredump_wait_secs > 0:
-                        logger.info(
-                            "Waiting %.1f seconds for CUDA coredumps before exiting.",
-                            cuda_coredump_wait_secs,
-                        )
-                        time.sleep(cuda_coredump_wait_secs)
+                    time.sleep(cuda_coredump_wait_secs)
             else:
                 logger.error(
-                    "No live scheduler processes found; skipping py-spy and CUDA coredump."
+                    "No live scheduler processes found; skipping CUDA coredump."
                 )
 
     async def sigterm_watchdog(self):
@@ -4930,7 +5031,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         forced = False
         while True:
             remain_num_req = len(self.rid_to_state)
-            remaining_rids = list(self.rid_to_state.keys())
 
             if self.server_status == ServerStatus.UnHealthy:
                 # if health check failed, we should exit immediately
@@ -4952,7 +5052,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 break
 
             logger.info(
-                f"Gracefully exiting... Remaining number of requests {remain_num_req}. Remaining requests {remaining_rids=}."
+                "Gracefully exiting... Remaining number of requests %d", remain_num_req
             )
             if remain_num_req > 0:
                 await asyncio.sleep(5)
@@ -4999,11 +5099,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # disconnects, amplified by prefix / abort_all fan-out.
         state = self.rid_to_state.get(recv_obj.rid)
         if state is None:
-            logger.info(
-                "Abort request for rid=%s not found in rid_to_state; "
-                "likely already finished/removed.",
-                recv_obj.rid,
-            )
+            logger.info("Abort request had no active state.")
             return
         state.finished = True
         state.time_stats.set_finished_time()
@@ -5395,6 +5491,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _validate_and_resolve_lora(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ) -> None:
+        if (
+            isinstance(obj, GenerateReqInput)
+            and obj.extra_key
+            and kimi_output_enabled(self)
+        ):
+            keys = obj.extra_key if isinstance(obj.extra_key, list) else [obj.extra_key]
+            if any(key and "\0" in key for key in keys):
+                raise ValueError("extra_key contains a reserved NUL separator")
         if not obj.lora_path:
             return
 
@@ -5448,7 +5552,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"LoRA adapter {lora_path} was loaded from tensors and is no "
                     "longer loaded; load it from tensors again before using it."
                 )
-            logger.info(f"Reloading evicted adapter: {lora_path}")
+            logger.info("Reloading evicted adapter")
             load_result = await self.load_lora_adapter(
                 LoadLoRAAdapterReqInput(
                     lora_name=new_lora_ref.lora_name,
@@ -5522,8 +5626,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         for rid, sub_obj, bootstrap_room in items:
             time_stats = APIServerReqTimeStats(disagg_mode=self.disaggregation_mode)
             state = ReqState([], False, asyncio.Event(), sub_obj, time_stats)
+            if is_health_check_request(rid):
+                state.engine_rid = rid
             if self.enable_trace:
-                time_stats.init_trace_ctx(rid, bootstrap_room, external_trace_header)
+                time_stats.init_trace_ctx(
+                    state.engine_rid, bootstrap_room, external_trace_header
+                )
             time_stats.set_created_time(created_time)
             if received_ts is not None:
                 # Never negative: a prefill clock ahead of this one must not make
@@ -5551,9 +5659,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     try:
                         self.abort_request(rid)
                     except Exception:
-                        logger.exception(
-                            "Failed to abort request %s during cleanup", rid
-                        )
+                        logger.error("Failed to abort request during cleanup")
                 else:
                     del self.rid_to_state[rid]
                     self._release_lora_once(state)
@@ -5562,7 +5668,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 dispatch_ready.set()
 
     def _forward_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
-        if error.rid in self.rid_to_state:
+        if self._engine_owner(error.rid, finished=False) is not None:
             self._dispatch_to_scheduler(error)
 
     def _schedule_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
@@ -5619,8 +5725,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         if state is not None:
                             time_stats_json = state.time_stats.encode_json()
 
+                    state = self.rid_to_state[obj.rid]
                     dispatch_ready = self.mm_receiver.send_encode_request(
-                        obj,
+                        dataclasses.replace(obj, rid=state.engine_rid),
                         time_stats_json=time_stats_json,
                         on_dispatch_error=self._schedule_encoder_dispatch_error,
                     )
@@ -5659,9 +5766,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
         # Request identifiers
-        span_attrs[SpanAttributes.GEN_AI_REQUEST_ID] = (
-            str(state.obj.rid) if state.obj.rid else None
-        )
+        span_attrs[SpanAttributes.GEN_AI_REQUEST_ID] = state.engine_rid
 
         # Sampling parameters
         sampling_params = state.obj.sampling_params or {}
@@ -5714,6 +5819,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
 
+class RequestDisconnected(ValueError):
+    """The request's HTTP peer disconnected and its scheduler abort was sent."""
+
+
 class ServerStatus(Enum):
     Up = "Up"
     Starting = "Starting"
@@ -5727,8 +5836,8 @@ async def print_exception_wrapper(func):
     """
     try:
         await func()
-    except Exception:
-        logger.error(f"TokenizerManager hit an exception: {traceback.format_exc()}")
+    except Exception as e:
+        logger.error("TokenizerManager hit an exception (%s)", safe_exception_type(e))
         if hasattr(func, "__self__") and isinstance(func.__self__, TokenizerManager):
             func.__self__.dump_requests_before_crash()
         kill_process_tree(os.getpid(), include_parent=True)

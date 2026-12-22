@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_from_storage,
     hip_host_memory_is_gtt,
 )
+from sglang.srt.mem_cache.pool_host.direct import synchronize_direct_transfers
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     HUGEPAGE_MODE_OFF,
@@ -164,7 +165,7 @@ def _hugetlb_supported(
     return (
         allocator is not None
         and device is not None
-        and device_uses_allocator(device)
+        and device_uses_allocator(device, allocator)
         and allocator.supports_hugetlb()
         # hipHostMalloc takes no hugepages, so its pools get no hugetlb credit
         and not hip_host_memory_is_gtt(allocator)
@@ -571,11 +572,13 @@ class HostKVCache(abc.ABC):
 
         Large cudaHostRegister'd buffers are otherwise unpinned by the kernel
         during SIGKILL reclaim, which can stall teardown in uninterruptible
-        sleep for tens of seconds. Idempotent. (Only the host_register path
-        needs this; npu/musa pin_memory buffers are freed by torch.)
+        sleep for tens of seconds. Idempotent. PyTorch releases its own pinned
+        allocations when their last storage reference is dropped.
         """
         if getattr(self, "_destroyed", False):
             return
+        # Queued host callbacks hold raw pointers, including for unpinned pools.
+        synchronize_direct_transfers()
         self._destroyed = True
         buffers = getattr(self, "kv_buffer", None)
         if buffers is not None and self.pin_memory and (_is_cuda or _is_hip):
@@ -770,6 +773,12 @@ class HostKVCache(abc.ABC):
         sizes = meta[1] if meta else None
         return int(sizes[0]) if sizes else None
 
+    def direct_transfer_samples(
+        self,
+    ) -> Iterable[tuple[torch.Tensor, torch.Tensor, int]]:
+        """Host/device layer views and rows per page for the direct boot check."""
+        return ()
+
     def prepare_transfer_indices(
         self, host_indices, device_indices, io_backend
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -875,10 +884,12 @@ class HostKVCache(abc.ABC):
             return
 
         if len(self.free_slots) == 0 and len(self.release_slots) == 1:
-            self.free_slots = self.release_slots[0]
+            merged = self.release_slots[0]
         else:
-            self.free_slots = torch.cat([self.free_slots, *self.release_slots])
+            merged = torch.cat([self.free_slots, *self.release_slots])
 
+        # Keep adjacent host slots together so direct restores can coalesce.
+        self.free_slots = torch.sort(merged).values
         self.release_slots = []
         self.num_release_slots = 0
 

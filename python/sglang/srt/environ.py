@@ -426,6 +426,9 @@ class Envs:
     SGLANG_LOG_GC = EnvBool(False)
     SGLANG_LOG_FORWARD_ITERS = EnvBool(False)
     SGLANG_LOG_DECODE_GRAPH_KEY = EnvBool(False)
+    # Log each breakable prefill graph replay's host and device time per segment
+    # and graph break; holds the bucket size, no request data.
+    SGLANG_LOG_PREFILL_GRAPH_TIMING = EnvBool(False)
     SGLANG_LOG_MS = EnvBool(False)
     SGLANG_LOG_REQUEST_EXCEEDED_MS = EnvInt(-1)
     SGLANG_LOG_REQUEST_HEADERS = EnvTuple(tuple())
@@ -475,7 +478,6 @@ class Envs:
     # else /tmp); see debug_utils/cuda_coredump.py.
     SGLANG_CUDA_COREDUMP_DIR = EnvStr(None)
     SGLANG_FORCE_SHUTDOWN = EnvBool(False)
-    SGLANG_PYSPY_DUMP_BEFORE_CRASH = EnvBool(True)
     SGLANG_CUDA_COREDUMP_BEFORE_CRASH = EnvBool(True)
     SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS = EnvFloat(60.0)
 
@@ -627,6 +629,7 @@ class Envs:
     # ===================================================================
     # DSpark speculative decoding
     # ===================================================================
+    SGLANG_DSPARK_ENABLE_ASYNC_D2H = EnvBool(True)
     SGLANG_DSPARK_DEBUG_CONFIDENCE_PREFIX_SCHEDULER = EnvBool(False)
     SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS = EnvBool(False)
     SGLANG_DSPARK_DEBUG_DUMP = EnvTuple(tuple())
@@ -665,8 +668,14 @@ class Envs:
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
     # DSpark target verify: a pre-planned replay skips re-copying input_ids / positions
-    # the plan-time load already copied from the same tensors.
-    SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(
+    # the plan-time load already copied from the same tensors. Idle DP ranks and
+    # targets with private Engram records pre-plan.
+    SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(True)
+    # DSpark: copy the verify graph's accept outputs out in one launch instead of six.
+    SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT = EnvBool(False)
+    # DSpark: reuse host scratch buffers for match-expected simulated acceptance draws
+    # instead of allocating per-step CPU tensors.
+    SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
@@ -818,6 +827,14 @@ class Envs:
     # forward; typically KV-cache transfers that use DMA instead of a 2-block SM
     # copy kernel, so as not to disturb persistent kernels.
     SGLANG_ENABLE_MLP_SYNC_METADATA_FILL = EnvBool(False)
+    # Write host integer lists (async_h2d, up to 256 values) and the metadata above
+    # with a kernel launch. Under Confidential Computing async_h2d otherwise copies
+    # from pageable memory and waits for all work queued on the stream.
+    SGLANG_OPT_H2D_INTS_BY_KERNEL = EnvBool(False)
+    # Copy a prefill's input ids on a stream of their own. A pageable copy
+    # (Confidential Computing) can wait for its stream, and the forward stream
+    # still runs the previous forward.
+    SGLANG_OPT_PREFILL_IDS_SIDE_STREAM = EnvBool(False)
     # PP: skip output send/recv when the entire batch consists of non-final chunked prefill requests,
     # since process_batch_result_prefill discards next_token_ids for those anyway.
     SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM = EnvBool(False)
@@ -968,6 +985,9 @@ class Envs:
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
     # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)
+    SGLANG_HICACHE_CUDA_HOST_ALLOC = EnvBool(False)
+    # Minimum aligned prefix depth for local HiCache write-through admission.
+    SGLANG_HICACHE_MIN_PREFIX_TOKENS = EnvInt(0)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
@@ -1966,6 +1986,9 @@ class Envs:
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Spec v2 with an in-graph relay (DSpark static verify): gather the committed lengths
+    # and the bonus tokens for the next step in one launch behind the publish event.
+    SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER = EnvBool(False)
     # Let an unchanged top-k-1 EAGLE round read the previous round's top-1 and hidden
     # rows where the draft-extend graph left them instead of relaying copies.
     SGLANG_OPT_SPEC_RELAY_IN_PLACE = EnvBool(
@@ -2038,6 +2061,8 @@ class Envs:
     # Kill switch for the DFlash2 fused selection (speculative/dflash_fused_select.py),
     # on by default wherever it is supported.
     SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
+    # Keep auxiliary target-hidden appends eager, including their side stream.
+    SGLANG_DISABLE_DFLASH_AUX_GRAPH = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit, unless set explicitly.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
@@ -2351,14 +2376,26 @@ class Envs:
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+    # cpu_private tables: update the hash history in the prefill graph's first Engram
+    # break instead of a break of its own; the staged rows need no device hash ids.
+    SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP = EnvBool(False)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
+    SGLANG_ENGRAM_PRIVATE_GATHER_THREADS = EnvInt(4)
+    SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS = EnvInt(512)
+    # Hash and gather a prefill's cpu_private rows in C++; 0 restores the torch path.
+    SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING = EnvBool(True)
+    # Stage them on a worker thread, layer by layer, copying each part to the GPU
+    # while the next is gathered; needs the native path.
+    SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING = EnvBool(False)
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
+    SGLANG_ENGRAM_DROP_PAGE_CACHE = EnvStr("auto")
+    SGLANG_ENGRAM_PREFAULT_THREADS = EnvInt(4)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
@@ -2366,6 +2403,12 @@ class Envs:
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
+    # SM103a (Blackwell) TMA HC-Mix and Sinkhorn decode kernel.
+    SGLANG_ENABLE_SM103_MHC_MIX = EnvBool(True)
+    # SM103a (Blackwell) Early-PDL fused mHC post-combine-norm decode kernel.
+    SGLANG_OPT_USE_EARLY_PDL_MHC_POST = EnvBoolWithAlias(
+        True, deprecated_name="SGLANG_ENABLE_SM103_MHC_POST"
+    )
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
     # Shard the ratio-1/2 index sources' dense prefill scores across the
     # attention-TP group and all-gather the selections, instead of every rank
@@ -2397,6 +2440,18 @@ class Envs:
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
+    # DeepSeek-V4.1 sparse prefill: layers that read the same index source's top-k
+    # share one combined top-k and SWA index table instead of rebuilding it.
+    SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES = EnvBool(True)
+    # DeepSeek-V4.1 prefill graph: pad the candidate source's rows before building its
+    # block table and DeepGEMM schedule, instead of building both twice.
+    SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD = EnvBool(True)
+    # DeepSeek-V4.1 prefill graph: buckets up to this many tokens run paged FlashMLA
+    # attention inside the graph instead of sparse prefill at a break per layer. 0: off.
+    SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS = EnvInt(0)
+    # DeepSeek-V4.1 prefill graph: project the compressor and candidate indexer inputs
+    # inside the graph, over the padding rows too, instead of at a break per source.
+    SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS = EnvBool(False)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)

@@ -193,8 +193,49 @@ class TestBadInputDoesNotLeakMedia(CustomTestCase):
 
 
 class _LoaderStub(_StubProcessor):
+    def __init__(self, io_executor):
+        self.io_executor = io_executor
+
     async def process_mm_data_async(self, *args, **kwargs):
         raise NotImplementedError
+
+
+class TestImageFailurePrivacy(CustomTestCase):
+    def test_fetch_failure_keeps_signed_url_out_of_logs_and_error(self):
+        from sglang.srt.utils import logger
+
+        secret = "private-signature-sentinel"
+        url = f"https://media.example/image?signature={secret}"
+        response = requests.Response()
+        response.status_code = 403
+        fetch_error = requests.HTTPError(f"403 for {url}", response=response)
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch(
+                "sglang.srt.multimodal.multimodal_processor_mixin.load_image",
+                side_effect=fetch_error,
+            ),
+            self.assertLogs(logger, level="INFO") as logs,
+        ):
+            processor = _LoaderStub(executor)
+            try:
+                asyncio.run(
+                    processor._load_media_lists(
+                        [url],
+                        None,
+                        None,
+                        audio_sample_rate=None,
+                        discard_alpha_channel=True,
+                    )
+                )
+            except ValueError:
+                error = traceback.format_exc()
+            else:
+                self.fail("the failed fetch must reject the request")
+        self.assertIn("HTTP 403", error)
+        self.assertIn("index=0", "\n".join(logs.output))
+        self.assertNotIn(secret, error)
+        self.assertNotIn(secret, "\n".join(logs.output))
 
 
 class TestPlaceholderMismatchIsClientError(CustomTestCase):

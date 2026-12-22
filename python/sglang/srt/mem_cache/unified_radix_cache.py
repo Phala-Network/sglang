@@ -326,6 +326,7 @@ class UnifiedRadixCache(BasePrefixCache):
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
     linker: Optional[UnifiedCacheLinkerWrapper] = None
+    hicache_min_prefix_tokens: int = 0
 
     def __init__(
         self,
@@ -458,6 +459,13 @@ class UnifiedRadixCache(BasePrefixCache):
         # Always on; the try_* entries short-circuit on non-streaming reqs.
         self.session = StreamingSession(self)
 
+        # Tokens a running request's checkpoint keeps out of the tree.
+        self.checkpoint_holdback_tokens = (
+            self.window_reprefill_tail_tokens()
+            if self.decoder_swa_bounded_replay
+            else 0
+        )
+
         self.tp_group = params.tp_cache_group
         self.attn_cp_group = params.attn_cp_cache_group
         self.attn_tp_group = params.attn_tp_cache_group
@@ -497,6 +505,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # staging, not an L2 tier); resolved in init_hicache, which also
         # constructs the pipeline collaborator (None = cache mode).
         self.host_memory_mode = "cache"
+        self.hicache_min_prefix_tokens = envs.SGLANG_HICACHE_MIN_PREFIX_TOKENS.get()
         self.buffer_pipeline: Optional[BufferModePipeline] = None
         # Session of the insert whose actions are being applied (see ``insert``).
         self.insert_session_id: Optional[str] = None
@@ -789,6 +798,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self._init_mamba_path_cap_counts_host()
         # Pre-seed the logical dropped-tokens series.
         if self.metrics_collector is not None and self.cache_controller is not None:
+            engine = self.cache_controller.l2_transfer_engine
+            self.metrics_collector.set_hicache_staging_enabled(engine.staging_enabled)
+            if engine.io_backend == "direct":
+                engine.direct_metrics = self.metrics_collector
             reasons = ["host_pressure"]
             if self._tracks_write_through_unbacked_evictions():
                 reasons.append("write_through_unbacked_eviction")
@@ -1854,6 +1867,15 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=["req.rid", "up_to"])
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
+        if self.checkpoint_holdback_tokens and not req.finished():
+            # An insert swaps the row onto pages the tree already has. Under decoder
+            # SWA bounded replay those can lack late-layer rows of the live window.
+            up_to = min(
+                up_to,
+                max(
+                    up_to - self.checkpoint_holdback_tokens, req.kv.cache_protected_len
+                ),
+            )
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
             return
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
@@ -2108,7 +2130,7 @@ class UnifiedRadixCache(BasePrefixCache):
             not is_finished
             and result.swa_branch_inserted
             and effective_cache_len < len(token_ids)
-            and up_to >= len(req.origin_input_ids)
+            and up_to + self.checkpoint_holdback_tokens >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
 
@@ -2753,6 +2775,14 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> Optional[_NodeBackupSpec]:
         """Read what a node still needs backed up; None (lock released) when nothing."""
         device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+        # A queued chain can split before flush. Keep all ancestor KV for
+        # contiguous restores, but only checkpoint state at eligible depths.
+        if (
+            self.hicache_min_prefix_tokens
+            and comp_xfers
+            and self._below_hicache_minimum(node_id)
+        ):
+            comp_xfers.pop(self.slot_id(TREE_STATE), None)
         # Overlapping chain actions may revisit nodes with Full KV already
         # backed up. Skip only when no transfer remains.
         if device_value.numel() == 0 and not comp_xfers:
@@ -3891,9 +3921,8 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
         logger.info(
-            "HiCache prefetch %s req=%s completed=%d matched=%d loaded=%d occupied=%d",
+            "HiCache prefetch %s completed=%d matched=%d loaded=%d occupied=%d",
             "dropped" if insert_result.host_insert_dropped else "success",
-            request.rid,
             completed_tokens,
             insert_result.prefix_len,
             loaded_from_storage,
@@ -3996,9 +4025,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_loaded_tokens_by_reqid[request] = 0
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
             logger.warning(
-                "HiCache hybrid prefetch discarded req=%s reason=%s completed=%d "
+                "HiCache hybrid prefetch discarded reason=%s completed=%d "
                 "requested=%d kv_beliefs_kept_pages=%s aux_pool_hit_pages=%s",
-                request.rid,
                 reason,
                 completed_tokens,
                 expected_tokens,
@@ -4023,8 +4051,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         if request in self._storage_prefetch_hit_remaining_by_reqid:
             logger.warning(
-                "Replacing unresolved storage-hit accounting req=%s old=%d new=%d",
-                request.rid,
+                "Replacing unresolved storage-hit accounting old=%d new=%d",
                 self._storage_prefetch_hit_remaining_by_reqid[request],
                 num_tokens,
             )
@@ -4044,8 +4071,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if num_tokens > remaining:
             logger.warning(
                 "Storage-prefetch accounting exceeded remaining "
-                "tokens req=%s requested=%d remaining=%d reason=%s",
-                request.rid,
+                "tokens requested=%d remaining=%d reason=%s",
                 num_tokens,
                 remaining,
                 reason,
@@ -4069,8 +4095,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if fulfilled_tokens > remaining:
             logger.warning(
                 "Storage-prefetch fulfilled accounting exceeded remaining "
-                "tokens req=%s fulfilled=%d remaining=%d",
-                request.rid,
+                "tokens fulfilled=%d remaining=%d",
                 fulfilled_tokens,
                 remaining,
             )
@@ -4513,9 +4538,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     # request recomputes and heals it instead of splicing.
                     self._prefetch_outcome_stats["declined_unservable_prefix"] += 1
                     logger.info(
-                        "HiCache prefetch declined req=%s reason=unservable_prefix "
+                        "HiCache prefetch declined reason=unservable_prefix "
                         "device_prefix=%d hit=%d",
-                        request.rid,
                         full_match_len,
                         hit_tokens,
                     )
@@ -4922,6 +4946,11 @@ class UnifiedRadixCache(BasePrefixCache):
         hicache_write_policy: Optional[str] = None,
     ) -> tuple[bool, str]:
         """Attach (enable) the HiCache storage backend at runtime."""
+        if self.hicache_min_prefix_tokens:
+            return (
+                False,
+                "Storage is incompatible with SGLANG_HICACHE_MIN_PREFIX_TOKENS",
+            )
         if self._storage_attachment is None:
             return (
                 False,
@@ -5709,7 +5738,18 @@ class UnifiedRadixCache(BasePrefixCache):
             self._drain_queued_backups()
         self.cache_controller.start_writing()
 
+    def _below_hicache_minimum(self, node_id: NodeId) -> bool:
+        (path,) = self.tree_core.collect_path_info([node_id])
+        return path[-1].path_end < self.hicache_min_prefix_tokens
+
     def _queue_write_through_backup(self, action: BackupKV) -> None:
+        # The final node names the requested prefix. Reject before taking locks.
+        if (
+            self.hicache_min_prefix_tokens
+            and action.node_ids
+            and self._below_hicache_minimum(action.node_ids[-1])
+        ):
+            return
         for node_id in action.node_ids:
             if node_id in self.queued_backups or node_id in self.ongoing_write_through:
                 continue

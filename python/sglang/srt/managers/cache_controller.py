@@ -56,6 +56,7 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.pool_host.direct import initialize_direct_staging
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_memory, get_parallel
@@ -476,6 +477,15 @@ class HiCacheController:
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
+        if (
+            io_backend == "direct"
+            and device_module is torch.cuda
+            and torch.version.cuda
+            and self.mem_pool_host.layout == "layer_first"
+        ):
+            self.l2_transfer_engine.staging_enabled = initialize_direct_staging(
+                self.device, self.mem_pool_host, self.l2_transfer_engine
+            )
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.
@@ -595,7 +605,7 @@ class HiCacheController:
             target()
         except BaseException as exc:
             self._storage_worker_failures[name] = repr(exc)
-            logger.exception("HiCache storage worker %s exited on an exception", name)
+            logger.error("HiCache storage worker %s exited on an exception", name)
             raise
 
     def _storage_worker_threads(self) -> List[threading.Thread]:
@@ -907,7 +917,7 @@ class HiCacheController:
             # Do not proceed tearing down backend/process group if threads are not
             # fully stopped; otherwise still-alive threads may touch released state.
             # Caller can retry detach.
-            logger.exception("Stop storage threads failed: %s", e)
+            logger.error("Stop storage threads failed")
             # IMPORTANT: Do not silently succeed. Upper layers rely on exceptions here
             # to avoid flipping `enable_storage` flags while threads are still alive.
             raise RuntimeError("Stop storage threads failed; detach aborted.") from e
@@ -928,7 +938,7 @@ class HiCacheController:
             ):
                 self.storage_backend.close()
         except Exception:
-            logger.exception("Failed to close storage backend cleanly.")
+            logger.error("Failed to close storage backend cleanly.")
 
         self.storage_backend = None
         self.storage_backend_type = None
@@ -1426,9 +1436,7 @@ class HiCacheController:
         inc = 0
         for i in range(len(hash_values)):
             if not results[i]:
-                logger.warning(
-                    f"Prefetch operation {operation.request_id} failed to retrieve page {hash_values[i]}."
-                )
+                logger.warning("Prefetch failed to retrieve a page")
                 break
             inc += 1
         return inc
@@ -1446,9 +1454,7 @@ class HiCacheController:
         count = 0
         for i in range(len(hash_values)):
             if page_data[i] is None:
-                logger.warning(
-                    f"Prefetch operation {operation.request_id} failed to retrieve page {hash_values[i]}."
-                )
+                logger.warning("Prefetch failed to retrieve a page")
                 break
             if operation.is_terminated():
                 break
@@ -1471,9 +1477,7 @@ class HiCacheController:
             try:
                 hits = self._page_get_zero_copy(operation, keys, rows, extra_info)
             except Exception:
-                logger.exception(
-                    "Sharded storage read failed for request %s.", operation.request_id
-                )
+                logger.error("Sharded storage read failed.")
                 hits = 0
         else:
             hits = self._generic_page_get(operation, keys, rows)
@@ -1519,10 +1523,7 @@ class HiCacheController:
                         kv_derived_transfers,
                     )
                 except Exception:
-                    logger.exception(
-                        "HiCache prefetch transfer failed for request %s",
-                        operation.request_id,
-                    )
+                    logger.error("HiCache prefetch transfer failed")
                     hit_pages = 0
                 # Check termination
                 if hit_pages != len(batch_hashes):
@@ -1611,9 +1612,7 @@ class HiCacheController:
                 # An exception escaping the transfer ends this worker; the
                 # tick's dead-worker check then fails the rank loudly.
                 logger.error(
-                    "HiCache prefetch transfer failed for request %s; the "
-                    "prefetch IO worker exits",
-                    operation.request_id,
+                    "HiCache prefetch transfer failed; the prefetch IO worker exits"
                 )
                 raise
             finally:
@@ -1726,10 +1725,7 @@ class HiCacheController:
                 else:
                     hash_value, storage_hit_count = self._storage_hit_query(operation)
             except Exception:
-                logger.exception(
-                    "HiCache storage query failed for request %s",
-                    operation.request_id,
-                )
+                logger.error("HiCache storage query failed")
                 hash_value, storage_hit_count = [], 0
 
             storage_hit_count = self._sync_prefetch_hit_query(
@@ -1793,7 +1789,7 @@ class HiCacheController:
         try:
             return self._page_set_zero_copy(keys, rows, extra_info)
         except Exception:
-            logger.exception("Sharded storage write failed.")
+            logger.error("Sharded storage write failed.")
             return False
 
     def _page_set_zero_copy(self, hash_values, host_indices, extra_info=None) -> bool:
@@ -1831,7 +1827,7 @@ class HiCacheController:
         try:
             self._page_backup(operation)
         except Exception:
-            logger.exception(
+            logger.error(
                 "HiCache backup failed after %d tokens", operation.completed_tokens
             )
 

@@ -57,6 +57,7 @@ from sglang.srt.sampling.sampling_params import (
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.utils import rank_consensus_checker
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -285,10 +286,9 @@ class SchedulerBatchResultProcessor:
             and req.routed_experts.shape[0] != expected_rows
         ):
             logger.warning(
-                "routed_experts row-count mismatch for req %s: got %d, expected %d "
+                "routed_experts row-count mismatch: got %d, expected %d "
                 "(seqlen=%d, raw_seqlen=%d, cached_tokens=%d, start_len=%s). "
                 "This indicates a silent bug.",
-                req.rid,
                 req.routed_experts.shape[0],
                 expected_rows,
                 seqlen,
@@ -871,7 +871,7 @@ class SchedulerBatchResultProcessor:
                         f"PP non-skip output comm: no req consumed next_token_ids. "
                         f"contains_last_prefill_chunk={batch.contains_last_prefill_chunk}, "
                         f"num_reqs={len(batch.reqs)}, "
-                        f"chunked_rid={chunked.rid if chunked else None}"
+                        f"has_chunked_req={chunked is not None}"
                     )
             return
 
@@ -964,16 +964,14 @@ class SchedulerBatchResultProcessor:
             # FIXME: this try-except block is for handling unexpected xgrammar issue.
             try:
                 req.grammar.accept_token(next_token_id)
-            except ValueError as e:
+            except ValueError:
                 # Grammar accept_token can raise ValueError if the token is not in the
                 # grammar. This can happen if the grammar is not set correctly or the
                 # token is invalid.
-                logger.error(
-                    f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
-                )
+                logger.error("Grammar accept_token failed")
                 req.request_finish(
                     FINISH_ABORT(
-                        f"Grammar accept_token failed: {e}",
+                        "Grammar accept_token failed",
                         HTTPStatus.INTERNAL_SERVER_ERROR,
                         "InternalServerError",
                     )
@@ -1041,6 +1039,16 @@ class SchedulerBatchResultProcessor:
         cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
         result.num_cap_tokens = sum(cap_lens) if cap_lens else 0
 
+        # Check once at retirement on the scheduler thread, after copy_done.
+        if rank_consensus_checker.enabled() and batch.spec_algorithm.is_dspark():
+            rank_consensus_checker.assert_same(
+                "DSPARK accept=%s block=%s cap=%s active=%s",
+                accept_lens,
+                block_accept_lens,
+                cap_lens,
+                still_in_batch_rows,
+            )
+
         # Feed the adaptive controller now that accept_lens is on CPU,
         # instead of doing a synchronous GPU→CPU copy in the worker hot path.
         # BaseSpecWorker provides a no-op default for non-adaptive workers.
@@ -1085,17 +1093,14 @@ class SchedulerBatchResultProcessor:
                 retained.append(token_id)
                 if req.grammar.is_terminated():
                     break
-        except ValueError as e:
+        except ValueError:
             rejected = True
             # accept_token raises ValueError if the token is not in the grammar
             # (misconfigured grammar or invalid token); abort the request.
-            logger.error(
-                f"Grammar accept_token failed for req {req.rid} with token "
-                f"{tokens}: {e}"
-            )
+            logger.error("Grammar accept_token failed")
             req.request_finish(
                 FINISH_ABORT(
-                    f"Grammar accept_token failed: {e}",
+                    "Grammar accept_token failed",
                     HTTPStatus.INTERNAL_SERVER_ERROR,
                     "InternalServerError",
                 )

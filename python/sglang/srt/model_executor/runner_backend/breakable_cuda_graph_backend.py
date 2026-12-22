@@ -42,6 +42,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     eager_on_graph,
     enable_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.segment_timer import (
+    SegmentTimer,
+)
 from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
     HiCacheGraphEvents,
     wait_for_layer_loads,
@@ -313,12 +316,17 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         self,
         shape_key: ShapeKey,
         static_forward_batch: ForwardBatch,
+        *,
+        segment_timer: Optional[SegmentTimer] = None,
         **kwargs,
     ) -> Any:
         if self._enable_hicache_event_capture and self._hicache_graph_events is None:
             wait_for_layer_loads(self._model_runner.token_to_kv_pool)
         with graph_pool_replay_scope():
-            self._graphs[shape_key].replay()
+            if segment_timer is None:
+                self._graphs[shape_key].replay()
+            else:
+                self._graphs[shape_key].replay(timer=segment_timer)
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:

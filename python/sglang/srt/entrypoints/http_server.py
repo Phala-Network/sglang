@@ -33,7 +33,7 @@ import threading
 import time
 import traceback
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -69,7 +69,6 @@ from fastapi import (
     UploadFile,
     WebSocket,
 )
-from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
@@ -122,6 +121,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     TokenizeRequest,
     V1RerankReqInput,
 )
+from sglang.srt.entrypoints.openai.serving_base import GenerationStreamingResponse
 from sglang.srt.entrypoints.openai.serving_classify import OpenAIServingClassify
 from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
 from sglang.srt.entrypoints.openai.serving_decisions import OpenAIServingDecisions
@@ -135,6 +135,7 @@ from sglang.srt.entrypoints.openai.serving_tokenize import (
 from sglang.srt.entrypoints.openai.serving_transcription import (
     OpenAIServingTranscription,
 )
+from sglang.srt.entrypoints.request_disconnect import await_response_or_disconnect
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.entrypoints.server_utils import (
     add_prometheus_middleware,
@@ -207,6 +208,7 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
 )
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.tokenizer_manager import (
+    RequestDisconnected,
     ServerStatus,
     TokenizerManager,
     get_tokenizer_worker_class,
@@ -570,31 +572,6 @@ add_api_key_middleware(
 )
 
 
-def _anthropic_validation_message(raw_errors) -> str:
-    """Render Pydantic-style errors for an Anthropic /v1/messages route.
-
-    Builds a short ``loc: msg`` digest that names the offending fields without
-    leaking file paths or Python internals (the default ``str(exc)`` includes
-    the dispatcher's ``File "/.../http_server.py"`` line).
-    """
-    parts: list[str] = []
-    for err in raw_errors or []:
-        loc = err.get("loc") or ()
-        if loc:
-            loc_str = ".".join(str(p) for p in loc if p not in ("body",))
-        else:
-            loc_str = ""
-        msg = (err.get("msg") or "").strip()
-        if loc_str and msg:
-            parts.append(f"{loc_str}: {msg}")
-        elif msg:
-            parts.append(msg)
-    text = "; ".join(parts) or "Invalid request"
-    if len(text) > 500:
-        text = text[:500] + "…"
-    return text
-
-
 def _anthropic_error_response(*, status_code: int, error_type: str, message: str):
     """Anthropic-format error envelope: {"type":"error","error":{"type":...,"message":...}}."""
     return ORJSONResponse(
@@ -704,29 +681,32 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         return _anthropic_error_response(
             status_code=HTTPStatus.BAD_REQUEST.value,
             error_type="invalid_request_error",
-            message=_anthropic_validation_message(exc.errors()),
+            message="Invalid request",
         )
 
     route_path = request.url.path.removeprefix(request.scope.get("root_path", ""))
     if route_path == "/v1/systemone":
-        # The System One API documents FastAPI's default 422 detail list. The
-        # optional input echo is left out, since it can be any client value.
-        detail = [
-            {key: value for key, value in error.items() if key != "input"}
-            for error in exc.errors()
-        ]
+        # Keep the documented list envelope. Dynamic keys, messages, context
+        # and input values can all contain request content.
+        detail = []
+        for error in exc.errors():
+            loc = error.get("loc", ())
+            field = loc[1] if len(loc) > 1 else None
+            detail.append(
+                {
+                    "loc": ["body", field]
+                    if field in ("model", "state", "questions")
+                    else ["body"],
+                    "msg": "Invalid request",
+                    "type": "value_error",
+                }
+            )
         return ORJSONResponse(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY.value,
-            content={"detail": jsonable_encoder(detail)},
+            content={"detail": detail},
         )
 
-    exc_str = str(exc)
-    errors_str = str(exc.errors())
-
-    if errors_str and errors_str != exc_str:
-        message = f"{exc_str} {errors_str}"
-    else:
-        message = exc_str
+    message = "Invalid request"
 
     if request.url.path.startswith("/v1/responses"):
         # adapt specially, for v1/responses API only (notice the error key is different)
@@ -831,35 +811,54 @@ async def health_generate(request: Request) -> Response:
             rid=rid, input_ids=[0], sampling_params=sampling_params, log_metrics=False
         )
 
+    manager = _global_state.tokenizer_manager
+
     async def gen():
-        async for _ in _global_state.tokenizer_manager.generate_request(gri, request):
-            break
+        try:
+            async with aclosing(manager.generate_request(gri, request)) as responses:
+                async for _ in responses:
+                    break
+        except RequestDisconnected:
+            logger.debug("Health probe %s disconnected", rid)
 
     task = asyncio.create_task(gen())
-
-    # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
     tic = time.time()
-    while time.time() < tic + HEALTH_CHECK_TIMEOUT:
-        await asyncio.sleep(1)
-        if _global_state.tokenizer_manager.last_receive_tstamp > tic:
-            task.cancel()
-            _global_state.tokenizer_manager.finish_health_check(rid)
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
-            return Response(status_code=200)
+    try:
+        while time.time() < tic + HEALTH_CHECK_TIMEOUT:
+            await asyncio.sleep(1)
+            if task.done():
+                task.result()
+            # Any scheduler heartbeat suffices, even while the probe is queued.
+            if manager.last_receive_tstamp > tic:
+                manager.server_status = ServerStatus.Up
+                return Response(status_code=200)
 
-    task.cancel()
-    tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
-    last_receive_time = time.strftime(
-        "%H:%M:%S", time.localtime(_global_state.tokenizer_manager.last_receive_tstamp)
-    )
-    logger.error(
-        f"Health check failed. Server couldn't get a response from detokenizer for last "
-        f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
-        f"last_heartbeat time: {last_receive_time}"
-    )
-    _global_state.tokenizer_manager.finish_health_check(rid)
-    _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
-    return Response(status_code=503)
+        tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
+        last_receive_time = time.strftime(
+            "%H:%M:%S", time.localtime(manager.last_receive_tstamp)
+        )
+        logger.error(
+            f"Health check failed. Server couldn't get a response from detokenizer for last "
+            f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
+            f"last_heartbeat time: {last_receive_time}"
+        )
+        manager.server_status = ServerStatus.UnHealthy
+        return Response(status_code=503)
+    finally:
+        if not task.done():
+            task.cancel()
+        try:
+            await asyncio.gather(task, return_exceptions=True)
+            if not task.cancelled():
+                task.result()  # A failure while closing is also an engine fault.
+        finally:
+            # Completed requests already removed their state. In multi-worker mode
+            # abort_request would broadcast even for a RID the worker no longer owns.
+            try:
+                if rid in manager.rid_to_state:
+                    manager.abort_request(rid)
+            finally:
+                manager.finish_health_check(rid)
 
 
 @app.get("/get_model_info")
@@ -1005,6 +1004,8 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
     this directly, so the body is not decoded and checked a second time."""
     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
         apply_header_overrides(obj, request.headers)
+    manager = _global_state.tokenizer_manager
+    generation = manager.generate_request(obj, request)
     if obj.stream:
 
         async def stream_results() -> AsyncIterator[bytes]:
@@ -1017,9 +1018,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             # normalizes a copy leaves it unset, which reads as a batch.
             done_sent = False
             try:
-                async for out in _global_state.tokenizer_manager.generate_request(
-                    obj, request
-                ):
+                async for out in generation:
                     event = b"data: " + dumps_json(out) + b"\n\n"
                     if (
                         getattr(obj, "is_single", False)
@@ -1028,14 +1027,9 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         event += b"data: [DONE]\n\n"
                         done_sent = True
                     yield event
+            except RequestDisconnected:
+                return
             except ValueError as e:
-                # A client disconnect also surfaces here. It's a client-side
-                # cancellation, not a server error or bad input -- log it and
-                # stop (the request was already aborted upstream) instead of
-                # emitting a 400.
-                if request is not None and await request.is_disconnected():
-                    logger.info(f"[http_server] Client disconnected: {e}")
-                    return
                 out = {
                     "error": {
                         "message": str(e),
@@ -1044,25 +1038,25 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         "retryable": False,
                     }
                 }
-                logger.error(f"[http_server] Error: {e}")
                 yield b"data: " + dumps_json(out) + b"\n\ndata: [DONE]\n\n"
                 done_sent = True
             if not done_sent:
                 yield b"data: [DONE]\n\n"
 
-        return StreamingResponse(
+        return GenerationStreamingResponse(
             stream_results(),
+            generation=generation,
             media_type="text/event-stream",
             background=_global_state.tokenizer_manager.create_abort_task(obj),
         )
     else:
         try:
-            ret = await _global_state.tokenizer_manager.generate_request(
-                obj, request
-            ).__anext__()
+            async with aclosing(generation):
+                ret = await await_response_or_disconnect(
+                    generation.__anext__(), request, background=obj.background
+                )
             return orjson_response(ret)
         except ValueError as e:
-            logger.error(f"[http_server] Error: {e}")
             return _create_error_response(e)
 
 
@@ -3147,6 +3141,8 @@ def _run_granian_server(
     from granian.http import HTTP2Settings
     from granian.server.embed import Server as GranianEmbeddedServer
 
+    from sglang.srt.utils.framework_log_privacy import configure_granian_log_privacy
+
     Server = GranianEmbeddedServer if tokenizer_worker_num == 1 else Granian
     target = (
         app if tokenizer_worker_num == 1 else envs.SGLANG_HTTP_SERVER_APP_PATH.get()
@@ -3163,6 +3159,7 @@ def _run_granian_server(
             max_concurrent_streams=http2_max_concurrent_streams,
         ),
         log_level=log_level,
+        log_dictconfig=configure_granian_log_privacy(),
         ssl_cert=ssl_certfile,
         ssl_key=ssl_keyfile,
         ssl_key_password=ssl_keyfile_password,

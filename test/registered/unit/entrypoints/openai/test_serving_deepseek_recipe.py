@@ -76,6 +76,280 @@ def _serving(
 
 
 class TestHandlerRequestSemantics(CustomTestCase):
+    def test_hidden_reasoning_preserves_answer_and_usage(self):
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(
+            self, self.tokenizer, default_chat_template_kwargs={"thinking": True}
+        )
+        base = "deepseek/deepseek-v4.1-flash-1017"
+        messages = [{"role": "user", "content": "hi"}]
+        raw = "private plan</think>Hello"
+        reasoning_ids = self.tokenizer.encode("private plan", add_special_tokens=False)
+        eos = self._token("<｜end▁of▁sentence｜>")
+        ids = self.tokenizer.encode(raw, add_special_tokens=False) + [eos]
+        finish = {"type": "stop", "matched": eos}
+        meta = dict(
+            id="chat",
+            weight_version="default",
+            prompt_tokens=4,
+            reasoning_tokens=len(reasoning_ids),
+            completion_tokens=len(ids),
+            finish_reason=finish,
+        )
+        result = {"text": raw, "output_ids": ids, "meta_info": meta}
+
+        async def stream(request):
+            frames = []
+            parsers = {}
+            for chunk_ids, end in ((reasoning_ids, None), (ids, "stop")):
+                event = {
+                    "output_ids": chunk_ids,
+                    "meta_info": {
+                        **meta,
+                        "completion_tokens": len(chunk_ids),
+                        "finish_reason": finish if end else None,
+                    },
+                }
+                async for chunk in chat._generate_stream_content(
+                    content=event,
+                    index=0,
+                    request=request,
+                    created=0,
+                    stream_offsets={},
+                    reasoning_parser_dict={},
+                    parser_dict=parsers,
+                    has_tool_calls={},
+                    choice_logprobs=None,
+                    finish_reason_type=end,
+                    continuous_usage_stats=True,
+                    prompt_tokens={},
+                    reasoning_tokens={},
+                    completion_tokens={},
+                ):
+                    frames.append(json.loads(chunk.removeprefix("data: ")))
+            return frames
+
+        for model in (base, base + ":unc"):
+            for fields in (
+                {"include_reasoning": False},
+                {"reasoning": {"exclude": True}},
+            ):
+                with self.subTest(model=model, fields=fields):
+                    request = ChatCompletionRequest(
+                        model=model, messages=messages, **fields
+                    )
+                    self.assertTrue(
+                        chat._process_messages(request, False).require_reasoning
+                    )
+                    response = chat._build_chat_response(request, [result], created=0)
+                    choice = response.choices[0]
+                    self.assertIsNone(choice.message.reasoning_content)
+                    self.assertEqual(choice.message.content, "Hello")
+                    self.assertEqual(choice.finish_reason, "stop")
+                    self.assertEqual(response.usage.completion_tokens, len(ids))
+                    self.assertEqual(
+                        response.usage.completion_tokens_details.reasoning_tokens,
+                        len(reasoning_ids),
+                    )
+                    request.stream = True
+                    frames = asyncio.run(stream(request))
+                    deltas = [frame["choices"][0]["delta"] for frame in frames]
+                    self.assertTrue(
+                        all(d.get("reasoning_content") is None for d in deltas)
+                    )
+                    self.assertEqual(
+                        "".join(d.get("content") or "" for d in deltas), "Hello"
+                    )
+                    self.assertEqual(frames[-1]["usage"]["completion_tokens"], len(ids))
+                    self.assertEqual(
+                        frames[-1]["usage"]["completion_tokens_details"][
+                            "reasoning_tokens"
+                        ],
+                        len(reasoning_ids),
+                    )
+
+    def test_hidden_reasoning_auxiliary_channels(self):
+        from starlette.requests import Request
+
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        sentinel = "private-reasoning-z9c413"
+        top = "private-candidate-z9c414"
+        secret_ids = self.tokenizer.encode(sentinel, add_special_tokens=False)
+        raw = sentinel + "</think>Visible"
+        ids = self.tokenizer.encode(raw, add_special_tokens=False) + [
+            self._token("<｜end▁of▁sentence｜>")
+        ]
+        meta = dict(
+            id="chat",
+            weight_version="default",
+            prompt_tokens=3,
+            reasoning_tokens=len(secret_ids),
+            completion_tokens=len(ids),
+            finish_reason={"type": "stop", "matched": ids[-1]},
+            output_token_logprobs=[(-0.2, secret_ids[0], sentinel)],
+            output_token_logprobs_length=1,
+            output_top_logprobs=[[(-0.3, secret_ids[0], top)]],
+            hidden_states=[list(sentinel.encode())],
+            routed_experts=sentinel,
+        )
+        result = {"text": raw, "output_ids": ids, "meta_info": meta}
+        headers = Request(
+            {
+                "type": "http",
+                "headers": [
+                    (b"x-sglext-return-output-ids", b"1"),
+                    (b"x-sglext-ids-framed", b"1"),
+                ],
+            }
+        )
+
+        async def engine(*args):
+            # Split inside reasoning, then finish reasoning and answer together.
+            yield {
+                "text": "",
+                "output_ids": ids[:1],
+                "meta_info": {**meta, "completion_tokens": 1, "finish_reason": None},
+            }
+            yield result
+
+        chat = _serving(
+            self,
+            self.tokenizer,
+            engine=engine,
+            return_output_ids=True,
+            default_chat_template_kwargs={"thinking": True},
+        )
+
+        async def stream(adapted, req):
+            return [
+                chunk
+                async for chunk in chat._generate_chat_stream(adapted, req, headers)
+            ]
+
+        for visibility in (
+            {"include_reasoning": False},
+            {"reasoning": {"exclude": True}},
+        ):
+            for streaming in (False, True):
+                req = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    model="dummy",
+                    logprobs=True,
+                    top_logprobs=1,
+                    return_token_ids=True,
+                    return_output_ids_in_sglext=True,
+                    return_meta_info=True,
+                    return_flat_raw_output_top_logprobs=True,
+                    return_hidden_states=True,
+                    return_routed_experts=True,
+                    stream=streaming,
+                    stream_options={
+                        "include_usage": True,
+                        "include_internal_content": True,
+                    },
+                    **visibility,
+                )
+                self.assertFalse(req.stream_options.include_internal_content)
+                adapted, req = chat._convert_to_internal_request(req, headers)
+                self.assertFalse(adapted.return_logprob)
+                if streaming:
+                    chunks = asyncio.run(stream(adapted, req))
+                    self.assertNotIn("event: sglext_ids", "".join(chunks))
+                    frames = [
+                        json.loads(c[6:]) for c in chunks if c.startswith("data: {")
+                    ]
+                else:
+                    frames = [
+                        chat._build_chat_response(req, [result], created=0).model_dump(
+                            exclude_none=True
+                        )
+                    ]
+                wire = json.dumps(frames)
+                self.assertIn("Visible", wire)
+                for leak in (
+                    sentinel,
+                    top,
+                    json.dumps(list(sentinel.encode())),
+                    json.dumps(ids),
+                ):
+                    self.assertNotIn(leak, wire)
+                for frame in frames:
+                    self.assertFalse((frame.get("sglext") or {}).get("output_ids"))
+                    for choice in frame["choices"]:
+                        for field in (
+                            "logprobs",
+                            "internal_content",
+                            "response_token_ids",
+                            "matched_stop",
+                            "meta_info",
+                            "hidden_states",
+                        ):
+                            self.assertIsNone(choice.get(field))
+                usage = next(f["usage"] for f in reversed(frames) if f.get("usage"))
+                self.assertEqual(usage["completion_tokens"], len(ids))
+                self.assertEqual(
+                    usage["completion_tokens_details"]["reasoning_tokens"],
+                    len(secret_ids),
+                )
+
+    def test_hidden_reasoning_requires_separate_reasoning(self):
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        request = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            include_reasoning=False,
+            separate_reasoning=False,
+        )
+        self.assertIn("separate_reasoning=true", chat._validate_request(request))
+
+    def test_reasoning_controls_override_deployment_default(self):
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(
+            self, self.tokenizer, default_chat_template_kwargs={"thinking": True}
+        )
+        base = "deepseek/deepseek-v4.1-flash-1017"
+        for model in (base, base + ":unc"):
+            for fields, thinking in (
+                ({}, True),
+                ({"reasoning": {"enabled": False}}, False),
+                ({"reasoning_effort": "none"}, False),
+                ({"chat_template_kwargs": {"thinking": False}}, False),
+                (
+                    {
+                        "reasoning": {"enabled": False},
+                        "chat_template_kwargs": {"thinking": True},
+                    },
+                    True,
+                ),
+            ):
+                with self.subTest(model=model, fields=fields):
+                    request = ChatCompletionRequest(
+                        model=model,
+                        messages=[{"role": "user", "content": "hi"}],
+                        **fields,
+                    )
+                    prompt = chat._process_messages(request, False)
+                    self.assertEqual(prompt.require_reasoning, thinking)
+                    self.assertEqual(
+                        prompt.prompt_ids[-1],
+                        self._token("<think>" if thinking else "</think>"),
+                    )
+                    text = "plan</think>Hello" if thinking else "Hello"
+                    eos = self._token("<｜end▁of▁sentence｜>")
+                    result = chat._encoding_output().parse_chat_response(
+                        request=request,
+                        output_ids=self.tokenizer.encode(text, add_special_tokens=False)
+                        + [eos],
+                        finish_reason={"type": "stop", "matched": eos},
+                    )
+                    self.assertEqual(
+                        result[:2], ("plan" if thinking else None, "Hello")
+                    )
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -832,6 +1106,21 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertIn('"additionalProperties": false', loaded)
         (item,) = response.output
         self.assertEqual((item.namespace, item.name), ("crm", "create_ticket"))
+
+    def test_undefined_tool_warning_excludes_name(self):
+        sentinel = "private_undefined_tool_sentinel"
+        respond, _, _ = self._responses()
+        with self.assertLogs(
+            "sglang.srt.parser.deepseek_recipe_output", "WARNING"
+        ) as logs:
+            response = respond(
+                _dsml_call(sentinel, order="A-1"),
+                tools=[SEARCH_TOOL, WEATHER_TOOL],
+                input="hi",
+            )
+        self.assertEqual(response.status, "completed")
+        self.assertIn("undefined function", "".join(logs.output))
+        self.assertNotIn(sentinel, "".join(logs.output))
 
     def test_output_keeps_only_what_the_prompt_allows(self):
         """A call to a tool the prompt does not offer is dropped, streamed or not: an

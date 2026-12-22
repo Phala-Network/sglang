@@ -278,11 +278,11 @@ class NgramEmbeddingManager:
         for req, start in zip(batch.reqs, batch.prefix_lens, strict=True):
             lo = max(0, start - n1)
             ids = req.full_untruncated_fill_ids[lo:start]
-            rows.append(self.engram_hasher.history_row(ids))
+            rows.extend(self.engram_hasher.history_row(ids))
         # The forward stream waits on the schedule stream, which orders this copy.
         batch.engram_history = async_h2d(
             rows, dtype=torch.int32, device=self.engram_hasher.history.device
-        ).view(len(rows), n1)
+        ).view(len(batch.reqs), n1)
 
 
 def update_ngram_token_table_after_sampling(

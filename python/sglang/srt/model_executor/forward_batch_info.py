@@ -48,7 +48,7 @@ import torch
 
 from sglang.kernels.ops.attention.clamp_position import clamp_position
 from sglang.kernels.ops.attention.position import compute_position_triton
-from sglang.kernels.ops.memory.small_copy import write_host_ints
+from sglang.kernels.ops.memory.small_copy import host_ints_to_device, write_host_ints
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
@@ -167,35 +167,6 @@ def _build_forward_token_modalities(
     ).to(device, non_blocking=True)
 
 
-# write_host_ints passes every value as a kernel argument; one launch carries at
-# most this many, so its arguments stay far below the kernel parameter limit.
-_HOST_INTS_PER_LAUNCH = 256
-
-
-def _host_ints_to_device(values: List[int], dtype: torch.dtype, device) -> torch.Tensor:
-    """A 1-D ``dtype`` CUDA tensor holding ``values``, written by kernels that take
-    the values as arguments. Unlike a pinned host-to-device copy, the write never
-    queues on a copy engine behind bulk host-to-device transfers.
-
-    The kernel writes a buffer padded to a power of two (or to whole launches past
-    one launch), so a varying length compiles a bounded set of kernels; the
-    result is the buffer's leading ``len(values)`` elements.
-    """
-    n = len(values)
-    if n == 0:
-        return torch.empty(0, dtype=dtype, device=device)
-    if n <= _HOST_INTS_PER_LAUNCH:
-        size = 1 << (n - 1).bit_length()
-    else:
-        size = -(-n // _HOST_INTS_PER_LAUNCH) * _HOST_INTS_PER_LAUNCH
-    padded = list(values) + [0] * (size - n)
-    out = torch.empty(size, dtype=dtype, device=device)
-    for start in range(0, size, _HOST_INTS_PER_LAUNCH):
-        stop = min(start + _HOST_INTS_PER_LAUNCH, size)
-        write_host_ints((out[start:stop],), (padded[start:stop],))
-    return out[:n]
-
-
 def direct_load_back_ints_to_device(values, device, *, non_blocking=None):
     if (
         is_cuda()
@@ -204,7 +175,7 @@ def direct_load_back_ints_to_device(values, device, *, non_blocking=None):
         and get_disagg().disaggregation_decode_host_receive_threshold < 1
         and get_memory().hicache_io_backend == "direct"
     ):
-        return _host_ints_to_device(values, torch.int64, device)
+        return host_ints_to_device(values, torch.int64, device)
     pin = is_pin_memory_available(device)
     return torch.tensor(values, dtype=torch.int64, pin_memory=pin).to(
         device, non_blocking=pin if non_blocking is None else non_blocking
@@ -213,11 +184,12 @@ def direct_load_back_ints_to_device(values, device, *, non_blocking=None):
 
 def _kernel_writes_metadata(device) -> bool:
     """Whether kernels write the forward's small metadata instead of pinned
-    host-to-device copies: SGLANG_ENABLE_MLP_SYNC_METADATA_FILL, on CUDA."""
+    host-to-device copies: SGLANG_ENABLE_MLP_SYNC_METADATA_FILL or
+    SGLANG_OPT_H2D_INTS_BY_KERNEL, on CUDA."""
     return (
         envs.SGLANG_ENABLE_MLP_SYNC_METADATA_FILL.get()
-        and torch.device(device).type == "cuda"
-    )
+        or envs.SGLANG_OPT_H2D_INTS_BY_KERNEL.get()
+    ) and torch.device(device).type == "cuda"
 
 
 def _maybe_build_forward_token_modalities(
@@ -341,13 +313,15 @@ def _attn_tp_local_shard_bounds(
 ) -> Tuple[int, int]:
     """(tokens_per_rank, rank_offset) of this attn-TP rank's slice of the sequence.
 
-    A replicated (non-sharded) forward keeps the full range on every rank.
+    A replicated (non-sharded) forward keeps the full range on every rank. An
+    uneven split matches torch.tensor_split: the first ranks get one extra row.
     """
     if not sharded:
         return num_tokens_per_dp, 0
     parallel = get_parallel()
-    tokens_per_rank = num_tokens_per_dp // parallel.attn_tp_size
-    return tokens_per_rank, tokens_per_rank * parallel.attn_tp_rank
+    rank = parallel.attn_tp_rank
+    width, extra = divmod(num_tokens_per_dp, parallel.attn_tp_size)
+    return width + int(rank < extra), rank * width + min(rank, extra)
 
 
 def compute_local_num_token_non_padded(
@@ -358,15 +332,11 @@ def compute_local_num_token_non_padded(
 ) -> torch.Tensor:
     """Compute local non-padded token count for this attention-TP rank.
 
-    Converts a global count (across all TP ranks) to a local count for this rank.
-    The "global" scope is within the current DP rank; DP is handled via num_tokens_per_dp.
-
-    ``num_tokens_per_dp`` is the padded bucket width for the DP group, so each rank
-    owns a contiguous ``chunk = num_tokens_per_dp // attn_tp_size`` slice: the local
-    count is ``clamp(global - chunk * attn_tp_rank, 0, chunk)``. The padded bucket
-    (not ``ceil(real / attn_tp_size)``) sets the chunk, so a trailing rank can own
-    zero real tokens. ``sharded`` False returns the global count unchanged
-    (replicated).
+    The global count covers all attention-TP ranks in the current DP group.
+    For a sharded batch, the padded DP bucket is split like ``torch.tensor_split``.
+    The first ``num_tokens_per_dp % attn_tp_size`` ranks get one extra row.
+    Each rank counts ``clamp(global - rank_offset, 0, rank_width)`` live rows.
+    A replicated batch uses the entire bucket on every rank.
     """
     tokens_per_rank, rank_offset = _attn_tp_local_shard_bounds(
         num_tokens_per_dp, sharded=sharded
@@ -1336,10 +1306,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     # Written by kernels: a pinned host-to-device copy would queue
                     # on the copy engine behind bulk transfers (such as host KV
                     # load-backs) and hold up this forward.
-                    ret.extend_seq_lens = _host_ints_to_device(
+                    ret.extend_seq_lens = host_ints_to_device(
                         extend_seq_lens, torch.int32, device
                     )
-                    ret.extend_prefix_lens = _host_ints_to_device(
+                    ret.extend_prefix_lens = host_ints_to_device(
                         extend_prefix_lens, torch.int32, device
                     )
                 else:
@@ -1493,8 +1463,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             num_tokens = 0
         if enable_num_token_non_padded():
             if _kernel_writes_metadata(device):
-                # A kernel writes the 0-dim count; see _host_ints_to_device.
-                self.global_num_token_non_padded = _host_ints_to_device(
+                # A kernel writes the 0-dim count; see host_ints_to_device.
+                self.global_num_token_non_padded = host_ints_to_device(
                     [num_tokens], torch.int32, device
                 ).squeeze(0)
             else:

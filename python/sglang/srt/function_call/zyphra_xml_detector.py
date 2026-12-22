@@ -418,7 +418,7 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
             if _validate_tool_call(call, tools):
                 calls.append(call)
             else:
-                logger.warning("Dropping undeclared or invalid tool call: %s", name)
+                logger.warning("Dropping undeclared or invalid tool call")
         return calls if pos else None
 
     def _parse(

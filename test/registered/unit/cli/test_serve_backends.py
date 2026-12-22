@@ -597,6 +597,14 @@ class TestCliGuide(CustomTestCase):
                 self.assertEqual(stdout, recipe["command"] + "\n")
                 self.assertNotIn("--dry-run", stderr)
 
+    def test_terminal_hides_seed_but_launches_with_it(self):
+        seed = "3949281735"
+        launch, stdout, stderr, _ = self._guide(
+            QWEN, device=H200, gpus=4, answers=[f"--random-seed {seed}", ""]
+        )
+        self.assertIn(seed, launch.call_args.args[1])
+        self.assertNotIn(seed, stdout + stderr)
+
     def test_terminal_asks_flag_edits_of_the_default_mode(self):
         """The Guide never asks for a mode: every answer here is a flag edit."""
         recipe = _recipe(QWEN, "h200", "low-latency")

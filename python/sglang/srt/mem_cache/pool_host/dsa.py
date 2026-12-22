@@ -44,11 +44,12 @@ if _is_cuda or _is_hip:
         transfer_kv_all_layer_direct_lf_pf,
         transfer_kv_all_layer_mla,
         transfer_kv_all_layer_mla_lf_pf,
-        transfer_kv_direct,
         transfer_kv_per_layer_direct_pf_lf,
         transfer_kv_per_layer_mla,
         transfer_kv_per_layer_mla_pf_lf,
     )
+
+    from sglang.srt.mem_cache.pool_host.direct import transfer_kv_direct
 elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
         transfer_kv_all_layer_direct_lf_pf,
@@ -219,14 +220,18 @@ class DSAIndexerPoolHost(HostKVCache):
     def destroy(self):
         if self._destroyed:
             return
+        super().destroy()
         if not self._is_dummy and self.pin_memory and (_is_cuda or _is_hip):
             _cuda_host_unregister(self.index_k_with_scale_buffer)
         self.index_k_with_scale_buffer = None
         self.index_k_data_refs = []
-        super().destroy()
 
     def _is_device_layer_sharded(self, device_pool=None) -> bool:
         return self._layer_sharded
+
+    def direct_transfer_samples(self):
+        if not self._is_dummy and self.packed_device_index_buffers:
+            yield self.index_k_data_refs[0], self.packed_device_index_buffers[0], 1
 
     def get_size_per_token(self):
         return self.size_per_token

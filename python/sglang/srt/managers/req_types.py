@@ -149,6 +149,7 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     processor_fingerprint: Optional[str] = None
     # Caller routing label (routing metadata only; never part of identity).
     routing_label: Optional[str] = None
+    embedding_cache_salt: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.hash is not None and not 0 <= self.hash <= _MM_HASH_MASK:
@@ -204,6 +205,17 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
         """The full identity, shared by embedding caching and batch dedup."""
         self.set_pad_value()
         return self.identity
+
+    @property
+    def embedding_cache_key(self) -> bytes:
+        """Scope embedding reuse without changing the radix padding proof."""
+        if self.embedding_cache_salt:
+            from sglang.srt.multimodal.cache.digest import structured_digest
+
+            return structured_digest(
+                ("embedding", self.embedding_cache_salt, self.cache_key)
+            )
+        return self.cache_key
 
     def clear_identity(self) -> None:
         """Invalidate all derived state after slicing or replacing a feature."""

@@ -288,6 +288,11 @@ class AttentionBackend(ABC):
         """Decode graph variants to capture, or None for one graph per batch size."""
         return None
 
+    def captures_prefill_attention(self) -> bool:
+        """Whether the current forward's attention runs inside the breakable prefill
+        graph, through ``forward_captured_prefill``, instead of at an eager break."""
+        return False
+
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         """Declare where this backend's scheduler-shared reads end per mode.
         Override only for audited deviations from this conservative default."""

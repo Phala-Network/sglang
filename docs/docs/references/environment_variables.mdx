@@ -164,6 +164,14 @@ SGLang supports various environment variables that can be used to configure its 
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
+| `SGLANG_DSPARK_ENABLE_ASYNC_D2H` | Offload DSPARK result copies to the overlap worker under NVIDIA Confidential Computing. Set to `0` for inline copies. Hidden-state batches always copy inline. | `true` |
+| `SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT` | Copy the DSPARK verify graph's accept outputs out in one launch instead of six. | `false` |
+| `SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER` | Gather the committed lengths and bonus tokens of a DSPARK static verify step in one launch. Applies only with `SGLANG_OPT_DSV41_DSPARK_POST_FOLD`. | `false` |
+| `SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS` | Skip the second copy of the DSPARK verify token ids and positions when the replay reads the same tensors the planning step already copied. Set to `0` to copy them again. | `true` |
+| `SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD` | DeepSeek-V4.1 prefill graph: pad the candidate source's rows before building its block table and DeepGEMM schedule. Set to `0` to build both for the live rows and again for the padded rows. | `true` |
+| `SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS` | Experimental. DeepSeek-V4.1 breakable prefill graph on CUDA with ratios 0, 1 and 2: buckets up to this many tokens run paged FlashMLA attention inside the graph instead of ending a graph segment in every layer. Unsupported with HiCache, HiSparse, a request window, or attention DP or CP. | `0` |
+| `SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS` | Experimental. DeepSeek-V4.1 breakable prefill graph on CUDA with ratios 1 and 2: project the compressor and candidate indexer inputs inside the graph over every bucket row, instead of at one eager break per source layer. The late-layer tail keeps its breaks. Unsupported with attention DP or CP. | `false` |
+| `SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES` | DeepSeek-V4.1 sparse prefill: layers that read the same index source's top-k share one combined top-k and SWA index table. Set to `0` to rebuild it in every layer. | `true` |
 | `SGLANG_USE_AITER` | Use AITER optimize implementation | `false` |
 | `SGLANG_ROCM_USE_MULTI_STREAM` | Allocate alt CUDA/HIP stream on ROCm/AITER to overlap shared and routed experts in DeepseekV2 MoE. Requires the HIP env `GPU_MAX_HW_QUEUES>=5` (default `4`, the cap on HSA/ROCr HW queues HIP creates) so the alt stream gets its own queue instead of serializing with the main stream. Best paired with `--deepep-mode low_latency` so Mori's AsyncLL kernel offloads dispatch/combine to copy engines and frees CUs. | `false` |
 | `SGLANG_MOE_PADDING` | Enable MoE padding (sets padding size to 128 if value is `1`, often set to `1` in Docker builds) | `false` |
@@ -273,7 +281,6 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DETECT_SLOW_RANK` | Detect and report ranks that fall behind during collective ops. | `false` |
 | `SGLANG_ENABLE_RANK_CONSENSUS_CHECKER` | Check for PP/TP-rank divergence.  Kill the server when divergence occurs.  Helpful for trouble-shooting server hangs issues. | `False` |
 | `SGLANG_FORCE_SHUTDOWN` | Force an immediate process-group shutdown on exit. | `false` |
-| `SGLANG_PYSPY_DUMP_BEFORE_CRASH` | Capture a py-spy stack dump of all processes before crashing. | `true` |
 | `SGLANG_CUDA_COREDUMP` | Enable CUDA coredump generation (auto-injects the required `CUDA_*` env vars). | `false` |
 | `SGLANG_CUDA_COREDUMP_DIR` | Directory for CUDA coredumps. If unset, resolves to `RUNNER_TEMP` in CI, else `/tmp`. | Not set |
 | `SGLANG_CUDA_COREDUMP_BEFORE_CRASH` | Trigger a CUDA coredump before crashing. | `true` |
@@ -312,6 +319,7 @@ SGLang supports various environment variables that can be used to configure its 
 | --- | --- | --- |
 | `SGLANG_LOG_GC` | Log Python garbage-collection pauses. | `false` |
 | `SGLANG_LOG_FORWARD_ITERS` | Log each forward iteration. | `false` |
+| `SGLANG_LOG_PREFILL_GRAPH_TIMING` | Log host and device time per segment and graph break for each breakable prefill CUDA graph replay. A second line holds the raw marks as JSON for `test/manual/perf/prefill_graph_timing.py`. Lines hold the bucket size and no request data. A pass is logged when a later graph prefill starts. | `false` |
 | `SGLANG_LOG_MS` | Log per-step timing in milliseconds. | `false` |
 | `SGLANG_LOG_REQUEST_EXCEEDED_MS` | Log requests whose processing time exceeds this many milliseconds. `-1` disables. | `-1` |
 | `SGLANG_LOG_SCHEDULER_STATUS_TARGET` | Target (e.g. a file path) for periodic scheduler-status logging. | `""` |
@@ -339,6 +347,8 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_RADIX_FORCE_MISS` | Force radix-cache misses (debugging/benchmarking). | `false` |
 | `SGLANG_SCHEDULER_SKIP_ALL_GATHER` | Skip the scheduler all-gather step. | `false` |
 | `SGLANG_ENABLE_WAR_BARRIER` | Force-enable the write-after-read barrier for the overlap and pipeline-parallel schedulers even when CUDA is not detected (e.g. AMD/ROCm). On CUDA, and with `--enable-unified-memory` on any device, the barrier is always enabled. | `false` |
+| `SGLANG_OPT_H2D_INTS_BY_KERNEL` | CUDA only: write host integer lists of up to 256 values, and the forward's small metadata, with a kernel launch instead of a host-to-device copy. Under Confidential Computing those copies come from pageable memory and wait for all work queued on the stream. | `false` |
+| `SGLANG_OPT_PREFILL_IDS_SIDE_STREAM` | CUDA only: copy a prefill's input ids to the GPU on a stream of their own, so that a copy from pageable memory (Confidential Computing) does not wait for the previous forward. | `false` |
 | `SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM` | In pipeline parallel, skip output send/recv when a batch is entirely non-final chunked-prefill requests. | `false` |
 | `SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION` | Kill the whole process group when the scheduler raises an exception. | `false` |
 | `SGLANG_REQUEST_STATE_WAIT_TIMEOUT` | Tokenizer-manager request-state wait timeout (seconds). | `4` |

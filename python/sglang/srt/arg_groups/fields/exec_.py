@@ -222,9 +222,10 @@ class ExecFeatures(msgspec.Struct):
         Arg(
             help="Enable DeepSeek-V4.1 decoder SWA bounded replay. Defaults on "
             "for supported configurations. Not numerically equivalent to full "
-            "prefill; requests for prompt logprobs compute every prompt row. Use "
-            "--no-enable-decoder-swa-bounded-replay to retain full prefill, e.g. "
-            "for RL rollouts whose logprobs must match the trainer.",
+            "prefill; requests for prompt logprobs compute every prompt row and "
+            "skip the prefix cache. Use --no-enable-decoder-swa-bounded-replay to "
+            "retain full prefill, e.g. for RL rollouts whose logprobs must match "
+            "the trainer.",
             action=argparse.BooleanOptionalAction,
             resolvable=True,
         ),
@@ -1339,7 +1340,7 @@ class ExecOffload(msgspec.Struct):
         Optional[Dict[str, Any]],
         Arg(
             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
-            "'placement' gpu|cpu (device memory or host memory; on NPU, "
+            "'placement' gpu|cpu|cpu_private (device, host, or private unregistered host memory; on NPU, "
             "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
             "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "

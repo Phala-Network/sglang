@@ -178,6 +178,7 @@ class GraphCapture(msgspec.Struct, frozen=True, kw_only=True):
     memory_phase: str
     memory_usage_gb: float
     capture_time: float
+    replay_reserve_bytes: int = 0
 
     @property
     def memory_usage(self) -> dict[str, float]:
@@ -494,6 +495,11 @@ def capture_cuda_graphs(
 
     if finalize:
         finalize_cuda_graph_capture(model_runner)
+    if prefill.replay_reserve_bytes:
+        free = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
+        _check_prefill_memory(
+            "after graph initialization", free, prefill.replay_reserve_bytes
+        )
 
     return CudaGraphsCapture(eager_runner=eager_runner, prefill=prefill, decode=decode)
 
@@ -518,6 +524,87 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
         model_runner.canary_manager.mark_init_finished()
 
 
+def _check_prefill_memory(phase: str, free_gib: float, required: int) -> None:
+    if required > free_gib * (1 << 30):
+        raise RuntimeError(
+            f"DeepSeek V4.1 prefill requires {required / (1 << 30):.2f} GiB "
+            f"{phase}, only {free_gib:.2f} GiB free. "
+            "Reduce --cuda-graph-max-bs-prefill or disable prefill capture."
+        )
+
+
+def _prefill_memory_bytes(
+    config,
+    ratios,
+    *,
+    rows: int,
+    requests: int,
+    context: int,
+    page_size: int,
+    attn_tp: int,
+    c4_budget: int,
+    graph_attention_rows: int = 0,
+    graph_projections: bool = False,
+) -> tuple[int, int]:
+    """Shared capture allocations and transient replay headroom per CUDA rank."""
+    from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_row_bytes
+
+    shared = reserve = 0
+    if 4 in ratios:
+        # PagedIndexerMetadata cannot chunk C4 logits during capture.
+        reserve = rows * mqa_logits_row_bytes((context + 3) // 4)
+        if reserve > c4_budget:
+            raise RuntimeError(
+                f"DeepSeek V4.1 prefill C4 indexer scratch requires {reserve / (1 << 30):.2f} GiB, "
+                f"static budget {c4_budget / (1 << 30):.2f} GiB. "
+                "Reduce --cuda-graph-max-bs-prefill or disable prefill capture."
+            )
+
+    low = {1, 2}.intersection(ratios)
+    if not low:
+        return shared, reserve
+
+    from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
+        _DEEP_GEMM_SCORE_BUDGET_BYTES,
+    )
+
+    # FlashMLA shares one BF16 padded query across serial buckets. The
+    # projections and int32 raw/page outputs persist once per ratio.
+    local_heads = config.num_attention_heads // attn_tp
+    padded_heads = 64 if local_heads <= 64 else config.num_attention_heads
+    if attn_tp > 1 and padded_heads != local_heads:
+        shared += rows * padded_heads * config.head_dim * 2
+    if graph_attention_rows:
+        # Padding flags, SWA indices and lengths, then one layer's BF16 output and
+        # FP32 LSE; the graph pool reuses the latter two from layer to layer.
+        attention_rows = min(rows, graph_attention_rows)
+        shared += rows + attention_rows * (config.sliding_window + 1) * 4
+        shared += attention_rows * padded_heads * (config.head_dim * 2 + 4)
+    if graph_projections:
+        # Padding flags, then one layer's queries before and after RoPE; the graph
+        # pool reuses those from layer to layer.
+        shared += rows + 2 * rows * config.index_n_heads * config.index_head_dim * 2
+    for ratio in low:
+        qw = config.index_n_heads * (config.index_head_dim + 1) * 2
+        kv = config.head_dim * (2 if ratio == 1 else 8)
+        shared += rows * (qw + kv + 2 * config.index_topk * 4)
+
+    # Persistent gather/position/scatter and two cache locations. Live
+    # metadata may grow to the full prefix width on a bucket change.
+    tail = requests * config.sliding_window
+    shared += tail * (4 * 8 + 4)
+    pages = (context + page_size - 1) // page_size
+    metadata = (rows + min(rows, tail)) * (pages + config.sliding_window) * 4
+    blocks = getattr(config, "candidate_topk_blocks", 0) or 0
+    table = rows * (2 * blocks + 1) * 4 if blocks else 0
+    shared += table
+    # Published and gathered tables coexist during refresh. Dense scoring
+    # is tiled. Sparse consumers run separately over the selected blocks.
+    sparse = rows * blocks * (getattr(config, "candidate_block_size", 0) or 0) * 2
+    workspace = max(_DEEP_GEMM_SCORE_BUDGET_BYTES, sparse, 2 * table)
+    return shared, metadata + max(reserve, workspace)
+
+
 def capture_prefill_graph(
     *,
     model_runner: ModelRunner,
@@ -529,6 +616,8 @@ def capture_prefill_graph(
     memory_phase = "draft_prefill" if model_runner.is_draft_worker else "prefill"
     role = "draft" if model_runner.is_draft_worker else "target"
 
+    replay_reserve = 0
+
     def result(
         runner: Optional[BaseRunner],
         memory_usage_gb: float = 0,
@@ -537,6 +626,7 @@ def capture_prefill_graph(
         return GraphCapture(
             runner=runner,
             memory_phase=memory_phase,
+            replay_reserve_bytes=replay_reserve,
             memory_usage_gb=memory_usage_gb,
             capture_time=capture_time,
         )
@@ -769,7 +859,46 @@ def capture_prefill_graph(
         f"avail mem={before_mem:.2f} GB"
     )
 
-    prefill_runner = PrefillCudaGraphRunner(model_runner)
+    if (
+        prefill_backend == Backend.BREAKABLE
+        and model_runner.device == "cuda"
+        and getattr(
+            getattr(model_runner.model_config, "hf_config", None), "model_type", None
+        )
+        == "deepseek_v41"
+    ):
+        from sglang.srt.layers.attention.mqa_logits_utils import (
+            mqa_logits_static_budget_bytes,
+        )
+
+        ratios = model_runner.token_to_kv_pool.present_ratios
+        shared, replay_reserve = _prefill_memory_bytes(
+            model_runner.model_config.hf_text_config,
+            ratios,
+            rows=max(capture_num_tokens),
+            requests=model_runner.server_args.max_running_requests
+            or max_capture_requests,
+            context=context_length,
+            page_size=model_runner.page_size,
+            attn_tp=get_parallel().attn_tp_size,
+            c4_budget=mqa_logits_static_budget_bytes(device_index=model_runner.gpu_id)
+            if 4 in ratios
+            else 0,
+            graph_attention_rows=envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS.get(),
+            graph_projections=envs.SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS.get(),
+        )
+        _check_prefill_memory("before capture", before_mem, shared + replay_reserve)
+        torch.cuda.reset_peak_memory_stats(model_runner.gpu_id)
+        reserved_before = torch.cuda.memory_reserved(model_runner.gpu_id)
+
+    try:
+        prefill_runner = PrefillCudaGraphRunner(model_runner)
+    except torch.cuda.OutOfMemoryError as exc:
+        raise torch.cuda.OutOfMemoryError(
+            f"{capture_name} graph capture exceeded available memory "
+            f"({before_mem:.2f} GiB before capture, max bucket {max(capture_num_tokens)}). "
+            "Reduce --cuda-graph-max-bs-prefill or disable prefill capture."
+        ) from exc
 
     after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     mem_usage = before_mem - after_mem
@@ -779,6 +908,21 @@ def capture_prefill_graph(
         f"elapsed={capture_time:.2f} s, "
         f"mem usage={mem_usage:.2f} GB, avail mem={after_mem:.2f} GB."
     )
+    if replay_reserve:
+        peak = torch.cuda.max_memory_reserved(model_runner.gpu_id) - reserved_before
+        # Keep enough free memory to repeat the measured transient peak
+        # after decode capture, even if it exceeds the shape-based estimate.
+        transient = torch.cuda.max_memory_reserved(
+            model_runner.gpu_id
+        ) - torch.cuda.memory_reserved(model_runner.gpu_id)
+        replay_reserve = max(replay_reserve, transient)
+        logger.info(
+            "Prefill peak reserved growth %.2f GiB, replay reserve %.2f GiB",
+            peak / (1 << 30),
+            replay_reserve / (1 << 30),
+        )
+        _check_prefill_memory("at capture peak", before_mem, peak)
+        _check_prefill_memory("after prefill capture", after_mem, replay_reserve)
     return result(prefill_runner, mem_usage, capture_time)
 
 

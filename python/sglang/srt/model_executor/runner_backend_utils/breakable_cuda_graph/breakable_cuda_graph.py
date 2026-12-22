@@ -42,6 +42,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.segment_timer import (
+    SegmentTimer,
+)
 from sglang.srt.utils import get_device_module, is_hip, is_mlu, is_musa, is_npu, is_xpu
 
 if TYPE_CHECKING:
@@ -304,6 +307,8 @@ def eager_on_graph(
         return lambda inner: inner
 
     def decorator(inner: Callable):
+        # The timer labels a break by the name of its registered callable.
+        @functools.wraps(inner)
         def run(*args, **kwargs) -> None:
             out = inner(*args, **kwargs)
             assert out is None, (
@@ -349,6 +354,7 @@ def eager_on_graph(
                 if pass_output:
                     captured_kwargs["out"] = captured_output
 
+                @functools.wraps(inner)
                 def replay_fn():
                     new_out = inner(*captured_args, **captured_kwargs)
                     _copy_into_output(captured_output, new_out)
@@ -362,6 +368,11 @@ def eager_on_graph(
         return functools.update_wrapper(_EagerOnGraphCallable(wrapper, inner), inner)
 
     return decorator(fn) if fn is not None else decorator
+
+
+def _break_name(callback: Callable[[], Any]) -> str:
+    fn = callback.func if isinstance(callback, functools.partial) else callback
+    return fn.__name__
 
 
 class BreakableCUDAGraph:
@@ -380,7 +391,7 @@ class BreakableCUDAGraph:
         self._hicache_graph_events = hicache_graph_events
         self._hicache_wait_nodes = []
 
-    def replay(self) -> None:
+    def replay(self, *, timer: SegmentTimer | None = None) -> None:
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
         try:
@@ -390,8 +401,12 @@ class BreakableCUDAGraph:
                 )
             for i, seg in enumerate(self._segments):
                 seg.replay()
+                if timer is not None:
+                    timer.mark("segment")
                 if i < len(self._break_fns):
                     self._break_fns[i]()
+                    if timer is not None:
+                        timer.mark(_break_name(self._break_fns[i]))
         finally:
             _current_stream_var.reset(token)
 

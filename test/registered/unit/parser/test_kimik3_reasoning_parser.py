@@ -66,7 +66,7 @@ def test_non_stream_tools_channel_passthrough() -> None:
         "<|close|>call<|sep|>"
         f"{TOOLS_CLOSE}"
     )
-    detector = KimiK3Detector(force_reasoning=True)
+    detector = KimiK3Detector(force_reasoning=True, tool_call_parser_active=True)
     result = detector.detect_and_parse(
         f"thought{THINK_CLOSE}{RESPONSE_OPEN}reply{RESPONSE_CLOSE}{tools_channel}"
     )
@@ -136,7 +136,7 @@ def test_streaming_tools_channel_passthrough() -> None:
         "<|close|>call<|sep|>"
         f"{TOOLS_CLOSE}"
     )
-    detector = KimiK3Detector(force_reasoning=True)
+    detector = KimiK3Detector(force_reasoning=True, tool_call_parser_active=True)
     text = f"thought{THINK_CLOSE}{RESPONSE_OPEN}reply{RESPONSE_CLOSE}{tools_channel}"
     reasoning, content = _stream(detector, _chunks(text, 5))
     assert reasoning == "thought"
@@ -161,6 +161,48 @@ _TOOLS_CHANNEL = (
 )
 
 
+@pytest.mark.parametrize(
+    ("text", "answer"),
+    [
+        (TOOLS_OPEN, ""),
+        (f"{RESPONSE_OPEN}4{RESPONSE_CLOSE}{TOOLS_OPEN}", "4"),
+        (_TOOLS_CHANNEL, ""),
+        (f"{_TOOLS_CHANNEL}{RESPONSE_OPEN}after{RESPONSE_CLOSE}", "after"),
+    ],
+)
+def test_unparsed_tools_channel_is_hidden(text: str, answer: str) -> None:
+    """Without a tool parser, raw XTML calls used to reach the answer."""
+    text = f"thought{THINK_CLOSE}{text}"
+    result = KimiK3Detector(stream_reasoning=False).detect_and_parse(text)
+    assert (result.reasoning_text, result.normal_text) == ("thought", answer)
+    for split in range(len(text) + 1):
+        chunks = [text[:split], text[split:]]
+        assert _stream_with_finish(KimiK3Detector(), chunks) == ("thought", answer)
+
+
+def test_unparsed_tools_channel_truncated_at_finish() -> None:
+    """A generation limit inside the tools opener must not expose its prefix."""
+    for end in range(1, len(TOOLS_OPEN)):
+        text = f"{THINK_CLOSE}answer{TOOLS_OPEN[:end]}"
+        assert KimiK3Detector().detect_and_parse(text).normal_text == "answer"
+        assert _stream_with_finish(KimiK3Detector(), list(text)) == ("", "answer")
+        direct = "thought" + TOOLS_OPEN[:end]
+        assert KimiK3Detector().detect_and_parse(direct).reasoning_text == "thought"
+        detector = KimiK3Detector(stream_reasoning=False, force_nonempty_content=True)
+        assert _stream_with_finish(detector, list(direct)) == ("thought", "")
+
+
+def test_skipped_think_replay_excludes_unparsed_tools() -> None:
+    """A late think close after a hidden call must not replay the answer twice."""
+    detector = KimiK3Detector(force_nonempty_content=True)
+    assert detector.parse_streaming_increment("reply").reasoning_text == "reply"
+    result = detector.parse_streaming_increment(RESPONSE_CLOSE + TOOLS_OPEN)
+    assert result.normal_text == "reply"
+    assert detector.replayed_reasoning_chars == len("reply")
+    tail = "payload" + TOOLS_CLOSE + THINK_CLOSE + MESSAGE_CLOSE
+    assert _stream_with_finish(detector, list(tail)) == ("", "")
+
+
 def test_non_stream_tools_channel_before_think_close_is_not_reasoning() -> None:
     """A tools channel emitted inside the think block, with think closing after
     it, must still reach the tool-call parser.
@@ -169,7 +211,7 @@ def test_non_stream_tools_channel_before_think_close_is_not_reasoning() -> None:
     model from opening the tools channel first. Splitting on think_end put the
     whole call in reasoning_text, dropping it with no log line.
     """
-    detector = KimiK3Detector(force_reasoning=True)
+    detector = KimiK3Detector(tool_call_parser_active=True, force_reasoning=True)
     result = detector.detect_and_parse(
         f"thought{_TOOLS_CHANNEL}{THINK_CLOSE}{MESSAGE_CLOSE}"
     )
@@ -179,7 +221,7 @@ def test_non_stream_tools_channel_before_think_close_is_not_reasoning() -> None:
 
 @pytest.mark.parametrize("chunk_size", [1, 3, 7, 1000])
 def test_streaming_tools_channel_before_think_close(chunk_size: int) -> None:
-    detector = KimiK3Detector(force_reasoning=True)
+    detector = KimiK3Detector(tool_call_parser_active=True, force_reasoning=True)
     text = f"thought{_TOOLS_CHANNEL}{THINK_CLOSE}{MESSAGE_CLOSE}"
     reasoning, content = _stream(detector, _chunks(text, chunk_size))
     assert reasoning == "thought"
@@ -219,7 +261,7 @@ def test_non_stream_skipped_think_before_tools_keeps_reply_as_content(
     suffix: str,
 ) -> None:
     """A later think-close cannot reclassify a response closed before tools."""
-    detector = KimiK3Detector(force_reasoning=True)
+    detector = KimiK3Detector(tool_call_parser_active=True, force_reasoning=True)
     text = f"{_SKIPPED_THINK_REPLY}{RESPONSE_CLOSE}{_TOOLS_CHANNEL}{suffix}"
     result = detector.detect_and_parse(text)
     assert result.reasoning_text == ""
@@ -253,7 +295,11 @@ def test_streaming_skipped_think_before_tools_is_chunk_independent(
     stream_reasoning: bool, chunk_size: int | None
 ) -> None:
     """Response/tool routing is invariant to chunking and reasoning buffering."""
-    detector = KimiK3Detector(force_reasoning=True, stream_reasoning=stream_reasoning)
+    detector = KimiK3Detector(
+        tool_call_parser_active=True,
+        force_reasoning=True,
+        stream_reasoning=stream_reasoning,
+    )
     text = f"{_SKIPPED_THINK_REPLY}{RESPONSE_CLOSE}{_TOOLS_CHANNEL}"
     chunks = [text] if chunk_size is None else _chunks(text, chunk_size)
     reasoning, content = _stream(detector, chunks)

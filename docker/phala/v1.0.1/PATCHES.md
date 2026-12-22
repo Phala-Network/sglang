@@ -53,6 +53,7 @@ and operator inspection of the off-to-on prompt-logprob shift.
 
 | Patch and reason | Main files | Switch and previous behavior | Regression guard | Origin | Drop when | Evidence |
 |---|---|---|---|---|---|---|
+| Hide raw K3 tools channels when no tool parser consumes them | `parser/reasoning_parser.py` | none, unparsed calls leaked into content | `test_kimik3_reasoning_parser.py`, `test_serving_chat.py` | Phala-only, related upstream #44714 | Upstream covers missing tools and disabled tool choice in both response modes | Reproduced by a test |
 | Load the fixed output adapter, preserve projection masks and MoE tail routing under graph replay | `lora/kimi_k31.py`, `models/kimi_k3.py`, `kernels/ops/lora/dense/kimi_output.py` | none, carried from r13 | `test_kimi_output.py` | Phala-only #159 9346625462 | Upstream supports the same adapter shape, mask and slot contract | Reproduced by a test |
 | Bind adapter identity to cache and native request keys, reject forged slots | `lora/lora_manager.py`, `managers/{req,tokenizer_manager}.py` | none | `test_native_request_keys.py`, `test_kimi_output.py` | Phala-only #159 9346625462 | Native and HTTP routes enforce the same namespace and adapter admission upstream | Reproduced by a test |
 | Keep r13 KV numerics instead of the new automatic DSA backend | `check_kimi.py` | `--dsa-prefill-backend flashmla_kv` and `--dsa-decode-backend flashmla_kv` | `check_kimi.py` and r13 token comparison | Phala-only profile #174 d599c41721 | Alternative backend passes output, KV and memory checks | Source reasoning only |

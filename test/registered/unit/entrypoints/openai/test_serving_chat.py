@@ -5789,6 +5789,49 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         for choice in increments:
             self.assertEqual(choice["internal_content"], [{"token_ids": [0]}])
 
+    def test_kimi_k3_tools_channel_requires_active_parser(self):
+        """Unconsumed tools markup used to appear in chat content."""
+        self.chat.reasoning_parser = self.chat.tool_call_parser = "kimi_k3"
+        self.template_manager.force_reasoning = True
+        tools = [{"type": "function", "function": {"name": "python"}}]
+        text = (
+            "thought<|close|>think<|sep|><|open|>response<|sep|>4<|close|>response<|sep|>"
+            f'{TOOLS_OPEN}<|open|>call tool="python" index="1"<|sep|>'
+            f"<|close|>call<|sep|>{TOOLS_CLOSE}"
+        )
+        for options in (
+            {},
+            dict(tools=tools, tool_choice="none"),
+            dict(tools=tools, tool_choice="auto"),
+        ):
+            with self.subTest(options=options):
+                active = options.get("tool_choice") == "auto"
+                finish = "tool_calls" if active else "stop"
+                event = self._event(
+                    text=text, finish={"type": "stop"}, weight_version="test"
+                )
+                req = self._req(stream=False, **options)
+                choice = self.chat._build_chat_response(req, [event], 0).choices[0]
+                self.assertEqual(choice.message.content, "4")
+                self.assertEqual(choice.message.reasoning_content, "thought")
+                self.assertEqual(choice.finish_reason, finish)
+                names = [call.function.name for call in choice.message.tool_calls or []]
+                self.assertEqual(names, ["python"] if active else [])
+
+                events = [
+                    self._event(text=text[i : i + 7]) for i in range(0, len(text), 7)
+                ]
+                events[-1]["meta_info"]["finish_reason"] = {"type": "stop"}
+                frames = self._frames(self._stream(events, self._req(**options)))
+                choices = [c for frame in frames for c in frame["choices"]]
+                deltas = [c["delta"] for c in choices]
+                self.assertEqual("".join(d.get("content") or "" for d in deltas), "4")
+                self.assertEqual(choices[-1]["finish_reason"], finish)
+                calls = [call for d in deltas for call in d.get("tool_calls") or []]
+                self.assertEqual(bool(calls), active)
+                if active:
+                    self.assertEqual(calls[0]["function"]["name"], "python")
+
     def test_truncated_tool_header_does_not_synthesize_arguments(self):
         self.chat.tool_call_parser = "kimi_k3"
         req = self._req(tools=[{"type": "function", "function": {"name": "python"}}])

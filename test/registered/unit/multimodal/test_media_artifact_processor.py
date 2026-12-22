@@ -299,12 +299,25 @@ class TestMediaArtifactProcessor(CustomTestCase):
                     self.assertTrue(torch.all(composited == 255).item())
 
     def test_default_image_decoder_rejects_lazy_pil_failure(self):
+        from unittest.mock import patch
+
         malformed_png = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLJSwAAAABJRU5ErkJggg=="
         )
         processor = MediaArtifactCacheMixin()
         processor.gpu_image_decode = False
         processor.apply_exif_orientation = True
+
+        with (
+            patch(
+                "sglang.srt.multimodal.media_artifacts.base.load_image",
+                side_effect=ValueError("CANARY_DECODER"),
+            ),
+            self.assertRaisesRegex(ValueError, "^Could not decode image$") as error,
+        ):
+            processor.decode_media_snapshot(snapshot_media(b"fetched"), Modality.IMAGE)
+        self.assertIsNone(error.exception.__context__)
+        self.assertNotIn("CANARY_DECODER", str(error.exception.__cause__))
 
         with self.assertRaisesRegex(ValueError, "Could not decode image"):
             processor.decode_media_snapshot(

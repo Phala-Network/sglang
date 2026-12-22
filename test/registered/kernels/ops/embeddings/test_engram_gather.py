@@ -1,3 +1,4 @@
+import os
 import sys
 
 import pytest
@@ -17,14 +18,14 @@ _BLOCK = 32
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def _packed_table(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _packed_table(rows: int, device: str = "cuda") -> tuple[torch.Tensor, torch.Tensor]:
     gen = torch.Generator().manual_seed(0)
     packed = torch.randint(0, 256, (rows, _DIM // 2), dtype=torch.uint8, generator=gen)
     packed[:2] = torch.arange(256, dtype=torch.uint8).view(2, _DIM // 2)
     exps = torch.randint(
         120, 135, (rows, _DIM // _BLOCK), dtype=torch.uint8, generator=gen
     )
-    return packed.cuda(), exps.cuda()
+    return packed.to(device), exps.to(device)
 
 
 def _reference(packed: torch.Tensor, exps: torch.Tensor) -> torch.Tensor:
@@ -58,6 +59,23 @@ def test_engram_gather_decodes_packed_mxfp4_bit_exactly() -> None:
             mxfp4=mxfp4,
         )
         _assert_bits_equal(out, expected)
+
+
+@pytest.mark.parametrize("mxfp4", [True, False])
+def test_engram_dequant_private(mxfp4: bool) -> None:
+    """Staged rows must match the reference gather and zero nonlocal TP columns."""
+    device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
+    packed, exps = _packed_table(rows=12, device=device)
+    payload = packed if mxfp4 else unpack_mxfp4_rows(packed).view(torch.uint8)
+    ids = torch.arange(12, device=device).view(3, 2, 2).flip(1)
+    records = torch.cat((payload, exps), dim=-1)[ids]
+    out = torch.full((4, 5, _DIM), float("nan"), dtype=torch.bfloat16, device=device)
+    engram_gather_module.engram_dequant_private(
+        records, layer=1, col_lo=2, out=out, block_size=_BLOCK, mxfp4=mxfp4
+    )
+    expected = torch.zeros_like(out)
+    expected[:3, 2:4] = _reference(packed, exps)[ids[:, 1]]
+    _assert_bits_equal(out, expected)
 
 
 def test_engram_gather_peer_decodes_packed_mxfp4() -> None:

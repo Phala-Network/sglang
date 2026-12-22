@@ -1396,15 +1396,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Normalize the request
         obj.normalize_batch_and_arguments()
         self._set_default_priority(obj)
-        if (
-            isinstance(obj, GenerateReqInput)
-            and obj.max_thinking_tokens is not None
-            and not get_serving().enable_strict_thinking
-        ):
-            raise ValueError(
-                "max_thinking_tokens requires the server to be launched with "
-                "--enable-strict-thinking"
-            )
+        if isinstance(obj, GenerateReqInput) and obj.max_thinking_tokens is not None:
+            if not get_serving().enable_strict_thinking:
+                raise ValueError(
+                    "max_thinking_tokens requires the server to be launched with "
+                    "--enable-strict-thinking"
+                )
+            if type(obj.max_thinking_tokens) is not int or obj.max_thinking_tokens < 0:
+                raise ValueError("max_thinking_tokens must be a nonnegative integer")
 
         if isinstance(obj, GenerateReqInput) and self._shares_kv_handshake_room(obj):
             raise ValueError(
@@ -1835,12 +1834,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 "Encoder embedding not available, "
                                 "falling back to local mm processing"
                             )
-                        mm_inputs = await self.mm_processor.process_mm_data_async(
-                            image_data=obj.image_data,
-                            audio_data=obj.audio_data,
-                            input_text=mm_processor_input,
-                            request_obj=obj,
+                        from sglang.srt.multimodal.media_errors import (
+                            sanitize_media_errors,
                         )
+
+                        with sanitize_media_errors("Could not process media"):
+                            mm_inputs = await self.mm_processor.process_mm_data_async(
+                                image_data=obj.image_data,
+                                audio_data=obj.audio_data,
+                                input_text=mm_processor_input,
+                                request_obj=obj,
+                            )
                 elif (
                     get_disagg().language_only
                     and get_disagg().encoder_transfer_backend

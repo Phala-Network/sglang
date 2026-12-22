@@ -989,11 +989,11 @@ def _load_image(
                 from torchcodec.decoders import decode_jpeg
 
                 return decode_jpeg(image_bytes, mode="RGB", device="cuda")
-        except Exception as e:
+        except Exception:
             if gpu_image_decode == "nvjpeg_fancy":
-                _warn_fancy_jpeg_fallback(f"{type(e).__name__}: {e}")
+                _warn_fancy_jpeg_fallback("JPEG decode failed")
             else:
-                _warn_gpu_jpeg_fallback(f"{type(e).__name__}: {e}")
+                _warn_gpu_jpeg_fallback("JPEG decode failed")
     elif is_npu() and gpu_image_decode is True:
         # DVPP supports ordinary decoding; models requesting "nvjpeg_fancy" use PIL.
         from sglang.srt.hardware_backend.npu.jpeg import (

@@ -1,4 +1,4 @@
-# Unified r2 qualification
+# Unified r3 qualification
 
 See the [patch inventory and next rebase procedure](PATCHES.md).
 
@@ -6,6 +6,15 @@ Run `bash docker/phala/v1.0.1/qualify.sh` from the committed checkout. The scrip
 checks the installed overlay, the DeepSeek Flash-1214 TP2 EP2 profiles, and both
 CPU suites. Run the [offline Kimi TP8 argument check](kimi/README.md) separately
 with the verified model metadata and output adapter.
+
+CPU qualification runs the private Engram reference cases with Triton's
+interpreter to catch missing kernel arguments. Before tagging, run both GPU
+checks against the candidate image to verify CUDA compilation and TP2 staging.
+
+```bash
+python -m pytest -q test/registered/kernels/ops/embeddings/test_engram_gather.py::test_engram_dequant_private
+torchrun --standalone --nproc-per-node=2 test/manual/layers/test_engram_private_gpu.py
+```
 
 ## DeepSeek profiles
 

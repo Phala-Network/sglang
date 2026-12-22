@@ -1,9 +1,12 @@
 """Kimi image identities: full digest, config and grid folding, wide pads."""
 
+import asyncio
 import hashlib
 import json
+import traceback
 import unittest
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -64,8 +67,63 @@ def _image_item(grid, feature=None, fmt=MultimodalInputFormat.NORMAL):
 class _LoadingProcessor(KimiGridMMDataMixin, BaseMultimodalProcessor):
     uses_wide_image_identity = True
 
+    def __init__(self, io_executor):
+        self.io_executor = io_executor
+
+    async def process_mm_data_async(self, *args, **kwargs):
+        raise NotImplementedError
+
 
 class TestKimiImageIdentity(CustomTestCase):
+    def test_resource_failure_drops_original_exception_chain(self):
+        import errno
+
+        for code in (errno.EMFILE, errno.EACCES):
+            with (
+                self.subTest(code=code),
+                patch(
+                    "sglang.srt.multimodal.media_io.read_local_media_file",
+                    side_effect=OSError(
+                        code, "PRIVATE_OS", "/PRIVATE_DIR/PRIVATE_NAME.png"
+                    ),
+                ),
+                self.assertRaisesRegex(
+                    RuntimeError, "^Could not load media$"
+                ) as failure,
+            ):
+                snapshot_media("file:///PRIVATE_DIR/PRIVATE_NAME.png")
+            self.assertIsNone(failure.exception.__context__)
+            self.assertNotIn(
+                "PRIVATE_", "".join(traceback.format_exception(failure.exception))
+            )
+
+    def test_image_failure_hides_signed_url_and_cause(self):
+        from sglang.srt.utils import logger
+
+        url = "https://example.invalid/image.png?signature=PRIVATE_SIGNATURE"
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch(
+                "sglang.srt.multimodal.media_io.get_image_bytes",
+                side_effect=ValueError("PRIVATE_FETCH_ERROR"),
+            ),
+            self.assertLogs(logger, level="INFO") as logs,
+            self.assertRaisesRegex(ValueError, "Could not load media") as failure,
+        ):
+            asyncio.run(
+                _LoadingProcessor(executor)._load_media_lists(
+                    [url],
+                    None,
+                    None,
+                    audio_sample_rate=None,
+                    discard_alpha_channel=True,
+                )
+            )
+        self.assertNotIn(
+            "PRIVATE_", "".join(traceback.format_exception(failure.exception))
+        )
+        self.assertNotIn("PRIVATE_", "".join(logs.output))
+
     def test_wide_padding_reaches_embedding_scatter(self):
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for device in devices:

@@ -1,38 +1,31 @@
 {
-  "source_commit": "f4ba124673801c74252735b9bd9c862084094530",
-  "source_tree": "81a3037d26fa8cc31c1e5075d7621c26bda95b58",
-  "manifest_sha256": "008627297fc61a1d529415267d6d993182d7f7a177be3dd38711c88aeae0e2e3",
+  "source_commit": "851ce2629cfb92fe83a30ab78a3fbeb31b54cc7f",
+  "source_tree": "9869d5bfbc45289329dbc6660ff1a088bfb08655",
+  "manifest_sha256": "5a8bf3f3a7e0d298a1dfa820a93367ae842ad01583616b742a5f078b1dd37ea5",
   "canary_approval": {
-    "tag": "sglang-v1.0.1-phala-r2",
+    "tag": "sglang-v1.0.1-phala-r3",
     "operator": "user",
     "approved_on": "2026-12-21",
     "gpu_qualification": "pending production canaries",
-    "deepseek": "unchanged from r1",
+    "deepseek": "usw27 bridge",
     "kimi": "one replica",
     "rollback": "r12/r13"
   },
   "cpu": {
     "deepseek": {
-      "passed": 477,
-      "subtests_passed": 866,
+      "passed": 491,
+      "subtests_passed": 874,
       "skipped": 11
     },
     "kimi": {
-      "passed": 60,
-      "subtests_passed": 79
+      "passed": 74,
+      "subtests_passed": 140
     },
     "model_preparation_passed": 4,
-    "installed_files_verified": 172,
+    "installed_files_verified": 183,
+    "engram_private_triton_interpret_passed": 2,
     "swa_checkpoint_passed": 46,
     "swa_checkpoint_subtests_passed": 14,
-    "replay_gate": {
-      "passed": 11,
-      "subtests_passed": 54
-    },
-    "crash_dump_module_separate_run": {
-      "passed": 11,
-      "subtests_passed": 4
-    },
     "native_grammar_output_bytes": 0,
     "offline_argument_checks_passed": [
       "DeepSeek Flash-1214 TP2 EP2 normal-8k",
@@ -46,9 +39,12 @@
       "DeepSeek Flash-1214 TP2 EP2 fast-replay",
       "DeepSeek Flash-1214 TP2 EP2 all-off",
       "DeepSeek Flash-1214 TP2 EP2 off-lora_v2",
-      "DeepSeek Flash-1214 TP2 EP2 off-async_readback",
-      "Kimi K3.1 TP8 HiCache output LoRA DFLASH ReplaySSM"
-    ]
+      "DeepSeek Flash-1214 TP2 EP2 off-async_readback"
+    ],
+    "replay_gate": {
+      "passed": 11,
+      "subtests_passed": 54
+    }
   },
   "pending_deepseek_canary": {
     "default_profile": "normal-8k",
@@ -88,7 +84,6 @@
     ]
   },
   "approval_effective_only_on_merge": true,
-  "review_status": "Source commit passed review",
   "bounded_replay": {
     "approved": false,
     "quality_gate_approved": true,

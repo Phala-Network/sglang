@@ -15,6 +15,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+from sglang.srt.utils.device import is_confidential_compute
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
@@ -307,7 +308,11 @@ class TestSimBonusSharedLength(CustomTestCase):
             simulated_num_correct_drafts=packed_correct,
             sim_step_raw=sim_step_raw,
         )
-        self.assertIsNotNone(packed_exec._sim_step_host_slots)
+        if is_confidential_compute():
+            # The same packed device views are populated by two fills under CC.
+            self.assertIsNone(packed_exec._sim_step_host_slots)
+        else:
+            self.assertIsNotNone(packed_exec._sim_step_host_slots)
 
         ref_correct = torch.zeros((1,), dtype=torch.int64, device=device)
         ref_epilogue = DsparkVerifyEpilogue(

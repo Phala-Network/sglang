@@ -1798,6 +1798,20 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
         self.assertEqual(tm.unsent_to_ranks.totals()[0], (0, 0))
         self.assertFalse(tm.rid_to_state)
 
+    def test_invalid_thinking_budget_rejected_before_dispatch(self):
+        tm = _make_tm_for_generate(self)
+        with get_context().override_server_args(enable_strict_thinking=True):
+            for value in (-1, False, True, 1.5, "3"):
+                with self.subTest(value=value):
+                    obj = GenerateReqInput(
+                        text="hello", sampling_params={}, max_thinking_tokens=value
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, "max_thinking_tokens must be a nonnegative integer"
+                    ):
+                        asyncio.run(tm.generate_request(obj).__anext__())
+                    self.assertFalse(tm.rid_to_state)
+
     def test_thinking_budget_rejects_runtime_without_strict_thinking(self):
         tm = _make_tm_for_generate(self)
         obj = GenerateReqInput(

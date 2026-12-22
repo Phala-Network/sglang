@@ -1141,6 +1141,7 @@ class ChatCompletionRequest(PDRoutingFields):
         "Either exclusion option suppresses reasoning and per-token diagnostics.",
     )
     reasoning_exclude: bool = Field(default=False, exclude=True, repr=False)
+    reasoning_max_tokens: Optional[int] = Field(default=None, ge=1, exclude=True)
     thinking: Optional[Any] = Field(
         default=None,
         description="Thinking config such as {'type': 'adaptive'}. 'type' "
@@ -1302,6 +1303,11 @@ class ChatCompletionRequest(PDRoutingFields):
         values["reasoning_exclude"] = include_reasoning is False
 
         if r is not None and isinstance(r, dict):
+            if "max_tokens" in r:
+                budget = r["max_tokens"]
+                if type(budget) is not int or budget < 1:
+                    raise ValueError("reasoning.max_tokens must be a positive integer")
+                values["reasoning_max_tokens"] = budget
             if "exclude" in r:
                 if not isinstance(r["exclude"], bool):
                     raise ValueError("reasoning.exclude must be a boolean")

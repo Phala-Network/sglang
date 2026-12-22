@@ -5967,6 +5967,161 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
         self.chat._process_messages(request, is_multimodal=False)
         return self.tm.tokenizer.apply_chat_template.call_args.kwargs
 
+    def test_media_errors_are_private_before_first_chunk(self):
+        import errno
+        import threading
+        import traceback
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from sglang.srt.entrypoints.http_server import openai_v1_chat_completions
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+        from sglang.srt.multimodal.modality import Modality
+        from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
+
+        class Processor(KimiK3ImageProcessor):
+            def __init__(self, executor):
+                self.io_executor = executor
+                self.mm_tokens = SimpleNamespace(image_token_id=1)
+                self.mm_preprocess_cache = SimpleNamespace(enabled=True)
+
+            async def prepare_media_artifacts(self, image_data, **kwargs):
+                snapshot = self.snapshot_media_source(image_data[0], Modality.IMAGE)
+                self.decode_media_snapshot(snapshot, Modality.IMAGE)
+                raise AssertionError("expected decode failure")
+
+        failures = []
+
+        video_loaded = threading.Event()
+
+        def load_video(*args, **kwargs):
+            video_loaded.set()
+            return object()
+
+        async def generate(obj, raw_request):
+            # The template stub emits one image marker. Exercise real media dispatch.
+            obj.input_ids = [1, 2]
+            obj.normalize_batch_and_arguments()
+            try:
+                yield await TokenizerManager._tokenize_one_request(self.tm, obj)
+            except Exception:
+                failures.append(traceback.format_exc())
+                raise
+
+        self.tm.model_config.is_multimodal = True
+        self.tm.generate_request = generate
+        self.tm.allow_auto_truncate = True
+        self.tm._validate_mm_limits = TokenizerManager._validate_mm_limits.__get__(
+            self.tm
+        )
+        self.tm._normalize_mm_content_hashes = (
+            TokenizerManager._normalize_mm_content_hashes
+        )
+        app = FastAPI()
+        app.state.openai_serving_chat = self.chat
+        path = "/v1/chat/completions"
+        app.add_api_route(path, openai_v1_chat_completions, methods=["POST"])
+        url = "https://example.invalid/image?signature=CANARY_URL"
+        local = "file:///CANARY_PATH/CANARY_FILE.png"
+        with ThreadPoolExecutor(max_workers=2) as executor, TestClient(app) as client:
+            self.tm.mm_processor = Processor(executor)
+            for stream in (False, True):
+                for code in (None, errno.EMFILE, errno.EACCES):
+                    video_loaded.clear()
+                    content = [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": local if code else url},
+                        }
+                    ]
+                    if code:
+                        content.append(
+                            {
+                                "type": "video_url",
+                                "video_url": {"url": "data:video/mp4;base64,AA=="},
+                            }
+                        )
+                    with (
+                        self.subTest(stream=stream, code=code),
+                        patch(
+                            "sglang.srt.multimodal.media_io.get_image_bytes",
+                            return_value=b"fetched",
+                        ),
+                        patch(
+                            "sglang.srt.multimodal.media_artifacts.base.load_image",
+                            side_effect=ValueError("CANARY_DECODER"),
+                        ) as decode,
+                        patch(
+                            "sglang.srt.multimodal.media_io.read_local_media_file",
+                            side_effect=OSError(
+                                code or 0, "CANARY_OS", "/CANARY_PATH/CANARY_FILE.png"
+                            ),
+                        ) as read,
+                        patch(
+                            "sglang.srt.multimodal.multimodal_processor_mixin.load_video",
+                            side_effect=load_video,
+                        ) as video,
+                        self.assertLogs(level="INFO") as logs,
+                    ):
+                        response = client.post(
+                            path,
+                            json={
+                                "model": "x",
+                                "stream": stream,
+                                "messages": [{"role": "user", "content": content}],
+                            },
+                        )
+                        self.assertEqual(
+                            response.status_code, 500 if code else 400, response.text
+                        )
+                        if code:
+                            read.assert_called_once_with("/CANARY_PATH/CANARY_FILE.png")
+                            self.assertTrue(video_loaded.wait(timeout=5))
+                            video.assert_called_once()
+                        else:
+                            decode.assert_called_once()
+                        self.assertNotIn(
+                            "CANARY_",
+                            response.text + "".join(logs.output) + failures.pop(),
+                        )
+
+    def test_reasoning_budget_errors(self):
+        from fastapi import FastAPI
+        from fastapi.exceptions import RequestValidationError
+        from fastapi.testclient import TestClient
+
+        from sglang.srt.entrypoints.http_server import (
+            openai_v1_chat_completions,
+            validation_exception_handler,
+        )
+
+        app = FastAPI()
+        app.state.openai_serving_chat = self.chat
+        app.add_exception_handler(RequestValidationError, validation_exception_handler)
+        path = "/v1/chat/completions"
+        app.add_api_route(path, openai_v1_chat_completions, methods=["POST"])
+        with TestClient(app) as client:
+            for value in (None, False, True, 0, -1, 1.5, "3", 3):
+                with self.subTest(value=value):
+                    response = client.post(
+                        path,
+                        json={
+                            "model": "x",
+                            "messages": self.MESSAGES,
+                            "reasoning": {"max_tokens": value},
+                        },
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    expected = (
+                        "reasoning.max_tokens requires --enable-strict-thinking."
+                        if value == 3
+                        else "Invalid request"
+                    )
+                    self.assertIn(expected, response.text)
+
     def test_keep_is_accepted(self):
         request = ChatCompletionRequest(
             model="x", messages=self.MESSAGES, thinking={"keep": "none"}

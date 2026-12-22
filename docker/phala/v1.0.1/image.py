@@ -14,7 +14,7 @@ UPSTREAM = "48602b700b00aab999a28a1925c8012bec4c604a"
 BASE_DIGEST = "sha256:23692ebf12789ecc8e6378349fae61e87dbf23478900699e74b899ec4eb113cc"
 BASE = f"docker.io/lmsysorg/sglang@{BASE_DIGEST}"
 BASE_CONFIG = "sha256:5af2363e87d8bfb4974aa964d66f9dca42aeaea3dbf991fd8b8d06239b605b03"
-TAG = "sglang-v1.0.1-phala-r2"
+TAG = "sglang-v1.0.1-phala-r3"
 RECIPE = "docker/phala/v1.0.1"
 HELPER = f"{RECIPE}/dsv41-models"
 ACCEPTANCE = f"{RECIPE}/kimi/acceptance.json"
@@ -28,6 +28,18 @@ XGRAMMAR_LIB = (
     "/opt/sglang/lib/python3.12/site-packages/xgrammar/libxgrammar_bindings.so"
 )
 XGRAMMAR_SHA = "b8962be409934820a7e1f5244694f76ae04de0453c0183dcc5d6f5e684237eb7"
+# FlashInfer #10505 (f9485007f1f3d8180f9b8eb12bb3002100443aea), production
+# hunks only. The installed digests are for those hunks on the 0.7.7 wheel.
+FLASHINFER_PATCH = "flashinfer-10505.patch"
+FLASHINFER_PATCH_SHA = (
+    "708bd9f377dee90e7a30d37d47fcd7093a7a5df7067761e3ad1dad01401b4803"
+)
+SITE_PACKAGES = "/opt/sglang/lib/python3.12/site-packages"
+AUTOTUNER = f"{SITE_PACKAGES}/flashinfer/autotuner"
+FLASHINFER_FILES = {
+    f"{AUTOTUNER}/_graph_timing.py": "28c58d77eb22b36bb190c437f87ec0884c24c8fcc95cb9daa59a64fd39d71059",
+    f"{AUTOTUNER}/autotuner.py": "54f52931eb7e76c9c937417c9140f3896d0916399a79cc133bec4c4a73352e1c",
+}
 CUDA_HEADERS = {
     "python/sglang/kernels/jit/csrc/deepseek_v4/c128_v2.cuh",
     "python/sglang/kernels/jit/csrc/deepseek_v4/c4_v2.cuh",
@@ -43,6 +55,7 @@ BUILD_FILES = {
         for p in (
             "image.py",
             "build_xgrammar.sh",
+            FLASHINFER_PATCH,
             "README.md",
             "PATCHES.md",
             "ds-canary.env",
@@ -127,7 +140,12 @@ def sources(revision, tag):
             files[f"/opt/phala/dsv41/{name}"] = git(
                 "show", f"{revision}:{HELPER}/{name}"
             )
+    caches.add(f"{AUTOTUNER}/__pycache__")
     return files, sorted(caches)
+
+
+def flashinfer_manifest():
+    return "".join(f"{digest}  {path}\n" for path, digest in FLASHINFER_FILES.items())
 
 
 def context(revision, tag, directory, files, caches):
@@ -144,13 +162,24 @@ def context(revision, tag, directory, files, caches):
     (directory / "build_xgrammar.sh").write_bytes(
         git("show", f"{revision}:{RECIPE}/build_xgrammar.sh")
     )
+    patch = git("show", f"{revision}:{RECIPE}/{FLASHINFER_PATCH}")
+    if hashlib.sha256(patch).hexdigest() != FLASHINFER_PATCH_SHA:
+        raise ValueError("Unexpected FlashInfer #10505 patch")
+    (directory / FLASHINFER_PATCH).write_bytes(patch)
+    (directory / "flashinfer.sha256").write_text(flashinfer_manifest())
     dockerfile = [
         f"FROM {BASE} AS grammar",
         "COPY xgrammar.tar.gz build_xgrammar.sh /tmp/",
         "RUN bash /tmp/build_xgrammar.sh",
+        f"FROM {BASE} AS autotuner",
+        f"WORKDIR {SITE_PACKAGES}",
+        f"COPY {FLASHINFER_PATCH} flashinfer.sha256 /tmp/",
+        f"RUN git apply --whitespace=error-all /tmp/{FLASHINFER_PATCH} "
+        "&& sha256sum --strict -c /tmp/flashinfer.sha256",
         f"FROM {BASE}",
         "RUN rm -rf " + " ".join(caches),
         f"COPY --from=grammar /tmp/xgrammar/python/xgrammar/libxgrammar_bindings.so {XGRAMMAR_LIB}",
+        *(f"COPY --from=autotuner {path} {path}" for path in FLASHINFER_FILES),
         "COPY rootfs/ /",
     ]
     dockerfile.extend(
@@ -163,9 +192,13 @@ def context(revision, tag, directory, files, caches):
 
 
 def installed_manifest(files):
-    return f"{XGRAMMAR_SHA}  {XGRAMMAR_LIB}\n" + "".join(
-        f"{hashlib.sha256(data).hexdigest()}  {target}\n"
-        for target, data in sorted(files.items())
+    return (
+        f"{XGRAMMAR_SHA}  {XGRAMMAR_LIB}\n"
+        + flashinfer_manifest()
+        + "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {target}\n"
+            for target, data in sorted(files.items())
+        )
     )
 
 
@@ -193,7 +226,7 @@ def check_acceptance(revision, manifest):
 
 
 def check_qualification(tag, record):
-    if tag == "sglang-v1.0.1-phala-r2":
+    if tag == "sglang-v1.0.1-phala-r3":
         if (
             record.get("canary_approval")
             != {
@@ -201,13 +234,13 @@ def check_qualification(tag, record):
                 "operator": "user",
                 "approved_on": "2026-12-21",
                 "gpu_qualification": "pending production canaries",
-                "deepseek": "unchanged from r1",
+                "deepseek": "usw27 bridge",
                 "kimi": "one replica",
                 "rollback": "r12/r13",
             }
             or "gpu" in record
         ):
-            raise ValueError("Invalid unified r2 canary approval")
+            raise ValueError("Invalid unified r3 canary approval")
         if record.get("pending_deepseek_canary") != {
             "default_profile": "normal-8k",
             "profiles": {
@@ -304,7 +337,9 @@ def verify(revision, tag, image, files, receipt=None):
                 "upstream_commit": UPSTREAM,
                 "local_image_id": result["Id"],
                 "labels": result["Config"]["Labels"],
-                "verified_installed_files": sorted([*files, XGRAMMAR_LIB]),
+                "verified_installed_files": sorted(
+                    [*files, XGRAMMAR_LIB, *FLASHINFER_FILES]
+                ),
             },
             indent=2,
         )

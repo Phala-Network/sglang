@@ -22,6 +22,7 @@ else
   [[ $# == 1 && $1 =~ ^ghcr\.io/phala-network/sglang@sha256:[a-f0-9]{64}$ ]]
   image=$1
 fi
+# The installed manifest includes both patched FlashInfer autotuner modules.
 python3 "$recipe/image.py" verify "$image" | tee -a "$summary"
 run=(docker run --rm --runtime=runc --network=none --pull=never --cpus=2 --memory=6g --pids-limit=384
      -e OMP_NUM_THREADS=2 -e MKL_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=2 -e RAYON_NUM_THREADS=2
@@ -30,6 +31,10 @@ run=(docker run --rm --runtime=runc --network=none --pull=never --cpus=2 --memor
 from importlib.metadata import version
 assert version("sglang") == "1.0.1"
 print("Official vendor base installed SGLang", version("sglang"))' | tee -a "$summary"
+"${run[@]}" --entrypoint python "$image" -c '
+from importlib.metadata import version
+assert version("flashinfer-python") == "0.7.7"
+print("FlashInfer 0.7.7 with verified #10505 autotuner files")' | tee -a "$summary"
 "${run[@]}" --entrypoint hf "$image" download --help >/dev/null
 "${run[@]}" --entrypoint sglang "$image" serve --help >/dev/null
 # Fetch only the production checkpoint metadata. The image reads it offline at
@@ -107,7 +112,12 @@ for profile in normal-8k max decode transfers prefill max-replay fast fast-32k f
 done
 # Mount only Git-exported tests. Runtime imports must come from the image.
 unit=test/registered/unit
+engram_test=test/registered/kernels/ops/embeddings/test_engram_gather.py
 ds_tests=(
+    sampling/test_identity_grammar_mask.py
+    sampling/test_sampling_params.py::TestSamplingParamsVerify::test_unsupported_request_static_yarn
+    entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_reasoning_budget_forces_thinking_end
+    managers/test_tokenizer_manager_rid_cleanup.py::TestGenerateRequestCleanupOnDispatchFailure::test_invalid_thinking_budget_rejected_before_dispatch
     entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_allowed_tools_restricts_choices
     entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_hidden_reasoning_auxiliary_channels
     function_call/test_normalize_json_schema_types.py::TestNormalizeJsonSchemaTypes
@@ -206,6 +216,12 @@ ds_tests=(
     utils/test_common.py::TestIntsByKernel
 )
 kimi_tests=(
+    entrypoints/openai/test_serving_chat.py::KimiK3ThinkingTestCase::test_media_errors_are_private_before_first_chunk
+    entrypoints/openai/test_serving_chat.py::KimiK3ThinkingTestCase::test_reasoning_budget_errors
+    multimodal/test_kimi_image_identity.py::TestKimiImageIdentity::test_image_failure_hides_signed_url_and_cause
+    multimodal/test_kimi_image_identity.py::TestKimiImageIdentity::test_resource_failure_drops_original_exception_chain
+    multimodal/test_media_input_errors.py
+    multimodal/test_media_artifact_processor.py::TestMediaArtifactProcessor::test_default_image_decoder_rejects_lazy_pil_failure
     mem_cache/test_hicache_direct.py
     lora/test_kimi_output.py
     lora/test_native_request_keys.py
@@ -222,7 +238,7 @@ files=("${ds_tests[@]%%::*}" "${kimi_tests[@]%%::*}" entrypoints/openai/utils.py
        mem_cache/unified_radix_cache/test_unified_radix_cache_core.py
        mem_cache/unified_radix_cache/test_decoder_replay_gate.py)
 git archive "$rev" "${files[@]/#/$unit/}" "$recipe/replay_gate.py" \
-  "$recipe/dsv41-models/test_prepare_models.py" "$recipe/kimi" | tar -x -C "$tmp"
+  "$engram_test" "$recipe/dsv41-models/test_prepare_models.py" "$recipe/kimi" | tar -x -C "$tmp"
 model=deepseek-ai/DeepSeek-V4.1-Flash-1017
 tokenizer_rev=1bae0e1088993b9b82de08f59de5be5a34e42170
 tokenizer="$tmp/hub/models--${model/\//--}/snapshots/$tokenizer_rev/tokenizer.json"
@@ -233,6 +249,9 @@ tests=("${run[@]}" "${cpu_env[@]}" -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixt
        -e HF_HUB_CACHE=/fixtures/hub -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider)
 "${tests[@]}" "${ds_tests[@]}"
 printf 'Two B300s are required for live serve validation, CUDA-private Engram, DSPARK, graph capture, LoRA weight loading, and `test_v4_cuda_host_alloc_views_survive_pool_destroy`.\n' >> "$summary"
+"${run[@]}" "${cpu_env[@]}" -e TRITON_INTERPRET=1 -v "$tmp/$engram_test:/checks/test_engram_gather.py:ro" \
+  -w /checks --entrypoint python "$image" -m pytest -q -p no:cacheprovider \
+  test_engram_gather.py::test_engram_dequant_private
 # SWA fixtures allocate through the CPU platform. Keep the other suites on
 # the vendor platform, where importing the encoder needs no CPU-only kernels.
 "${run[@]}" "${cpu_env[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" \

@@ -79,7 +79,9 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         snapshot = image.copy()
         snapshot.load()
     except OSError as e:
-        raise ValueError(f"Could not decode image: {e}") from e
+        if e.errno is not None:
+            raise
+        raise ValueError("Could not decode image") from None
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -161,6 +163,7 @@ def snapshot_media(media: Any) -> MediaSnapshot:
     Paths and URLs are deliberately not identities. They are resolved to bytes
     on every untrusted lookup, so changing their contents produces a cache miss.
     """
+    from sglang.srt.multimodal.media_errors import sanitize_media_errors
     from sglang.srt.multimodal.media_io import ImageData
 
     if isinstance(media, ImageData):
@@ -172,20 +175,12 @@ def snapshot_media(media: Any) -> MediaSnapshot:
             media = media["image"]
 
     if isinstance(media, (str, bytes)):
-        from sglang.srt.multimodal.media_io import (
-            CLIENT_MEDIA_EXCEPTIONS,
-            shorten_media_source,
-        )
-
-        try:
+        with sanitize_media_errors("Could not load media"):
             payload = _read_media_bytes(media)
-        except CLIENT_MEDIA_EXCEPTIONS as e:
-            raise ValueError(
-                f"Could not load media {shorten_media_source(str(media))}: {e}"
-            ) from e
         return MediaSnapshot(payload, _digest_bytes(payload), len(payload), "bytes")
     if isinstance(media, Image.Image):
-        return _snapshot_pil(media)
+        with sanitize_media_errors("Could not decode image"):
+            return _snapshot_pil(media)
     if isinstance(media, torch.Tensor):
         return _snapshot_tensor(media)
     if isinstance(media, np.ndarray):

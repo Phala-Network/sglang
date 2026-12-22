@@ -68,7 +68,7 @@ def _check_grouped_correction(mode):
     elif mode == "prefill_graph":
         backend.init_prefill_cuda_graph_batch_info(capacity, max_num_requests=5)
 
-    def prepare(lengths, adapters, ranks, scales):
+    def prepare(lengths, adapters, ranks, scales, *, graph_mode):
         if mode != "decode_graph" and sum(lengths) < capacity:
             lengths = lengths + [capacity - sum(lengths)]
             adapters = adapters + [0]
@@ -85,28 +85,39 @@ def _check_grouped_correction(mode):
             weight_indices=adapters,
             lora_ranks=ranks,
             scalings=scales,
-            use_decode_cuda_graph=decode,
-            use_prefill_cuda_graph=mode == "prefill_graph",
+            use_decode_cuda_graph=graph_mode and decode,
+            use_prefill_cuda_graph=graph_mode and mode == "prefill_graph",
         )
+
+    def run_once():
+        # Capture must rebuild the route, even when warmup used the same bucket.
+        backend.reset_routing_cache()
+        apply_correction(prepare_grouped_correction(layer, x), output)
 
     if mode != "eager":
         # Capture a base-only bucket, then change slots, ranks, scales and live length.
         initial = [1] * capacity if mode == "decode_graph" else [capacity]
-        prepare(initial, [0] * len(initial), [0] * slots, [0.0] * slots)
+        prepare(
+            initial, [0] * len(initial), [0] * slots, [0.0] * slots, graph_mode=True
+        )
         graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            apply_correction(prepare_grouped_correction(layer, x), output)
+            run_once()
         with torch.cuda.graph(graph, stream=stream):
-            apply_correction(prepare_grouped_correction(layer, x), output)
+            run_once()
         torch.cuda.current_stream().wait_stream(stream)
-
-    prepare(lengths, adapters, ranks, scales)
-    output.copy_(base)
-    if mode == "eager":
-        apply_correction(prepare_grouped_correction(layer, x), output)
-    else:
+        prepare(lengths, adapters, ranks, scales, graph_mode=True)
+        output.copy_(base)
         graph.replay()
+        replayed = output.cpu()
+
+    prepare(lengths, adapters, ranks, scales, graph_mode=False)
+    output.copy_(base)
+    run_once()
+    eager = output.cpu()
+    if mode != "eager":
+        torch.testing.assert_close(replayed, eager, atol=0, rtol=0)
 
     expected = base.clone()
     start = 0
@@ -118,10 +129,11 @@ def _check_grouped_correction(mode):
                     dtype
                 )
                 delta = hidden.float() @ b[slot, group, :, :rank].float().T
-                expected[rows, group] += (delta * scales[slot]).to(dtype)
+                # Grouped B adds the prior in FP32 before its single BF16 store.
+                expected[rows, group] = base[rows, group].float() + delta * scales[slot]
         start += length
     # Includes inactive rows and every trailing padding row of the captured bucket.
-    torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(eager, expected, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

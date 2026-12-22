@@ -3,12 +3,44 @@
 import binascii
 import errno
 import os
+from contextlib import contextmanager
 
 import requests
+from fastapi import HTTPException
 from PIL import Image, UnidentifiedImageError
 
 from sglang.srt.multimodal.audio_from_video import AudioContainerDecodeError
-from sglang.srt.multimodal.media_io import ImageData, ImageDecodeError, VideoData
+from sglang.srt.multimodal.media_io import (
+    CLIENT_MEDIA_EXCEPTIONS,
+    ImageData,
+    ImageDecodeError,
+    VideoData,
+)
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
+
+
+@contextmanager
+def sanitize_media_errors(message: str):
+    """Keep decoder and filesystem diagnostics out of public exception chains."""
+    try:
+        yield
+    except HTTPException as exc:
+        error = HTTPException(status_code=exc.status_code, detail=message)
+        cause = None
+    except Exception as exc:
+        error_type = (
+            ValueError if isinstance(exc, CLIENT_MEDIA_EXCEPTIONS) else RuntimeError
+        )
+        error = error_type(message)
+        cause = _media_error_cause(exc)
+    else:
+        return
+    # __exit__ runs with the original exception active. Even an explicit
+    # 'from' only hides that context from formatting, so detach it on unwind.
+    try:
+        raise error from cause
+    finally:
+        error.__context__ = None
 
 
 def _source_description(data):
@@ -27,10 +59,10 @@ def _source_description(data):
     return f"<{type(data).__name__}>"
 
 
-def media_load_error(error_type, modality, data, error):
+def _media_error_cause(error):
     # Decoder messages can contain arbitrary fragments of the input. Only carry
     # structured diagnostics into the public exception and its cause.
-    name = type(error).__name__
+    name = safe_exception_type(error)
     detail = name
     if isinstance(error, requests.RequestException) and error.response is not None:
         status = error.response.status_code
@@ -72,7 +104,12 @@ def media_load_error(error_type, modality, data, error):
     cause = cause_type(detail)
     if isinstance(error, ImageDecodeError) and isinstance(error.__cause__, OSError):
         cause.__cause__ = OSError("Image decoder failed")
+    return cause
+
+
+def media_load_error(error_type, modality, data, error):
+    cause = _media_error_cause(error)
     public = error_type(
-        f"Error while loading {modality.name.lower()} data {_source_description(data)}: {detail}"
+        f"Error while loading {modality.name.lower()} data {_source_description(data)}: {cause}"
     )
     return public, cause

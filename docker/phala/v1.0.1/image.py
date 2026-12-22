@@ -14,11 +14,20 @@ UPSTREAM = "48602b700b00aab999a28a1925c8012bec4c604a"
 BASE_DIGEST = "sha256:23692ebf12789ecc8e6378349fae61e87dbf23478900699e74b899ec4eb113cc"
 BASE = f"docker.io/lmsysorg/sglang@{BASE_DIGEST}"
 BASE_CONFIG = "sha256:5af2363e87d8bfb4974aa964d66f9dca42aeaea3dbf991fd8b8d06239b605b03"
-TAG = "sglang-v1.0.1-phala-r3"
+TAG = "sglang-v1.0.1-phala-r4"
 RECIPE = "docker/phala/v1.0.1"
 HELPER = f"{RECIPE}/dsv41-models"
 ACCEPTANCE = f"{RECIPE}/kimi/acceptance.json"
 ROOT = "/sgl-workspace/sglang"
+# Checks a drained 8xB300 replica must pass before it takes traffic.
+KIMI_GATE = [
+    "full TP8 start with the production arguments",
+    "GET /server_info with the output adapter loaded",
+    "text and image requests",
+    "mixed base and unc requests",
+    "HiCache backup and restore",
+    "at least 200 requests without a crash or GPU error",
+]
 XGRAMMAR_SOURCE = (
     "https://files.pythonhosted.org/packages/3a/2f/"
     "5bf8e8fa6619cff534932f79b0abc81a417d354bc5093252c1a6081d0a93/xgrammar-0.2.9.tar.gz"
@@ -226,43 +235,26 @@ def check_acceptance(revision, manifest):
 
 
 def check_qualification(tag, record):
-    if tag == "sglang-v1.0.1-phala-r3":
+    if tag == "sglang-v1.0.1-phala-r4":
+        approval = dict(record.get("canary_approval") or {})
+        approved_on = approval.pop("approved_on", None)
         if (
-            record.get("canary_approval")
+            approval
             != {
                 "tag": tag,
                 "operator": "user",
-                "approved_on": "2026-12-21",
-                "gpu_qualification": "pending production canaries",
-                "deepseek": "usw27 bridge",
-                "kimi": "one replica",
-                "rollback": "r12/r13",
+                "gpu_qualification": "pending drained Kimi replica",
+                "deepseek": "not approved",
+                "kimi": "one drained replica, no traffic before the GPU gate passes",
+                "rollback": "r12",
             }
+            or not isinstance(approved_on, str)
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", approved_on)
             or "gpu" in record
         ):
-            raise ValueError("Invalid unified r3 canary approval")
-        if record.get("pending_deepseek_canary") != {
-            "default_profile": "normal-8k",
-            "profiles": {
-                "normal-8k": {"ceiling": 8192, "bounded_replay": False},
-                "fast": {"ceiling": 32768, "bounded_replay": True},
-                "fast-32k": {"ceiling": 32768, "bounded_replay": False},
-                "fast-replay": {"ceiling": 8192, "bounded_replay": True},
-            },
-            "rank_consensus": True,
-            "greedy_batch_sizes": [1, 16, 64],
-            "required_checks": [
-                "greedy logprobs with SM103 mix and early PDL independently off and on",
-                "greedy logprobs with SGLANG_ENABLE_FP8_SMALL_M_W8A16 off and on",
-                "identical repeated greedy outputs per batch size",
-                "DSPARK acceptance length against fallback",
-                "C4 and C128 compressor PDL ordering",
-                "TP2 adapter loading on both ranks",
-                "capture peak and free memory after capture and long-prefix bucket switches at both ceilings",
-                "large then small and small then large prefills must match eager output at both ceilings",
-            ],
-        }:
-            raise ValueError("Missing DeepSeek canary requirements")
+            raise ValueError("Invalid r4 canary approval")
+        if record.get("pending_kimi_gate") != KIMI_GATE:
+            raise ValueError("Missing Kimi GPU gate requirements")
         for suite in ("deepseek", "kimi"):
             passed = record["cpu"][suite]["passed"]
             if type(passed) is not int or passed <= 0:

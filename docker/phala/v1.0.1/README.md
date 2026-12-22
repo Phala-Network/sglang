@@ -1,4 +1,4 @@
-# Unified r3 qualification
+# Unified r4 qualification
 
 See the [patch inventory and next rebase procedure](PATCHES.md).
 
@@ -89,8 +89,10 @@ layers run on at most 8192 rows per graph (64 requests of 128 tokens).
 
 ## Production canary acceptance
 
-Run GPU qualification on a DeepSeek canary and one
-Kimi replica. Use the exact attested digest. Keep request logging, crash dumps and
+r4 is limited to one drained Kimi replica, which takes no traffic until
+the [Kimi gate](kimi/README.md#release-and-rollback) passes. DeepSeek has no r4
+rollout approval, and the DeepSeek checks below apply once it does.
+Use the exact attested digest. Keep request logging, crash dumps and
 `--enable-request-time-stats-logging` off on both profiles. Lengths and wall-clock
 timings can identify requests even when request IDs are suppressed.
 
@@ -113,8 +115,8 @@ Before expanding DeepSeek traffic, record the following for this digest.
 - Repeat greedy runs at batch sizes 1, 16 and 64. Require identical generated
   token sequences on repeats at each size. Record DSPARK acceptance length and
   compare with fallback. Investigate any regression before continuing.
-- Run the [Kimi checks](kimi/README.md) on the single replica. Roll back to the
-  approved r12/r13 image on failure. Keep metrics aggregate and prompts private.
+- Run the [Kimi checks](kimi/README.md) on the drained replica. Roll back to r12
+  on failure. Keep metrics aggregate and prompts private.
 
 ## Prefill graph timing
 

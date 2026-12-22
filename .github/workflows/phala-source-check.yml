@@ -50,7 +50,7 @@ jobs:
   release:
     if: >-
       github.repository == 'Phala-Network/sglang' && github.repository_id == '1324822097' &&
-      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.1-phala-r3' &&
+      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.1-phala-r4' &&
         !github.event.release.draft && !github.event.release.prerelease) ||
        (github.event_name == 'workflow_dispatch' && inputs.private_qualification &&
         github.ref == 'refs/heads/phala/base-v1.0.1'))

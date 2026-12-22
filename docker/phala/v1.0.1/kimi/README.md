@@ -50,27 +50,27 @@ python3 "$recipe/kimi/accept.py" --url "$url" --model "$model" --adapter output 
 
 ## Release and rollback
 
-For `sglang-v1.0.1-phala-r1` the operator approved publication on 2026-12-21
-with CPU evidence for both models. GPU qualification is pending on production
-canaries using the same digest for the DeepSeek usw27 bridge and one Kimi
-replica, with rollback to r12/r13. The release workflow validates the approval
-against the source tree and installed manifest before publication. Commit the
-acceptance record as the only change after verifying that source.
+r1, r2 and r3 must not serve Kimi. PIG reads `/server_info` once the engine is
+ready, and with the output adapter that request crashes their scheduler. #185
+fixes it in r4.
 
-For `sglang-v1.0.1-phala-r2` the 2026-12-21 approval covers one Kimi replica
-with rollback to r12/r13. DeepSeek retains the r1 canary requirements. GPU
-qualification remains pending. Remove the r1 acceptance record in the source
-commit and add the r2 record as the only change after qualification.
+`sglang-v1.0.1-phala-r4` needs CPU evidence for both models and a dated operator
+approval in the record. Its scope is one drained Kimi replica with rollback to r12. DeepSeek has no r4 rollout
+approval. The replica takes no traffic until these pass on its 8×B300 host with
+the released digest and production arguments:
 
-For `sglang-v1.0.1-phala-r3`, retain the same Kimi canary and rollback plan.
-Run the [private Engram GPU checks](../README.md) for DeepSeek. Remove the r2
-record in the source commit and add the r3 record as the only change after
-qualification.
+- Full TP8 start.
+- `GET /server_info` with the output adapter loaded.
+- Text and image requests.
+- Base and `:unc` requests in the same batch.
+- HiCache backup and restore, seen in `sglang:hicache_transfers_total`.
+- At least 200 requests without a crash or GPU error.
 
 Bind `source_commit`, `source_tree` and `manifest_sha256` to the tested
 revision and its installed file manifest. Use the exact `canary_approval` and
-`pending_deepseek_canary` objects required by `image.py`. Record positive integer
-pass counts in `cpu.deepseek.passed` and `cpu.kimi.passed`. Omit the `gpu` key.
+`pending_kimi_gate` values required by `image.py`, with the approval date in
+`approved_on`. Commit the record as the only change after qualification. Record
+positive integer pass counts in `cpu.deepseek.passed` and `cpu.kimi.passed`. Omit the `gpu` key.
 Run `python3 "$recipe/image.py" check-acceptance` on the committed record.
 
 ## Full GPU qualification

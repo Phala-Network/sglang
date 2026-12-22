@@ -22,6 +22,7 @@ else
   [[ $# == 1 && $1 =~ ^ghcr\.io/phala-network/sglang@sha256:[a-f0-9]{64}$ ]]
   image=$1
 fi
+# The installed manifest includes both patched FlashInfer autotuner modules.
 python3 "$recipe/image.py" verify "$image" | tee -a "$summary"
 run=(docker run --rm --runtime=runc --network=none --pull=never --cpus=2 --memory=6g --pids-limit=384
      -e OMP_NUM_THREADS=2 -e MKL_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=2 -e RAYON_NUM_THREADS=2
@@ -30,6 +31,10 @@ run=(docker run --rm --runtime=runc --network=none --pull=never --cpus=2 --memor
 from importlib.metadata import version
 assert version("sglang") == "1.0.1"
 print("Official vendor base installed SGLang", version("sglang"))' | tee -a "$summary"
+"${run[@]}" --entrypoint python "$image" -c '
+from importlib.metadata import version
+assert version("flashinfer-python") == "0.7.7"
+print("FlashInfer 0.7.7 with verified #10505 autotuner files")' | tee -a "$summary"
 "${run[@]}" --entrypoint hf "$image" download --help >/dev/null
 "${run[@]}" --entrypoint sglang "$image" serve --help >/dev/null
 # Fetch only the production checkpoint metadata. The image reads it offline at

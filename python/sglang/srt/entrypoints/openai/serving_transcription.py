@@ -125,8 +125,8 @@ class OpenAIServingTranscription(OpenAIServingBase):
 
                 audio = load_audio(audio_data, sr=16000, mono=True)
                 return audio.shape[-1] / 16000.0
-            except Exception:
-                logger.warning("Could not calculate audio duration")
+            except Exception as e:
+                logger.warning(f"Could not calculate audio duration: {e}")
                 return 0.0
 
     async def create_transcription(
@@ -171,11 +171,12 @@ class OpenAIServingTranscription(OpenAIServingBase):
                 audio_chunks, chunk_offsets_s = await asyncio.to_thread(
                     split_audio_energy_aware, audio_data, max_clip_s
                 )
-            except Exception:
+            except Exception as e:
                 logger.warning(
-                    "Failed to split %.1fs audio into chunks of <=%ss",
+                    "Failed to split %.1fs audio into chunks of <=%ss: %s",
                     audio_duration_s,
                     max_clip_s,
+                    e,
                 )
                 return self.create_error_response(split_error)
             else:
@@ -796,9 +797,9 @@ class OpenAIServingTranscription(OpenAIServingBase):
 
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.error("[streaming_asr] unrecoverable error")
-            error = self.create_streaming_error_response("Transcription failed")
+        except Exception as e:
+            logger.exception("[streaming_asr] unrecoverable error")
+            error = self.create_streaming_error_response(str(e))
             yield f"data: {error}\n\n"
 
         yield "data: [DONE]\n\n"

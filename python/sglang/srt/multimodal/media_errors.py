@@ -43,12 +43,6 @@ def sanitize_media_errors(message: str):
         error.__context__ = None
 
 
-async def process_media(processor, **kwargs):
-    """Final boundary for model-specific processors, including worker failures."""
-    with sanitize_media_errors("Could not process media"):
-        return await processor.process_mm_data_async(**kwargs)
-
-
 def _source_description(data):
     if isinstance(data, (ImageData, VideoData)):
         data = data.url

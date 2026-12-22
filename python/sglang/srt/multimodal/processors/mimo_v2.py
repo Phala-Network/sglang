@@ -842,10 +842,10 @@ class MiMoProcessor:
                     idx = future_to_idx[future]
                     try:
                         video_results[idx] = future.result()
-                    except Exception:
+                    except Exception as e:
                         raise RuntimeError(
-                            f"Error processing video at index {idx}"
-                        ) from None
+                            f"Error processing video at index {idx}: {e}"
+                        ) from e
         else:
             for idx, video_input in video_contents_info:
                 video_results[idx] = self.process_video(video_input)
@@ -1650,7 +1650,8 @@ class MiMoV2Processor(BaseMultimodalProcessor):
         ele = {**default_kwargs, **(preprocess_kwargs or {})}
         try:
             return _decode_frames_and_timestamps(vdw, ele)
-        except Exception:
+        except Exception as e:
+            logger.error(f"Video decode failed in _preprocess_video_sync: {e}")
             raise HTTPException(
                 status_code=432, detail="Video file is corrupted or cannot be decoded"
             )
@@ -1799,10 +1800,9 @@ class MiMoV2Processor(BaseMultimodalProcessor):
                     self.io_executor,
                     lambda: self.mimo_processor.process(contents, verbose=False),
                 )
-        except RuntimeError:
-            raise ValueError(
-                "Multimodal data is corrupted or cannot be decoded"
-            ) from None
+        except RuntimeError as e:
+            logger.error(f"MiMo processor failed in process_mm_data_async: {e}")
+            raise ValueError(f"Multimodal data is corrupted or cannot be decoded: {e}")
 
         input_ids = input_sample.input_ids.flatten()
         mm_items: list[MultimodalDataItem] = []

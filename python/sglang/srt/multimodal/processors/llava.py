@@ -1,5 +1,6 @@
 import asyncio
 import os
+import traceback
 from concurrent.futures.process import BrokenProcessPool
 from typing import Dict, List, Optional, Union
 
@@ -33,6 +34,7 @@ from sglang.srt.multimodal.mm_utils import (
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.utils import logger
 
 
 class LlavaImageProcessor(BaseMultimodalProcessor):
@@ -96,8 +98,11 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
                     pixel_values = pixel_values.astype(np.float16)
 
                 return pixel_values, image_hash, image.size
-        except CLIENT_MEDIA_EXCEPTIONS:
-            raise ValueError("Error while processing image") from None
+        except CLIENT_MEDIA_EXCEPTIONS as error:
+            raise ValueError(f"Error while processing image: {error}") from error
+        except Exception:
+            logger.error("Exception in TokenizerManager:\n" + traceback.format_exc())
+            raise
 
     async def _fetch_remote_image_bytes(self, url):
         # Fetch a remote image's compressed bytes in the io thread pool, retrying
@@ -261,7 +266,7 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
                 pixel_values = [pixel_values]
                 image_sizes = [image_size]
         else:
-            raise ValueError("Invalid image data")
+            raise ValueError(f"Invalid image data: {image_data}")
         modality = Modality.IMAGE
         if isinstance(request_obj.modalities, list):
             if request_obj.modalities[0] == "video":

@@ -261,7 +261,7 @@ class MiniCPMV4_7MultimodalProcessor(MiniCPMV4_6MultimodalProcessor):
 
         downsample_mode = kwargs.get("downsample_mode") or default.downsample_mode
         if downsample_mode not in ("4x", "16x"):
-            logger.warning("Ignoring unknown downsample_mode")
+            logger.warning("Ignoring unknown downsample_mode %r", downsample_mode)
             downsample_mode = default.downsample_mode
         max_slice_nums = kwargs.get("max_slice_nums")
         if max_slice_nums is None:
@@ -269,7 +269,7 @@ class MiniCPMV4_7MultimodalProcessor(MiniCPMV4_6MultimodalProcessor):
         try:
             max_slice_nums = int(max_slice_nums)
         except (TypeError, ValueError):
-            logger.warning("Ignoring non-numeric max_slice_nums")
+            logger.warning("Ignoring non-numeric max_slice_nums %r", max_slice_nums)
             max_slice_nums = default.max_slice_nums
 
         if (downsample_mode, max_slice_nums) == (

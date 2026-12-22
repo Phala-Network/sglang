@@ -2093,10 +2093,7 @@ async def openai_v1_audio_transcriptions(
             status_code=400,
         )
 
-    from sglang.srt.multimodal.media_errors import sanitize_media_errors
-
-    with sanitize_media_errors("Could not read audio"):
-        audio_data = await file.read()
+    audio_data = await file.read()
 
     return (
         await raw_request.app.state.openai_serving_transcription.create_transcription(

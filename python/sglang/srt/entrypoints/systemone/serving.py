@@ -47,8 +47,8 @@ from sglang.srt.entrypoints.systemone.protocol import (
 )
 from sglang.srt.layers.joint_schema_head import max_joint_prompt_tokens
 from sglang.srt.managers.io_struct import EmbeddingReqInput
-from sglang.srt.multimodal.media_errors import sanitize_media_errors
 from sglang.srt.multimodal.media_io import (
+    CLIENT_MEDIA_EXCEPTIONS,
     ImageData,
     get_image_bytes,
 )
@@ -266,10 +266,9 @@ class SystemOneServing(OpenAIServingDecisions):
                 for index, image in enumerate(images)
             )
         )
-        with sanitize_media_errors("Could not process images"):
-            counts = self.tokenizer_manager.mm_processor.resolve_image_token_counts(
-                [header for _, header in read]
-            )
+        counts = self.tokenizer_manager.mm_processor.resolve_image_token_counts(
+            [header for _, header in read]
+        )
         return [image for image, _ in read], counts
 
     async def _answer_joint_schema(
@@ -640,9 +639,11 @@ def _read_image(index: int, image: ImageData) -> Tuple[ImageData, Image.Image]:
         if header is not None:
             return image, header
     source = unquote(urlparse(url).path) if url.startswith("file://") else url
-    with sanitize_media_errors(f"image {index} could not be read"):
+    try:
         data = get_image_bytes(source)
         header = Image.open(BytesIO(data))
+    except CLIENT_MEDIA_EXCEPTIONS as e:
+        raise ValueError(f"image {index} could not be read: {e}") from e
     if url.startswith(_MUTABLE_SOURCES):
         # A source that can change between reads is forwarded as the bytes counted.
         mime = Image.MIME.get(header.format, "application/octet-stream")

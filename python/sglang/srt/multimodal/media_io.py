@@ -54,7 +54,6 @@ from sglang.srt.multimodal.media_budget import (
     check_decoded_bytes,
 )
 from sglang.srt.utils.device import is_cuda, is_npu
-from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
@@ -225,11 +224,11 @@ def _resolve_host_ips(
     """
     if "%" in hostname:
         # A zone id only makes sense for link-local addresses.
-        raise ValueError("Invalid media URL host")
+        raise ValueError(f"Invalid media URL host: {hostname!r}")
     try:
         infos = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
-    except (socket.gaierror, UnicodeError):
-        raise ValueError("Could not resolve media URL host") from None
+    except (socket.gaierror, UnicodeError) as e:
+        raise ValueError(f"Could not resolve media URL host {hostname!r}") from e
     ips: list[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]] = []
     for info in infos:
         sockaddr = info[4]
@@ -240,7 +239,7 @@ def _resolve_host_ips(
         except ValueError:
             continue
     if not ips:
-        raise ValueError("Could not resolve media URL host")
+        raise ValueError(f"Could not resolve media URL host {hostname!r}")
     return ips
 
 
@@ -266,7 +265,7 @@ def _ip_is_public(ip):
 def approved_media_addresses(hostname: str):
     hostname = _normalize_media_domain(hostname)
     if _allowed_media_domains and hostname not in _allowed_media_domains:
-        raise ValueError("Media URL domain is not allowed")
+        raise ValueError(f"Media URL domain is not allowed: {hostname}")
     addresses = _resolve_host_ips(hostname)
     if not (_allow_private_media_hosts or hostname in _allowed_media_domains):
         if any(not _ip_is_public(address) for address in addresses):
@@ -360,16 +359,16 @@ def check_remote_media_url(url: str) -> str:
     """
     try:
         prepared_url = requests.Request("GET", url).prepare().url
-    except requests.exceptions.RequestException:
-        raise ValueError("Invalid media URL") from None
+    except requests.exceptions.RequestException as e:
+        raise ValueError(f"Invalid media URL: {url!r}") from e
     if prepared_url is None:
-        raise ValueError("Invalid media URL")
+        raise ValueError(f"Invalid media URL: {url!r}")
     parsed = urlparse(prepared_url)
     if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
         raise ValueError("Expected an HTTP(S) media URL")
     host = _normalize_media_domain(parsed.hostname)
     if _allowed_media_domains and host not in _allowed_media_domains:
-        raise ValueError("Media URL domain is not allowed")
+        raise ValueError(f"Media URL domain is not allowed: {host}")
     if _allow_private_media_hosts or host in _allowed_media_domains:
         return prepared_url
     try:
@@ -417,7 +416,9 @@ def open_remote_media(url: str, timeout: float):
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise requests.exceptions.Timeout("Timed out while downloading media URL")
+            raise requests.exceptions.Timeout(
+                f"Timed out while downloading media URL: {url}"
+            )
 
         with session.get(
             prepared_url,
@@ -430,7 +431,7 @@ def open_remote_media(url: str, timeout: float):
             if response.status_code in _MEDIA_URL_REDIRECT_STATUS_CODES and location:
                 if redirect_count == _MAX_MEDIA_URL_REDIRECTS:
                     raise requests.exceptions.TooManyRedirects(
-                        f"Media URL exceeded {_MAX_MEDIA_URL_REDIRECTS} redirects"
+                        f"Media URL exceeded {_MAX_MEDIA_URL_REDIRECTS} redirects: {url}"
                     )
                 current_url = urljoin(response.url, location)
                 continue
@@ -621,6 +622,10 @@ _CLIENT_PATH_ERRNOS = frozenset(
 )
 
 
+def shorten_media_source(value: str) -> str:
+    return value if len(value) <= 100 else value[:100] + "..."
+
+
 def _open_allowlisted_path(path: str, flags: int) -> int:
     # Walk the already-authorized canonical path relative to open directories.
     # A replaced component must never redirect the read to a different tree.
@@ -648,7 +653,7 @@ def _open_local_media_file(path: str) -> BinaryIO:
             real_path == allowed or os.path.commonpath([real_path, allowed]) == allowed
             for allowed in _allowed_local_media_paths
         ):
-            raise ValueError("Local media path is not within allowed paths")
+            raise ValueError(f"Local media path is not within allowed paths: {path!r}")
         path = real_path
     elif _allowed_media_domains:
         raise ValueError(
@@ -665,18 +670,22 @@ def _open_local_media_file(path: str) -> BinaryIO:
     except OSError as e:
         if e.errno not in _CLIENT_PATH_ERRNOS:
             raise
-        detail = os.strerror(e.errno)
-        raise ValueError(f"Could not read media from path: {detail}") from OSError(
-            detail
-        )
+        # str(e) repeats the full path; e.strerror does not.
+        raise ValueError(
+            f"Could not read media from path {shorten_media_source(path)}: {e.strerror}"
+        ) from e
     st = os.fstat(f.fileno())
     max_bytes = _media_url_max_file_size_bytes
     if not stat.S_ISREG(st.st_mode):
         f.close()
-        raise ValueError("Media path is not a regular file")
+        raise ValueError(
+            f"Media path is not a regular file: {shorten_media_source(path)}"
+        )
     if max_bytes and st.st_size > max_bytes:
         f.close()
-        raise ValueError(f"Media file exceeds the {max_bytes} byte limit")
+        raise ValueError(
+            f"Media file exceeds the {max_bytes} byte limit: {shorten_media_source(path)}"
+        )
     return f
 
 
@@ -717,7 +726,7 @@ def _decode_bare_base64(value: str) -> bytes:
     charge_base64(value)
     try:
         return pybase64.b64decode(value, validate=True)
-    except ValueError:
+    except ValueError as e:
         if not value.startswith("/"):
             raise
         # Neither base64 nor an existing local file: say both.
@@ -726,7 +735,9 @@ def _decode_bare_base64(value: str) -> bytes:
             if _allow_local_media_files
             else "local media files are not allowed"
         )
-        raise ValueError(f"Media is not valid base64 and {hint}") from None
+        raise ValueError(
+            f"Media is not valid base64 ({e}) and {hint}: {shorten_media_source(value)}"
+        ) from e
 
 
 def load_audio(
@@ -751,7 +762,7 @@ def load_audio(
     elif isinstance(audio_file, str):
         source = local_media_decoder_source(audio_file)
     else:
-        raise ValueError("Invalid audio format")
+        raise ValueError(f"Invalid audio format: {audio_file}")
 
     from sglang.srt.multimodal.audio_from_video import (
         decode_audio_container,
@@ -798,8 +809,7 @@ def load_audio(
             # torchcodec's bytes-buffer IO can fail on WAV files that carry
             # large trailing metadata chunks. Fall back to soundfile, which reads the PCM payload directly.
             logger.warning(
-                "torchcodec AudioDecoder failed (%s); falling back to soundfile + torchaudio.",
-                safe_exception_type(e),
+                f"torchcodec AudioDecoder failed ({e}); falling back to soundfile + torchaudio."
             )
 
     # Fallback: soundfile + torchaudio (ARM / no FFmpeg / torchcodec failure)
@@ -979,11 +989,11 @@ def _load_image(
                 from torchcodec.decoders import decode_jpeg
 
                 return decode_jpeg(image_bytes, mode="RGB", device="cuda")
-        except Exception as e:
+        except Exception:
             if gpu_image_decode == "nvjpeg_fancy":
-                _warn_fancy_jpeg_fallback(safe_exception_type(e))
+                _warn_fancy_jpeg_fallback("JPEG decode failed")
             else:
-                _warn_gpu_jpeg_fallback(safe_exception_type(e))
+                _warn_gpu_jpeg_fallback("JPEG decode failed")
     elif is_npu() and gpu_image_decode is True:
         # DVPP supports ordinary decoding; models requesting "nvjpeg_fancy" use PIL.
         from sglang.srt.hardware_backend.npu.jpeg import (
@@ -1070,7 +1080,7 @@ def load_image(
             apply_exif_orientation=apply_exif_orientation,
         )
     else:
-        raise ValueError("Invalid image")
+        raise ValueError(f"Invalid image: {image_file}")
     if image_size is not None and isinstance(image, Image.Image):
         image_size = (image.width, image.height)
     return image, image_size
@@ -1095,7 +1105,7 @@ def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
         return _decode_bare_base64(encoded)
     if isinstance(image_file, str):
         return _decode_bare_base64(image_file)
-    raise NotImplementedError("Invalid image")
+    raise NotImplementedError(f"Invalid image: {image_file}")
 
 
 def _normalize_video_input(
@@ -1184,7 +1194,7 @@ def sample_video_frames(video, *, desired_fps: int, max_frames: int) -> list[int
 
 def encode_video(video_path, frame_count_limit=None):
     if not os.path.exists(video_path):
-        logger.error("Video does not exist")
+        logger.error(f"Video {video_path} does not exist")
         return []
 
     if frame_count_limit == 0:

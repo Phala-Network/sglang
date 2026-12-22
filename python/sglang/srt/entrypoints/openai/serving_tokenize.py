@@ -84,10 +84,10 @@ class OpenAIServingTokenize(OpenAIServingBase):
             )
         except ValueError as e:
             return self.create_error_response(str(e))
-        except Exception:
-            logger.error("Error during tokenization")
+        except Exception as e:
+            logger.error("Error during tokenization", exc_info=True)
             return self.create_error_response(
-                "Internal server error during tokenization",
+                f"Internal server error during tokenization: {e}",
                 err_type="InternalServerError",
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
@@ -158,10 +158,7 @@ class OpenAIServingTokenize(OpenAIServingBase):
             raise ValueError(
                 "Image chat tokenization requires the multimodal processor."
             )
-        from sglang.srt.multimodal.media_errors import process_media
-
-        mm_inputs = await process_media(
-            mm_processor,
+        mm_inputs = await mm_processor.process_mm_data_async(
             image_data=image_data,
             input_text=prompt_ids,
             request_obj=None,

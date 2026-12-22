@@ -37,8 +37,8 @@ from sglang.srt.multimodal.inkling import (
     InklingImageProcessor,
     InklingProcessor,
 )
-from sglang.srt.multimodal.media_errors import sanitize_media_errors
 from sglang.srt.multimodal.media_io import (
+    CLIENT_MEDIA_EXCEPTIONS,
     download_remote_media,
     media_url_timeout,
 )
@@ -81,7 +81,7 @@ def _resolve_media_item(item):
         return item
     if not url.strip():
         raise ValueError("empty media URL")
-    with sanitize_media_errors("Error while resolving media"):
+    try:
         if url.startswith("data:"):
             header, _, payload = url.partition(",")
             return (
@@ -89,6 +89,11 @@ def _resolve_media_item(item):
             )
         if url.startswith(("http://", "https://")):
             return download_remote_media(url, timeout=media_url_timeout(30))
+    except CLIENT_MEDIA_EXCEPTIONS as e:
+        url_str = url
+        if len(url_str) > 100:
+            url_str = url_str[:100] + "..."
+        raise ValueError(f"Error while resolving media {url_str}: {e}") from e
     return url  # plain path / file:// -> handled by the per-modality byte loader
 
 

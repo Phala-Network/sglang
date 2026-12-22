@@ -152,3 +152,5 @@ Two LoRA differences from r8 affect other adapters and models. Targeting all thr
 4. Run `bash docker/phala/v1.0.1/qualify.sh` and the offline Kimi check. Follow the [GPU acceptance list](README.md#production-canary-acceptance) on the exact image digest.
 
 Upstream candidates include engine ID isolation, reasoning exclusion across auxiliary channels, salted media keys, multicast suppression under confidential compute, retention of each request's own SWA window and an opt-out for DFLASH auxiliary capture.
+
+Further upstream media redaction candidates include audio uploads, ASR, realtime, transcription, tokenize, SystemOne, Rust and remote encoder paths, token-space processing, Qwen-VL, MiMo, MiniCPM, Inkling, LLaVA and Unlimited OCR.

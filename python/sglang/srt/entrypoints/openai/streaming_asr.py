@@ -104,8 +104,8 @@ def split_audio_chunks(audio_data: bytes, chunk_size_sec: float) -> List[bytes]:
     audio_file = io.BytesIO(audio_data)
     try:
         data, sample_rate = sf.read(audio_file, dtype="float32")
-    except sf.LibsndfileError:
-        raise ValueError("failed to decode audio") from None
+    except sf.LibsndfileError as e:
+        raise ValueError(f"failed to decode audio: {e}") from e
     if len(data.shape) > 1:
         data = data.mean(axis=1)
     chunk_size_samples = int(chunk_size_sec * sample_rate)
@@ -195,7 +195,9 @@ async def process_asr_chunk(
     except asyncio.CancelledError:
         raise
     except ValueError:
-        logger.warning("[streaming_asr] chunk %d failed", state.chunk_index)
+        logger.warning(
+            "[streaming_asr] chunk %d failed", state.chunk_index, exc_info=True
+        )
         raise
 
     if ret is None:

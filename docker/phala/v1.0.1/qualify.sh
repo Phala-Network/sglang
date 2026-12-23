@@ -120,6 +120,7 @@ ds_tests=(
     multimodal/test_deepseek_v41_processor.py
     multimodal/test_preprocess_cache.py
     multimodal/test_media_artifact_processor.py::TestMediaArtifactProcessor::test_flush_during_a_snapshot_does_not_repopulate_the_cache
+    multimodal/test_media_artifact_processor.py::TestMediaArtifactProcessor::test_evicted_and_flushed_features_are_unmapped
     multimodal/test_feature_identity.py::TestFeatureIdentity::test_leaf_hashes_use_a_bounded_thread_count
     multimodal/test_feature_identity.py::TestFeatureIdentity::test_large_leaves_keep_the_single_threaded_digest
     function_call/test_glm_streaming_undefined_tools.py

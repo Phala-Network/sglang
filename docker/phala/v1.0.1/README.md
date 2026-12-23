@@ -1,4 +1,4 @@
-# Unified r5 qualification
+# Unified r6 qualification
 
 See the [patch inventory and next rebase procedure](PATCHES.md).
 
@@ -89,9 +89,24 @@ layers run on at most 8192 rows per graph (64 requests of 128 tokens).
 
 ## Production canary acceptance
 
-r5 adds the DeepSeek V4.1 Flash-1214 short-prompt fix to r4. It rolls out to
-DeepSeek one drained replica at a time, with rollback to r3. Kimi has no r5
-rollout approval until the [Kimi gate](kimi/README.md#release-and-rollback) passes.
+r6 adds a DeepSeek V4.1 image cache, a recurrent-state fix for hybrid models and
+model-independent upstream backports to r5. No GPU check has run on r6 yet, so no
+model has an r6 rollout approval, and r5 results do not count for r6. Once the
+checks below pass, it rolls out to DeepSeek one drained replica at a time, with
+rollback to r5. Kimi also needs its [own gate](kimi/README.md#release-and-rollback).
+
+Before the r6 record is committed, run on GPU:
+
+- `test_dsa_metadata_replay.py`, `test_fused_metadata_copy.py` and
+  `test_unified_radix_cache_hicache.py`.
+- Speculative decoding graphs on Kimi and GLM with the wide page table dropped,
+  compared with r5 on greedy output. If this fails, drop the
+  [#56652](https://github.com/sgl-project/sglang/pull/56652) backport together with
+  its entry in `CUDA_HEADERS`.
+- Repeated DeepSeek images with `--mm-preprocess-cache-size-mb` set and unset.
+  Greedy output must match, and `/flush_cache` must succeed with every tokenizer
+  worker running.
+
 Use the exact attested digest. Keep request logging, crash dumps and
 `--enable-request-time-stats-logging` off on both profiles. Lengths and wall-clock
 timings can identify requests even when request IDs are suppressed.

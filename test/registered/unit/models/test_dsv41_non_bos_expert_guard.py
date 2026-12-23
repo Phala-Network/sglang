@@ -258,30 +258,53 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
             for row in (0, 1):
                 self.assertNotIn(180, out_dec.topk_ids[row].tolist())
 
-    def test_cuda_dispatch_single_kernel_and_multimodal_bos_restore(self):
+    def test_cuda_dispatch_routes_text_image_and_bos_rows(self):
         moe = _make_fake_moe(layer_id=20)
-        # 6 rows = 2 DP slots x 3 rows/slot.
-        # Slot 0: rows 0 (live BOS), 1 (live text), 2 (DP padded zero -> MUST NOT restore BOS)
-        # Slot 1: rows 3 (live image), 4 (live BOS), 5 (trailing padded zero -> MUST NOT restore BOS)
-        logits = torch.randn(6, 384, dtype=torch.float32)
-        input_ids = torch.tensor([0, 42, 0, 129264, 0, 0], dtype=torch.int32)
-        num_non_padded = torch.tensor(5, dtype=torch.int32)
-        dp_real_rows = torch.tensor([2, 2], dtype=torch.int64)
-
+        moe.topk.topk_config.runner_backend = SimpleNamespace(
+            is_flashinfer_mxfp4=lambda: True
+        )
+        original = moe.gate.e_score_correction_bias
+        original_vl = moe.gate.e_score_correction_bias_vl
+        tags = {"text": 1, "image": 2, "masked text": 3, "masked image": 4}
+        logits = torch.randn(4, 384, dtype=torch.float32)
+        input_ids = torch.tensor([0, 42, 129264, 0], dtype=torch.int32)
         calls = []
 
+        def tag(bias):
+            masked = bias[180].item() == vr._NON_BOS_MASK_PENALTY
+            source = original if bias[0] == original[0] else original_vl
+            name = "text" if source is original else "image"
+            return tags[f"masked {name}" if masked else name]
+
         def fake_fused_gate(scores, bias, **kwargs):
-            calls.append((scores.shape, bias, kwargs))
-            m = scores.shape[0]
-            w = torch.ones((m, kwargs["topk"]), dtype=torch.float32)
-            tag = 180 if bias[180].item() > -1000.0 else 7
-            idx = torch.full((m, kwargs["topk"]), tag, dtype=torch.int32)
-            if kwargs.get("packed_out") is not None:
-                kwargs["packed_out"].fill_(tag)
-            return w, idx
+            calls.append(kwargs["bias_alt_token_id"])
+            is_alt = kwargs["input_ids"] == kwargs["bias_alt_token_id"]
+            rows = torch.where(is_alt, tag(kwargs["bias_alt"]), tag(bias)).int()
+            ids = rows[:, None].expand(-1, kwargs["topk"]).clone()
+            kwargs["packed_out"].copy_(ids)
+            return ids.float(), ids
 
         def fake_finish(_moe, _logits, w, idx, _ntnp, _info, padded_rows_masked=False):
             return w, idx
+
+        def route(is_extend, is_target_verify, ids):
+            calls.clear()
+            # Images are not reported: a captured graph replays image batches
+            # through the branch chosen for a text-only capture batch.
+            batch = SimpleNamespace(
+                forward_mode=SimpleNamespace(
+                    is_extend=lambda: is_extend,
+                    is_target_verify=lambda: is_target_verify,
+                ),
+                contains_image_inputs=lambda: False,
+            )
+            with mock.patch.object(
+                vr, "get_forward", return_value=SimpleNamespace(forward_batch=batch)
+            ):
+                out = vr.vision_topk(moe, logits, ids)
+            for field in (out.topk_weights, out.topk_ids, out.packed_topk_ids):
+                self.assertEqual(field[:, 0].tolist(), out.topk_ids[:, 0].tolist())
+            return out.topk_ids[:, 0].tolist()
 
         with (
             _temp_env(SGLANG_DSV41_NON_BOS_EXPERT_GUARD="1"),
@@ -297,53 +320,13 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
                 side_effect=fake_fused_gate,
             ),
         ):
-            # Case 1: Text-only batch -> single moe_fused_gate call with bias_alt=orig, bos_token_id=0
-            calls.clear()
-            with mock.patch.object(vr, "_batch_has_vision_tokens", return_value=False):
-                vr.vision_topk(
-                    moe, logits, input_ids, num_token_non_padded=num_non_padded
-                )
-            self.assertEqual(len(calls), 1)
-            _, bias_used, kw = calls[0]
-            self.assertEqual(bias_used[180].item(), vr._NON_BOS_MASK_PENALTY)
-            self.assertIs(kw["bias_alt"], moe.gate.e_score_correction_bias)
-            self.assertEqual(kw["bias_alt_token_id"], 0)
+            self.assertEqual(route(True, False, input_ids), [1, 3, 4, 1])
+            self.assertEqual(calls, [129264, 129264])
 
-            # Case 2: Multimodal prefill -> restores ONLY live BOS rows 0 and 4
-            # (excludes DP-padded row 2 and trailing-padded row 5)
-            calls.clear()
-            mm_fb = SimpleNamespace(
-                forward_mode=SimpleNamespace(is_extend=lambda: True),
-                contains_image_inputs=lambda: True,
-                contains_video_inputs=lambda: False,
-                moe_dp_real_rows=lambda: dp_real_rows,
-            )
-            moe.topk.topk_config.runner_backend = SimpleNamespace(
-                is_flashinfer_mxfp4=lambda: True
-            )
-            with mock.patch.object(
-                vr, "get_forward", return_value=SimpleNamespace(forward_batch=mm_fb)
-            ):
-                out_mm = vr.vision_topk(
-                    moe, logits, input_ids, num_token_non_padded=num_non_padded
-                )
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[0][2]["bias_alt_token_id"], 129264)
-            self.assertEqual(
-                calls[0][2]["bias_alt"][180].item(), vr._NON_BOS_MASK_PENALTY
-            )
-            self.assertEqual(calls[1][0], (2, 384))
-            self.assertIs(calls[1][1], moe.gate.e_score_correction_bias)
-            for row, expected_tag in (
-                (0, 180),
-                (1, 7),
-                (2, 7),
-                (3, 7),
-                (4, 180),
-                (5, 7),
-            ):
-                self.assertEqual(out_mm.topk_ids[row, 0].item(), expected_tag)
-                self.assertEqual(out_mm.packed_topk_ids[row, 0].item(), expected_tag)
+            text_ids = torch.tensor([0, 42, 7, 0], dtype=torch.int32)
+            for modes in ((False, False), (True, True)):
+                self.assertEqual(route(*modes, text_ids), [1, 3, 3, 1])
+                self.assertEqual(calls, [0])
 
     def test_mega_gate_skips_only_guarded_layers(self):
         import sglang.srt.layers.moe.mega_gate as mg

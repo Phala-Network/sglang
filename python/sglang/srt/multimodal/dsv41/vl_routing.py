@@ -147,36 +147,13 @@ def _get_non_bos_masked_biases(moe, correction_bias, correction_bias_vl):
     return bias_non_bos, bias_vl_non_bos
 
 
-def _batch_has_vision_tokens() -> bool:
+def _is_prefill_forward() -> bool:
     fb = get_forward().forward_batch
-    if fb is None:
-        return False
-    if not fb.forward_mode.is_extend():
-        return False
-    return bool(fb.contains_image_inputs() or fb.contains_video_inputs())
-
-
-def _live_bos_row_indices(
-    input_ids: torch.Tensor,
-    bos_token_id: int,
-    num_token_non_padded: torch.Tensor | None,
-    dp_real_rows: torch.Tensor | None = None,
-) -> torch.Tensor:
-    bos_mask = input_ids == bos_token_id
-    if num_token_non_padded is not None:
-        row_ids = torch.arange(input_ids.shape[0], device=input_ids.device)
-        bos_mask = bos_mask & (row_ids < num_token_non_padded)
-    if (
-        dp_real_rows is not None
-        and dp_real_rows.numel() > 0
-        and input_ids.shape[0] % dp_real_rows.numel() == 0
-    ):
-        row_ids = torch.arange(input_ids.shape[0], device=input_ids.device)
-        slot_rows = input_ids.shape[0] // dp_real_rows.numel()
-        bos_mask = bos_mask & (
-            (row_ids % slot_rows) < dp_real_rows[row_ids // slot_rows]
-        )
-    return bos_mask.nonzero(as_tuple=True)[0]
+    return (
+        fb is not None
+        and fb.forward_mode.is_extend()
+        and not fb.forward_mode.is_target_verify()
+    )
 
 
 def vision_topk(
@@ -232,89 +209,51 @@ def vision_topk(
                 (logits.shape[0], config.top_k), dtype=torch.int32, device=logits.device
             )
 
+        def gate(bias, bias_alt, alt_token_id, packed):
+            return moe_fused_gate(
+                logits,
+                bias,
+                topk=config.top_k,
+                scoring_func="sqrtsoftplus",
+                num_fused_shared_experts=num_shared_topk_slots,
+                bias_alt=bias_alt,
+                input_ids=input_ids,
+                bias_alt_token_id=alt_token_id,
+                renormalize=config.renormalize and config.top_k > 1,
+                renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
+                routed_scaling_factor=config.routed_scaling_factor,
+                apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
+                num_token_non_padded=num_token_non_padded,
+                packed_out=packed,
+                sqrtsoftplus_log1p=True,
+            )
+
+        image_token_id = moe.config.image_token_id
         if masked_pair is not None and input_ids is not None:
             bias_non_bos, bias_vl_non_bos = masked_pair
-            if not _batch_has_vision_tokens() or bias_vl_non_bos is None:
-                # Text-only prefill, decode, and target-verify (incl. all CUDA graphs):
-                # single native moe_route_warp kernel with zero extra latency.
-                # Non-BOS tokens use bias_non_bos; BOS (token_id == bos_token_id) uses
-                # the original untouched correction_bias.
-                weights, indices = moe_fused_gate(
-                    logits,
-                    bias_non_bos,
-                    topk=config.top_k,
-                    scoring_func="sqrtsoftplus",
-                    num_fused_shared_experts=num_shared_topk_slots,
-                    bias_alt=correction_bias,
-                    input_ids=input_ids,
-                    bias_alt_token_id=bos_token_id,
-                    renormalize=config.renormalize and config.top_k > 1,
-                    renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
-                    routed_scaling_factor=config.routed_scaling_factor,
-                    apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
-                    num_token_non_padded=num_token_non_padded,
-                    packed_out=packed_topk,
-                    sqrtsoftplus_log1p=True,
+            if bias_vl_non_bos is None or not _is_prefill_forward():
+                # Decode and target-verify never see image tokens: one kernel call.
+                weights, indices = gate(
+                    bias_non_bos, correction_bias, bos_token_id, packed_topk
                 )
             else:
-                # Multimodal prefill (eager): mask non-BOS on both text & vision biases,
-                # then restore exact original bias on live (non-padded) BOS rows.
-                weights, indices = moe_fused_gate(
-                    logits,
-                    bias_non_bos,
-                    topk=config.top_k,
-                    scoring_func="sqrtsoftplus",
-                    num_fused_shared_experts=num_shared_topk_slots,
-                    bias_alt=bias_vl_non_bos,
-                    input_ids=input_ids,
-                    bias_alt_token_id=moe.config.image_token_id,
-                    renormalize=config.renormalize and config.top_k > 1,
-                    renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
-                    routed_scaling_factor=config.routed_scaling_factor,
-                    apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
-                    num_token_non_padded=num_token_non_padded,
-                    packed_out=packed_topk,
-                    sqrtsoftplus_log1p=True,
+                # A captured prefill graph also replays image batches, so prefill
+                # always routes text, image and BOS rows. The kernel takes two
+                # biases; BOS rows come from a second call with the original bias.
+                weights, indices = gate(
+                    bias_non_bos, bias_vl_non_bos, image_token_id, packed_topk
                 )
-                fb = get_forward().forward_batch
-                get_dp_real_rows = (
-                    getattr(fb, "moe_dp_real_rows", None) if fb is not None else None
+                bos_packed = (
+                    None if packed_topk is None else torch.empty_like(packed_topk)
                 )
-                dp_real_rows = (
-                    get_dp_real_rows()
-                    if callable(get_dp_real_rows)
-                    else get_dp_real_rows
+                bos_weights, bos_indices = gate(
+                    correction_bias, correction_bias_vl, image_token_id, bos_packed
                 )
-                bos_idx = _live_bos_row_indices(
-                    input_ids, bos_token_id, num_token_non_padded, dp_real_rows
-                )
-                if bos_idx.numel() > 0:
-                    bos_packed = (
-                        torch.empty(
-                            (bos_idx.numel(), config.top_k),
-                            dtype=torch.int32,
-                            device=logits.device,
-                        )
-                        if packed_topk is not None
-                        else None
-                    )
-                    bos_w, bos_i = moe_fused_gate(
-                        logits.index_select(0, bos_idx),
-                        correction_bias,
-                        topk=config.top_k,
-                        scoring_func="sqrtsoftplus",
-                        num_fused_shared_experts=num_shared_topk_slots,
-                        renormalize=config.renormalize and config.top_k > 1,
-                        renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
-                        routed_scaling_factor=config.routed_scaling_factor,
-                        apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
-                        packed_out=bos_packed,
-                        sqrtsoftplus_log1p=True,
-                    )
-                    weights.index_copy_(0, bos_idx, bos_w)
-                    indices.index_copy_(0, bos_idx, bos_i)
-                    if packed_topk is not None and bos_packed is not None:
-                        packed_topk.index_copy_(0, bos_idx, bos_packed)
+                is_bos = (input_ids == bos_token_id)[:, None]
+                weights = torch.where(is_bos, bos_weights, weights)
+                indices = torch.where(is_bos, bos_indices, indices)
+                if packed_topk is not None:
+                    packed_topk = torch.where(is_bos, bos_packed, packed_topk)
         else:
             gate_bias = correction_bias
             if masked_pair is not None and input_ids is None:

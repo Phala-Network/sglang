@@ -54,9 +54,9 @@ r1, r2 and r3 must not serve Kimi. PIG reads `/server_info` once the engine is
 ready, and with the output adapter that request crashes their scheduler. #185
 fixes it in r4.
 
-`sglang-v1.0.1-phala-r4` needs CPU evidence for both models and a dated operator
-approval in the record. Its scope is one drained Kimi replica with rollback to r12. DeepSeek has no r4 rollout
-approval. The replica takes no traffic until these pass on its 8×B300 host with
+`sglang-v1.0.1-phala-r5` needs CPU evidence for both models and a dated operator
+approval in the record. The approval covers DeepSeek only. A Kimi replica needs
+its own approval, and takes no traffic until these pass on its 8×B300 host with
 the released digest and production arguments:
 
 - Full TP8 start.

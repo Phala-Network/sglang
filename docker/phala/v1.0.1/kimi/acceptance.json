@@ -1,15 +1,14 @@
 {
-  "source_commit": "927521ad21d69b294f7c85920e6e686d2c2d0f8d",
-  "source_tree": "f728e4832a4b26bc150064a0f5c718b6592891e7",
-  "manifest_sha256": "d4ad926fe49b1597fca26a1df7c00ba8522ee7477a19ef4eb21a389e43f7eea5",
+  "source_commit": "6fcb000110ef0d4dc9c2da7c4d65701f3794826f",
+  "source_tree": "e4d61f9def68a7858c71224c42e4907fccd11988",
+  "manifest_sha256": "fb71dc0609d343fbc6efd7bd0a2b2302c1cf8efe5ebb351f615fbd3f67ba3da9",
   "canary_approval": {
-    "tag": "sglang-v1.0.1-phala-r4",
+    "tag": "sglang-v1.0.1-phala-r5",
     "operator": "user",
     "approved_on": "2026-12-22",
-    "gpu_qualification": "pending drained Kimi replica",
-    "deepseek": "not approved",
-    "kimi": "one drained replica, no traffic before the GPU gate passes",
-    "rollback": "r12"
+    "gpu_qualification": "DeepSeek TP2 passed on a test CVM, Kimi pending",
+    "deepseek": "one replica at a time with rollback to r3",
+    "kimi": "not approved, no traffic before the GPU gate passes"
   },
   "pending_kimi_gate": [
     "full TP8 start with the production arguments",
@@ -21,8 +20,8 @@
   ],
   "cpu": {
     "deepseek": {
-      "passed": 519,
-      "subtests_passed": 893,
+      "passed": 527,
+      "subtests_passed": 902,
       "skipped": 11
     },
     "kimi": {
@@ -30,7 +29,7 @@
       "subtests_passed": 140
     },
     "model_preparation_passed": 4,
-    "installed_files_verified": 184,
+    "installed_files_verified": 188,
     "engram_private_triton_interpret_passed": 2,
     "swa_checkpoint_passed": 46,
     "swa_checkpoint_subtests_passed": 14,

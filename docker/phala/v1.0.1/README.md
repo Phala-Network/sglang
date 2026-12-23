@@ -1,4 +1,4 @@
-# Unified r4 qualification
+# Unified r5 qualification
 
 See the [patch inventory and next rebase procedure](PATCHES.md).
 
@@ -89,9 +89,9 @@ layers run on at most 8192 rows per graph (64 requests of 128 tokens).
 
 ## Production canary acceptance
 
-r4 is limited to one drained Kimi replica, which takes no traffic until
-the [Kimi gate](kimi/README.md#release-and-rollback) passes. DeepSeek has no r4
-rollout approval, and the DeepSeek checks below apply once it does.
+r5 adds the DeepSeek V4.1 Flash-1214 short-prompt fix to r4. It rolls out to
+DeepSeek one drained replica at a time, with rollback to r3. Kimi has no r5
+rollout approval until the [Kimi gate](kimi/README.md#release-and-rollback) passes.
 Use the exact attested digest. Keep request logging, crash dumps and
 `--enable-request-time-stats-logging` off on both profiles. Lengths and wall-clock
 timings can identify requests even when request IDs are suppressed.

@@ -88,8 +88,11 @@ def _manager():
         prepare_for_dispatch=Mock(return_value=[]), cancel_for_dispatch=Mock()
     )
     manager.rid_to_state = {
-        "request": SimpleNamespace(dispatched=False, abort_sent=False)
+        "request": SimpleNamespace(
+            dispatched=False, abort_sent=False, engine_rid="request"
+        )
     }
+    manager._engine_owners = {}
     manager.encoder_dispatch_ready = {}
     return manager
 
@@ -518,7 +521,9 @@ def test_cuda_ipc_dispatch_lease_ownership(
             ].precomputed_embeddings = _publish_cuda_ipc_proxy(pool, source + 1)
             requests.append(request)
             manager.rid_to_state[request.rid] = SimpleNamespace(
-                dispatched=False, abort_sent=failure == "aborted"
+                dispatched=False,
+                abort_sent=failure == "aborted",
+                engine_rid=request.rid,
             )
         leases = list(pool._pool._occupied.values())
         queued = failure in ("queued_cancel", "timing_error")

@@ -114,6 +114,7 @@ done
 unit=test/registered/unit
 engram_test=test/registered/kernels/ops/embeddings/test_engram_gather.py
 ds_tests=(
+    models/test_dsv41_non_bos_expert_guard.py
     managers/test_stop_str_speculative.py
     managers/test_finish_length_speculative.py
     sampling/test_identity_grammar_mask.py

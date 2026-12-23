@@ -328,6 +328,35 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
                 self.assertEqual(route(*modes, text_ids), [1, 3, 3, 1])
                 self.assertEqual(calls, [0])
 
+    def test_prefill_capture_records_the_prefill_route(self):
+        # Capture runs outside ModelRunner.forward, so the runner has to publish
+        # the batch itself. Otherwise the graph records the decode route.
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            PrefillCudaGraphRunner,
+        )
+
+        runner = SimpleNamespace(
+            _is_full_backend=False,
+            _zero_padded_tail=lambda: True,
+            model_runner=SimpleNamespace(attn_backend=None),
+            attention_layers=[],
+            quant_config=None,
+            moe_layers=[],
+            moe_fusions=[],
+            dsa_indexers=None,
+            mha_companion_layers=None,
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+        self.assertFalse(vr._is_prefill_forward())
+        with PrefillCudaGraphRunner._prefill_forward_context(runner, batch):
+            self.assertTrue(vr._is_prefill_forward())
+        self.assertFalse(vr._is_prefill_forward())
+
     def test_mega_gate_skips_only_guarded_layers(self):
         import sglang.srt.layers.moe.mega_gate as mg
 

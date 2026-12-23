@@ -1011,6 +1011,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     ):
         with (
             set_forward_batch(forward_batch),
+            # Capture runs outside ModelRunner.forward, which sets this for replay.
+            get_forward().scoped(forward_batch=forward_batch),
             prefill_graph_scope(
                 full_graph=self._is_full_backend,
                 raw_num_tokens=raw_num_tokens,

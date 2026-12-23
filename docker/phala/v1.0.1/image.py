@@ -123,7 +123,7 @@ def sources(revision, tag):
     for change, path in zip(fields[::2], fields[1::2], strict=True):
         if (
             path in BUILD_FILES
-            or path.startswith(("test/", "docs/"))
+            or path.startswith(("test/", "docs/", "tools/sglang-simulator/"))
             or path == "README.md"
         ):
             continue

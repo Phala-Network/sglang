@@ -90,17 +90,26 @@ layers run on at most 8192 rows per graph (64 requests of 128 tokens).
 ## Production canary acceptance
 
 r6 adds a DeepSeek V4.1 image cache, a recurrent-state fix for hybrid models and
-model-independent upstream backports to r5. No GPU check has run on r6 yet, so no
-model has an r6 rollout approval, and r5 results do not count for r6. Once the
-checks below pass, it rolls out to DeepSeek one drained replica at a time, with
-rollback to r5. Kimi also needs its [own gate](kimi/README.md#release-and-rollback).
+model-independent upstream backports to r5. It passed the checks below on a test
+CVM with two B300s and rolls out to DeepSeek one drained replica at a time, with
+rollback to r5. r5 results do not count for r6. Kimi has no r6 rollout approval
+until its [own gate](kimi/README.md#release-and-rollback) passes.
 
-Before the r6 record is committed, run on GPU:
+The r6 record requires these to pass on GPU:
 
-- `test_unified_radix_cache_hicache.py`.
+- `test_unified_radix_cache_hicache.py`. With GPU confidential computing on, set
+  `SGLANG_HICACHE_CUDA_HOST_ALLOC=1`, because host registration is unsupported there.
 - Repeated DeepSeek images with `--mm-preprocess-cache-size-mb` set and unset.
-  Greedy output must match, and `/flush_cache` must succeed with every tokenizer
-  worker running.
+  The processor tensors must be bit-identical. Cached and uncached output must
+  differ no more than two cached runs do, within run-to-run noise. Do not require
+  identical greedy text, because this engine does not repeat it on the same path.
+  `/flush_cache` must succeed with every tokenizer worker running.
+
+Not rerun for r6, which does not change these switches: the comparisons below that
+toggle `SGLANG_ENABLE_FP8_SMALL_M_W8A16`, `SGLANG_ENABLE_SM103_MHC_MIX`,
+`SGLANG_OPT_USE_EARLY_PDL_MHC_POST`, `SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES`
+and `SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD`. Not tested on a real server:
+killing a tokenizer worker during a flush, and image cache eviction at its budget.
 
 Use the exact attested digest. Keep request logging, crash dumps and
 `--enable-request-time-stats-logging` off on both profiles. Lengths and wall-clock

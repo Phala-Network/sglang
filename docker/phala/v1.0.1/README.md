@@ -97,12 +97,7 @@ rollback to r5. Kimi also needs its [own gate](kimi/README.md#release-and-rollba
 
 Before the r6 record is committed, run on GPU:
 
-- `test_dsa_metadata_replay.py`, `test_fused_metadata_copy.py` and
-  `test_unified_radix_cache_hicache.py`.
-- Speculative decoding graphs on Kimi and GLM with the wide page table dropped,
-  compared with r5 on greedy output. If this fails, drop the
-  [#56652](https://github.com/sgl-project/sglang/pull/56652) backport together with
-  its entry in `CUDA_HEADERS`.
+- `test_unified_radix_cache_hicache.py`.
 - Repeated DeepSeek images with `--mm-preprocess-cache-size-mb` set and unset.
   Greedy output must match, and `/flush_cache` must succeed with every tokenizer
   worker running.

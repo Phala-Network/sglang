@@ -243,7 +243,7 @@ def check_qualification(tag, record):
             != {
                 "tag": tag,
                 "operator": "user",
-                "gpu_qualification": "DeepSeek TP2 and the Kimi and GLM graph tests passed on test CVMs, Kimi gate pending",
+                "gpu_qualification": "DeepSeek TP2 passed on a test CVM, Kimi pending",
                 "deepseek": "one replica at a time with rollback to r5",
                 "kimi": "not approved, no traffic before the GPU gate passes",
             }

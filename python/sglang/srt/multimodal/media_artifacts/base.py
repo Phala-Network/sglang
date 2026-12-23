@@ -29,6 +29,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
+import msgspec
 import numpy as np
 import torch
 from PIL import Image
@@ -39,6 +40,7 @@ from sglang.srt.multimodal.cache import (
     MediaSnapshot,
     MissAbandoned,
     build_artifact_key,
+    copy_to_private_mapping,
     media_preprocess_kwargs,
     parse_content_hash,
     snapshot_media,
@@ -575,21 +577,26 @@ class MediaArtifactCacheMixin:
         return artifacts
 
     async def _own_feature_storage(self, artifact: MediaArtifact) -> MediaArtifact:
-        """Copy a retained CPU feature that views a larger storage, such as its batch.
+        """Move a retained CPU feature into a memory mapping of its own.
 
-        The cache charges a tensor its whole storage and frees it only when no
-        view is left, so a slice of a batch would cost and keep the whole batch.
+        The cache then charges exactly the feature, even one sliced from a batch,
+        and the memory returns to the OS once the entry is evicted and no request
+        uses the feature.
         """
         feature = artifact.feature
         if (
             not isinstance(feature, torch.Tensor)
             or feature.device.type != "cpu"
-            or feature.untyped_storage().nbytes() == feature.nbytes
+            or feature.nbytes == 0
             # The cache would refuse it, so the copy would only be thrown away.
             or feature.nbytes > self.mm_preprocess_cache.max_size_bytes
         ):
             return artifact
-        owned = await asyncio.wrap_future(self.io_executor.submit(feature.clone))
+        owned = await asyncio.wrap_future(
+            self.io_executor.submit(copy_to_private_mapping, feature)
+        )
+        if isinstance(artifact, msgspec.Struct):
+            return msgspec.structs.replace(artifact, feature=owned)
         return replace(artifact, feature=owned)
 
     async def _compute_cache_misses(

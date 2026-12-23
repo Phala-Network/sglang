@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import ctypes
+import mmap
 import sys
 import threading
 from collections import OrderedDict
@@ -124,6 +126,29 @@ def estimate_cache_size_bytes(value: Any) -> Optional[int]:
         return sys.getsizeof(item)
 
     return visit(value)
+
+
+def _trim_host_heap() -> None:
+    """Return the heap pages that preprocessing has freed to the OS (glibc only)."""
+    if sys.platform != "linux":
+        return
+    try:
+        malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):
+        return
+    malloc_trim(ctypes.c_size_t(0))
+
+
+def copy_to_private_mapping(tensor: torch.Tensor) -> torch.Tensor:
+    """Copy a non-empty CPU tensor into an anonymous mapping of its own.
+
+    The last reference to the copy unmaps it, which returns its pages to the OS.
+    Freed heap blocks of this size can stay in the allocator indefinitely.
+    """
+    mapping = mmap.mmap(-1, tensor.nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    # The tensor's storage holds the only reference to the mapping.
+    copy = torch.frombuffer(mapping, dtype=tensor.dtype).view(tensor.shape)
+    return copy.copy_(tensor)
 
 
 class MultimodalPreprocessCache(Generic[K, V]):
@@ -265,6 +290,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
             # Let active requests finish, but prevent work started before this
             # flush from repopulating the cache afterwards.
             self._generation += 1
+        _trim_host_heap()
 
     async def get_or_compute(
         self,

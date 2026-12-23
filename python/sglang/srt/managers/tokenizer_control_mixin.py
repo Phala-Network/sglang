@@ -30,6 +30,9 @@ from sglang.srt.managers.io_struct import (
     CheckWeightsReqOutput,
     ClearHiCacheReqInput,
     ClearHiCacheReqOutput,
+    ClearPreprocessCacheBroadcastReq,
+    ClearPreprocessCacheReq,
+    ClearPreprocessCacheReqOutput,
     CloseSessionReqInput,
     ContinueGenerationReqInput,
     DestroyWeightsUpdateGroupReqInput,
@@ -243,6 +246,16 @@ class TokenizerControlMixin:
             setattr(self, f"{name}_communicator", comm)
             dispatch_pairs.append((resp_type, comm.handle_recv))
             self._control_communicator_by_type[resp_type] = comm
+        # The router answers once for all tokenizer workers.
+        self.clear_preprocess_cache_communicator = FanOutCommunicator(
+            self._dispatch_to_scheduler, 1
+        )
+        dispatch_pairs.append(
+            (
+                ClearPreprocessCacheReqOutput,
+                self.clear_preprocess_cache_communicator.handle_recv,
+            )
+        )
         dispatch_pairs.append(
             (ElasticControlOutput, self._handle_elastic_control_reply)
         )
@@ -398,9 +411,22 @@ class TokenizerControlMixin:
             FlushCacheReqInput(timeout_s=timeout_s)
         )
         result = next((reply for reply in results if not reply.success), results[0])
-        if result.success and self.mm_processor is not None:
+        if not result.success or self.mm_processor is None:
+            return result
+        if self.tokenizer_ipc_name is None:
             self.mm_processor.clear_preprocess_cache()
-        return result
+            return result
+        cleared = (
+            await self.clear_preprocess_cache_communicator(ClearPreprocessCacheReq())
+        )[0]
+        return FlushCacheReqOutput(success=cleared.success, message=cleared.message)
+
+    def _handle_clear_preprocess_cache(
+        self: TokenizerManager, obj: ClearPreprocessCacheBroadcastReq
+    ) -> None:
+        if self.mm_processor is not None:
+            self.mm_processor.clear_preprocess_cache()
+        self._dispatch_to_scheduler(obj)
 
     async def clear_hicache_storage(self: TokenizerManager) -> ClearHiCacheReqOutput:
         """Clear the hierarchical cache storage."""

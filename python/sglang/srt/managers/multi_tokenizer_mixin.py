@@ -47,6 +47,8 @@ from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
     BatchStrOutput,
     BatchTokenIDOutput,
+    ClearPreprocessCacheBroadcastReq,
+    ClearPreprocessCacheReq,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     FreezeGCReq,
@@ -74,6 +76,7 @@ from sglang.srt.managers.load_snapshot import (
 )
 from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
+from sglang.srt.managers.preprocess_cache_broadcast import PreprocessCacheBroadcaster
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
 from sglang.srt.runtime_context import get_observability, get_parallel, get_serving
@@ -407,7 +410,8 @@ class MultiTokenizerRouter:
 
     Forward: tokenizer managers → router → scheduler.
     Backward: detokenizer manager → router → tokenizer managers.
-    Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state.
+    Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state,
+    and preprocess cache clears, which it confirms once every worker has cleared.
     """
 
     def __init__(
@@ -486,6 +490,10 @@ class MultiTokenizerRouter:
         self.pending_aborts = PendingAbortTable()
         # Shared socket mapping (both coroutines run on self._loop, so safe)
         self.socket_mapping = SocketMapping()
+        self.preprocess_cache_broadcaster = PreprocessCacheBroadcaster(
+            send=self.socket_mapping.send_output,
+            expected_workers=get_serving().tokenizer_worker_num,
+        )
 
     def set_startup_time(self, startup_time: Dict[str, Any]) -> None:
         self.startup_time = startup_time
@@ -524,6 +532,9 @@ class MultiTokenizerRouter:
             if isinstance(recv_obj, TokenizerWorkerRegistrationReq):
                 if recv_obj.worker_ipc_name not in self.all_worker_ipcs:
                     self.all_worker_ipcs.add(recv_obj.worker_ipc_name)
+                    self.preprocess_cache_broadcaster.register(
+                        ipc_name=recv_obj.worker_ipc_name, pid=recv_obj.pid
+                    )
                     logger.info(
                         f"Router registered worker IPC: {recv_obj.worker_ipc_name} "
                         f"(total: {len(self.all_worker_ipcs)})"
@@ -548,6 +559,13 @@ class MultiTokenizerRouter:
                     and recv_obj.mode == "abort"
                 ):
                     await async_sock_send(self.send_to_scheduler, recv_obj)
+                continue
+
+            if isinstance(recv_obj, ClearPreprocessCacheReq):
+                self.preprocess_cache_broadcaster.start(recv_obj)
+                continue
+            if isinstance(recv_obj, ClearPreprocessCacheBroadcastReq):
+                self.preprocess_cache_broadcaster.acknowledge(recv_obj)
                 continue
 
             if isinstance(recv_obj, ReleaseAbortAliasReq):

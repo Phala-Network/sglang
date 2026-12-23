@@ -123,6 +123,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenIDOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
+    ClearPreprocessCacheBroadcastReq,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     ElasticDrainClearReq,
@@ -1331,7 +1332,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if self.tokenizer_ipc_name is None:
             return
         # Register this worker with the router for pause/continue broadcasting
-        reg = TokenizerWorkerRegistrationReq(worker_ipc_name=self.tokenizer_ipc_name)
+        reg = TokenizerWorkerRegistrationReq(
+            worker_ipc_name=self.tokenizer_ipc_name, pid=os.getpid()
+        )
         self._dispatch_to_scheduler(reg)
 
     def init_request_dispatcher(self):
@@ -1351,6 +1354,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 (ActiveRanksOutput, self.update_active_ranks),
                 (ElasticScaleUpdateReq, self.forward_elastic_scale_update),
                 (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
+                (
+                    ClearPreprocessCacheBroadcastReq,
+                    self._handle_clear_preprocess_cache,
+                ),
             ]
         )
         self.init_communicators()

@@ -11,7 +11,7 @@ def r5_record():
             "tag": TAG,
             "operator": "user",
             "approved_on": "2026-01-01",
-            "gpu_qualification": "DeepSeek TP2 passed on a drained replica, Kimi pending",
+            "gpu_qualification": "DeepSeek TP2 passed on a test CVM, Kimi pending",
             "deepseek": "one replica at a time with rollback to r3",
             "kimi": "not approved, no traffic before the GPU gate passes",
         },

@@ -29,6 +29,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
+import msgspec
 import numpy as np
 import torch
 from PIL import Image
@@ -39,6 +40,7 @@ from sglang.srt.multimodal.cache import (
     MediaSnapshot,
     MissAbandoned,
     build_artifact_key,
+    copy_to_private_mapping,
     media_preprocess_kwargs,
     parse_content_hash,
     snapshot_media,
@@ -300,10 +302,7 @@ class MediaArtifactCacheMixin:
         """Snapshot one input and check it against the caller's content hash."""
         snapshot = self.snapshot_media_source(source, modality)
         if caller_hash is not None and caller_hash != snapshot.content_digest:
-            raise ValueError(
-                f"content hash mismatch for media_data[{index}]: "
-                f"expected {caller_hash}, got {snapshot.content_digest}"
-            )
+            raise ValueError(f"content hash mismatch for media_data[{index}]")
         return snapshot
 
     def _snapshot_and_decode(
@@ -337,6 +336,9 @@ class MediaArtifactCacheMixin:
         offsets, or ``MultimodalDataItem`` objects; the model processor uses the
         returned artifacts to compose those request-specific values afterward.
         """
+        # Read before any media: a flush from here on makes this request's misses
+        # private, so work that started before the flush cannot refill the cache.
+        claim_generation = self.mm_preprocess_cache.generation
         modality = self._resolve_artifact_modality(modality)
         media_count = len(media_data)
         if content_hashes is None:
@@ -434,11 +436,10 @@ class MediaArtifactCacheMixin:
         # claim again the ones another request abandoned
         resolved_by_key: dict[str, MediaArtifact] = {}
         pending_keys = list(first_index_by_key)
-        abandoned_generation: Optional[int] = None
         for attempt in range(_MISS_CLAIM_ATTEMPTS + 1):
-            pending_keys, abandoned_generation = await self._claim_and_resolve_misses(
+            pending_keys = await self._claim_and_resolve_misses(
                 pending_keys,
-                abandoned_generation=abandoned_generation,
+                claim_generation=claim_generation,
                 join=attempt < _MISS_CLAIM_ATTEMPTS,
                 first_index_by_key=first_index_by_key,
                 featureless_hit_mask=featureless_hit_mask,
@@ -464,7 +465,7 @@ class MediaArtifactCacheMixin:
         self,
         keys: Sequence[str],
         *,
-        abandoned_generation: Optional[int],
+        claim_generation: int,
         join: bool,
         first_index_by_key: Mapping[str, int],
         featureless_hit_mask: Sequence[bool],
@@ -472,12 +473,12 @@ class MediaArtifactCacheMixin:
         previous_metadata: Mapping[str, MediaArtifact],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
-    ) -> tuple[list[str], Optional[int]]:
+    ) -> list[str]:
         """Compute the misses this request claims and wait for the others.
 
-        Returns the keys whose owner gave up because another input failed, and
-        the cache generation of their claims. With ``join=False`` this request
-        computes every miss itself, so it waits on no other request.
+        Returns the keys whose owner gave up because another input failed. With
+        ``join=False`` this request computes every miss itself, so it waits on
+        no other request.
         """
         cache_results = self.mm_preprocess_cache.lookup_or_claim_many(
             list(keys),
@@ -485,7 +486,7 @@ class MediaArtifactCacheMixin:
                 artifact,
                 allow_featureless=featureless_hit_mask[first_index_by_key[key]],
             ),
-            abandoned_generation=abandoned_generation,
+            claim_generation=claim_generation,
             join=join,
         )
         misses_to_compute: list[CacheMiss[str, MediaArtifact]] = []
@@ -518,8 +519,7 @@ class MediaArtifactCacheMixin:
                     )
                 except MissAbandoned:
                     abandoned_keys.append(key)
-                    abandoned_generation = result.generation
-        return abandoned_keys, abandoned_generation
+        return abandoned_keys
 
     async def prepare_media_artifacts_without_cache(
         self,
@@ -577,21 +577,26 @@ class MediaArtifactCacheMixin:
         return artifacts
 
     async def _own_feature_storage(self, artifact: MediaArtifact) -> MediaArtifact:
-        """Copy a retained CPU feature that views a larger storage, such as its batch.
+        """Move a retained CPU feature into a memory mapping of its own.
 
-        The cache charges a tensor its whole storage and frees it only when no
-        view is left, so a slice of a batch would cost and keep the whole batch.
+        The cache then charges exactly the feature, even one sliced from a batch,
+        and the memory returns to the OS once the entry is evicted and no request
+        uses the feature.
         """
         feature = artifact.feature
         if (
             not isinstance(feature, torch.Tensor)
             or feature.device.type != "cpu"
-            or feature.untyped_storage().nbytes() == feature.nbytes
+            or feature.nbytes == 0
             # The cache would refuse it, so the copy would only be thrown away.
             or feature.nbytes > self.mm_preprocess_cache.max_size_bytes
         ):
             return artifact
-        owned = await asyncio.wrap_future(self.io_executor.submit(feature.clone))
+        owned = await asyncio.wrap_future(
+            self.io_executor.submit(copy_to_private_mapping, feature)
+        )
+        if isinstance(artifact, msgspec.Struct):
+            return msgspec.structs.replace(artifact, feature=owned)
         return replace(artifact, feature=owned)
 
     async def _compute_cache_misses(
@@ -672,8 +677,8 @@ class MediaArtifactCacheMixin:
                     and previous.feature_hash != artifact.feature_hash
                 ):
                     raise RuntimeError(
-                        "Cached media artifact feature hash changed for identical "
-                        f"identity {missed.key}"
+                        "Cached media artifact feature hash changed for an "
+                        "identical identity"
                     )
                 self.validate_artifact(cache_value, entry)
                 owned_value = await self._own_feature_storage(cache_value)

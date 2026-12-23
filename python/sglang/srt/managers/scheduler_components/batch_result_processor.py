@@ -1810,9 +1810,7 @@ class SchedulerBatchResultProcessor:
         set for a row emit_decode_output already streamed: its completion time
         and customized info were taken there."""
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
-        known_mamba_boundary = None
         completed_mamba_boundary = None
-        lookahead = 0
         if batch.mamba_track_mask_cpu is not None:
             completed_mamba_boundary = bool(batch.mamba_track_mask_cpu[i])
             lookahead = req.decode_batch_idx - batch.mamba_decode_batch_idx_cpu[i]
@@ -1820,34 +1818,12 @@ class SchedulerBatchResultProcessor:
                 f"mamba result lookahead={lookahead} for req {req.rid}; "
                 "overlap advanced more than one decode batch"
             )
-            if lookahead == 0:
-                known_mamba_boundary = bool(batch.mamba_track_mask_cpu[i])
-            else:
-                known_mamba_boundary = bool(batch.mamba_track_mask_next_cpu[i])
-
-            if completed_mamba_boundary and not lazy:
-                kv_storage_of(
-                    batch.req_to_token_pool, batch.token_to_kv_pool_allocator
-                ).advance(
-                    req,
-                    tracking=TrackingAdvance(
-                        boundary=req.kv.kv_committed_len - lookahead,
-                        last_position=batch.mamba_track_buffer_indices[i],
-                        preserve_previous=True,
-                    ),
-                )
 
         # Called here (after update_finish_state) so req.finished() is valid
         # for mamba_lazy_post_decode_at_boundary inside.
-        should_update = completed_mamba_boundary if lazy else known_mamba_boundary
-        if should_update is None or should_update:
-            self._mamba_prefix_cache_update(
-                req,
-                batch,
-                result,
-                i,
-                known_boundary=not lazy and known_mamba_boundary is True,
-            )
+        # None is a verify, whose crossing is only known from its result.
+        if completed_mamba_boundary is None or completed_mamba_boundary:
+            self._mamba_prefix_cache_update(req, batch, result, i)
         elif (
             lazy
             and not req.finished()
@@ -1986,12 +1962,12 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
         i: int,
-        known_boundary: bool = False,
     ) -> None:
         """Update mamba track state at ping-pong boundaries.
 
-        Non-lazy: swap the ping-pong index so the next forward writes to
-        the alternate slot.
+        Non-lazy: publish the slot this batch's launch wrote and point the next
+        write at the other one, in one step. Both come from the launch snapshot:
+        whether another forward launched since says nothing about the write.
         Lazy: keep the same index (prealloc handles the swap) and run
         post-decode cleanup to free the temporary second slot.
         """
@@ -2003,15 +1979,9 @@ class SchedulerBatchResultProcessor:
             return
 
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
-        if known_boundary:
-            self._mamba_assert_committed_len_lookahead(req)
-            track_seqlen = req.kv.kv_committed_len
-            assert track_seqlen % mamba_track_grid(self.tree_cache.page_size) == 0
-            at_boundary = True
-        else:
-            at_boundary, track_seqlen = self._mamba_check_track_boundary(
-                req, batch, result, i
-            )
+        at_boundary, track_seqlen = self._mamba_check_track_boundary(
+            req, batch, result, i
+        )
 
         if lazy and not batch.spec_algorithm.is_none():
             # For spec, at_boundary means this step actually crossed an interval.
@@ -2022,31 +1992,26 @@ class SchedulerBatchResultProcessor:
             return
 
         track_idx = req.kv.mamba_next_track_idx
-        if not known_boundary and batch.mamba_track_buffer_indices is not None:
+        if batch.mamba_track_buffer_indices is not None:
             track_idx = batch.mamba_track_buffer_indices[i]
         storage = kv_storage_of(
             batch.req_to_token_pool, batch.token_to_kv_pool_allocator
         )
         if lazy:
-            if not known_boundary:
-                storage.advance(req, tracking=TrackingAdvance(boundary=track_seqlen))
+            storage.advance(req, tracking=TrackingAdvance(boundary=track_seqlen))
             self.mamba_lazy_post_decode_at_boundary(req, batch, track_idx)
         else:
-            if not known_boundary:
-                storage.advance(
-                    req,
-                    tracking=TrackingAdvance(
-                        boundary=track_seqlen,
-                        last_position=track_idx,
-                        preserve_previous=True,
-                    ),
-                )
+            if batch.spec_algorithm.is_none():
+                self._mamba_assert_committed_len_lookahead(req)
             storage.advance(
                 req,
                 tracking=TrackingAdvance(
+                    boundary=track_seqlen,
+                    last_position=track_idx,
+                    preserve_previous=True,
                     next_position=batch.req_to_token_pool.get_mamba_ping_pong_other_idx(
                         track_idx
-                    )
+                    ),
                 ),
             )
 
@@ -2206,7 +2171,6 @@ class NoDecodeTrackingResultProcessor(SchedulerBatchResultProcessor):
         batch: ScheduleBatch,
         result: GenerationBatchResult,
         i: int,
-        known_boundary: bool = False,
     ) -> None:
         pass
 

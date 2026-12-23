@@ -14,7 +14,7 @@ UPSTREAM = "48602b700b00aab999a28a1925c8012bec4c604a"
 BASE_DIGEST = "sha256:23692ebf12789ecc8e6378349fae61e87dbf23478900699e74b899ec4eb113cc"
 BASE = f"docker.io/lmsysorg/sglang@{BASE_DIGEST}"
 BASE_CONFIG = "sha256:5af2363e87d8bfb4974aa964d66f9dca42aeaea3dbf991fd8b8d06239b605b03"
-TAG = "sglang-v1.0.1-phala-r5"
+TAG = "sglang-v1.0.1-phala-r6"
 RECIPE = "docker/phala/v1.0.1"
 HELPER = f"{RECIPE}/dsv41-models"
 ACCEPTANCE = f"{RECIPE}/kimi/acceptance.json"
@@ -122,7 +122,7 @@ def sources(revision, tag):
     for change, path in zip(fields[::2], fields[1::2], strict=True):
         if (
             path in BUILD_FILES
-            or path.startswith(("test/", "docs/"))
+            or path.startswith(("test/", "docs/", "tools/sglang-simulator/"))
             or path == "README.md"
         ):
             continue
@@ -235,7 +235,7 @@ def check_acceptance(revision, manifest):
 
 
 def check_qualification(tag, record):
-    if tag == "sglang-v1.0.1-phala-r5":
+    if tag == "sglang-v1.0.1-phala-r6":
         approval = dict(record.get("canary_approval") or {})
         approved_on = approval.pop("approved_on", None)
         if (
@@ -244,14 +244,14 @@ def check_qualification(tag, record):
                 "tag": tag,
                 "operator": "user",
                 "gpu_qualification": "DeepSeek TP2 passed on a test CVM, Kimi pending",
-                "deepseek": "one replica at a time with rollback to r3",
+                "deepseek": "one replica at a time with rollback to r5",
                 "kimi": "not approved, no traffic before the GPU gate passes",
             }
             or not isinstance(approved_on, str)
             or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", approved_on)
             or "gpu" in record
         ):
-            raise ValueError("Invalid r5 canary approval")
+            raise ValueError("Invalid r6 canary approval")
         if record.get("pending_kimi_gate") != KIMI_GATE:
             raise ValueError("Missing Kimi GPU gate requirements")
         for suite in ("deepseek", "kimi"):

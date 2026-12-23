@@ -2373,6 +2373,25 @@ class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
     """Sent by each tokenizer worker on startup to register its IPC name with the router."""
 
     worker_ipc_name: str
+    pid: int
+
+
+class ClearPreprocessCacheReq(BaseReq, kw_only=True):
+    """Ask the router to clear every worker's multimodal preprocess cache."""
+
+    control_id: str
+
+
+class ClearPreprocessCacheBroadcastReq(BaseReq, kw_only=True):
+    """Sent by the router to every worker, which returns it once cleared."""
+
+    control_id: str
+
+
+class ClearPreprocessCacheReqOutput(BaseReq, kw_only=True):
+    control_id: str
+    success: bool
+    message: str = ""
 
 
 class PauseContinueBroadcastReq(BaseReq, kw_only=True):

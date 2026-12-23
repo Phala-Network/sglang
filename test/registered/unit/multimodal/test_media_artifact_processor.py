@@ -1,17 +1,23 @@
 import asyncio
 import base64
+import gc
 import io
+import mmap
 import threading
 import unittest
+import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from typing import Optional
+from unittest.mock import patch
 
+import numpy as np
 from PIL import Image
 
 from sglang.srt.multimodal.cache import (
     MissAbandoned,
     MultimodalPreprocessCache,
+    preprocess_cache,
     snapshot_media,
 )
 from sglang.srt.multimodal.media_artifacts import (
@@ -106,7 +112,8 @@ class _BatchedTensorProcessor(_Processor):
     def prepare_artifact_batch(self, entries):
         import torch
 
-        batch = torch.zeros(len(entries), self.image_numel)
+        batch = torch.arange(float(len(entries) * self.image_numel))
+        batch = batch.view(len(entries), self.image_numel)
         return [
             replace(artifact, feature=row)
             for artifact, row in zip(super().prepare_artifact_batch(entries), batch)
@@ -239,6 +246,46 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertLess(
             processor.mm_preprocess_cache.current_size_bytes, 3 * image_bytes
         )
+
+    def test_evicted_and_flushed_features_are_unmapped(self):
+        """Freed features used to stay in the heap, so a full cache kept growing
+        the process past its budget and a flush returned little of it. A request
+        that still uses an evicted feature must keep it."""
+        mappings = []
+
+        class RecordedMapping(mmap.mmap):
+            def __init__(self, *args, **kwargs):
+                mappings.append(weakref.ref(self))
+
+        processor = _BatchedTensorProcessor()
+        image_bytes = processor.image_numel * 4
+        cache = processor.mm_preprocess_cache = MultimodalPreprocessCache(
+            image_bytes * 3 // 2
+        )
+
+        def prepare(image):
+            (artifact,) = asyncio.run(processor.prepare_media_artifacts([image]))
+            return artifact.feature
+
+        def mapped():
+            gc.collect()
+            return [mapping() is not None for mapping in mappings]
+
+        try:
+            with patch.object(preprocess_cache.mmap, "mmap", RecordedMapping):
+                in_use = prepare(b"\x01first")
+                address = np.frombuffer(mappings[0](), dtype=np.uint8).ctypes.data
+                self.assertEqual(in_use.data_ptr(), address)
+                prepare(b"\x02second")
+                self.assertEqual((cache.evictions, len(cache)), (1, 1))
+                self.assertEqual(mapped(), [True, True])
+                self.assertEqual(in_use.sum().item(), sum(range(processor.image_numel)))
+                del in_use
+                self.assertEqual(mapped(), [False, True])
+                cache.clear()
+                self.assertEqual(mapped(), [False, False])
+        finally:
+            processor.close()
 
     def test_features_over_the_cache_budget_stay_in_their_batch(self):
         """A feature larger than the cache budget must not be copied out of its
@@ -505,6 +552,26 @@ class TestMediaArtifactProcessor(CustomTestCase):
             [snapshot_media(b"fine").content_digest],
         )
         self.assertEqual(len(processor.mm_preprocess_cache), 0)
+
+    def test_flush_during_a_snapshot_does_not_repopulate_the_cache(self):
+        """A flush that lands before the request has claimed its miss still keeps
+        that request's work out of the cache; a later request caches again."""
+        processor = _Processor()
+        self.addCleanup(processor.close)
+        snapshot_source = processor.snapshot_media_source
+
+        def flush_during_snapshot(source, modality):
+            processor.mm_preprocess_cache.clear()
+            return snapshot_source(source, modality)
+
+        processor.snapshot_media_source = flush_during_snapshot
+        (artifact,) = asyncio.run(processor.prepare_media_artifacts([b"image"]))
+        self.assertEqual(artifact.feature, b"image")
+        self.assertEqual(len(processor.mm_preprocess_cache), 0)
+
+        processor.snapshot_media_source = snapshot_source
+        asyncio.run(processor.prepare_media_artifacts([b"image"]))
+        self.assertEqual(len(processor.mm_preprocess_cache), 1)
 
     def test_waiter_shares_the_decode_failure_of_its_own_input(self):
         """A request waiting on a corrupt input gets the owner's decode error,
@@ -819,8 +886,9 @@ class TestMediaArtifactProcessor(CustomTestCase):
             )
 
         try:
+            # The whole message: it must not echo the server-computed digest.
             with self.assertRaisesRegex(
-                ValueError, "content hash mismatch for media_data\\[0\\]"
+                ValueError, r"^content hash mismatch for media_data\[0\]$"
             ):
                 asyncio.run(prepare())
         finally:

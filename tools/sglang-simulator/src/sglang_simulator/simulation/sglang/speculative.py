@@ -39,7 +39,7 @@ def reserve_correct_drafts(batch, distribution, upstream_counts, attn_tp_group):
     from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
     from sglang.srt.mem_cache.capacity import tokens_fit
     from sglang.srt.mem_cache.common import evict_from_tree_cache
-    from sglang.srt.runtime_context import mamba_track_grid
+    from sglang.srt.runtime_context import get_schedule, mamba_track_grid
 
     allocator = batch.token_to_kv_pool_allocator
     page = allocator.page_size
@@ -66,9 +66,8 @@ def reserve_correct_drafts(batch, distribution, upstream_counts, attn_tp_group):
         if grid:
             # Let native decode place each recurrent-state checkpoint.
             offset = length % grid
-            overlap = batch.mamba_track_mask_next_cpu is not None
-            # Overlap precomputes the next row's mask and assumes one KV slot
-            # of lookahead while retiring the previous checkpoint.
+            overlap = get_schedule().launches_before_result
+            # Leave the in-flight decode token to the native scheduler.
             room_to_boundary = grid - offset - 1 - int(overlap)
             limit = min(limit, room_to_boundary) if offset > int(overlap) else 0
         if req.grammar is not None or req.return_logprob or req.beam_group is not None:

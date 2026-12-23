@@ -114,6 +114,19 @@ done
 unit=test/registered/unit
 engram_test=test/registered/kernels/ops/embeddings/test_engram_gather.py
 ds_tests=(
+    managers/test_preprocess_cache_broadcast.py
+    managers/test_mm_shm_error_consensus.py::TestShmPointerFailureCleanup
+    managers/test_mm_shm_dispatch_cleanup.py
+    multimodal/test_deepseek_v41_processor.py
+    multimodal/test_preprocess_cache.py
+    multimodal/test_media_artifact_processor.py::TestMediaArtifactProcessor::test_flush_during_a_snapshot_does_not_repopulate_the_cache
+    multimodal/test_media_artifact_processor.py::TestMediaArtifactProcessor::test_evicted_and_flushed_features_are_unmapped
+    multimodal/test_feature_identity.py::TestFeatureIdentity::test_leaf_hashes_use_a_bounded_thread_count
+    multimodal/test_feature_identity.py::TestFeatureIdentity::test_large_leaves_keep_the_single_threaded_digest
+    function_call/test_glm_streaming_undefined_tools.py
+    function_call/test_deepseekv32_detector.py
+    mem_cache/test_hybrid_cache_checkpoints_level.py
+    mem_cache/test_mem_pool_host.py::TestHostPoolGroup::test_alloc_reclaims_shortfall_instead_of_full_need_size
     models/test_dsv41_non_bos_expert_guard.py
     managers/test_stop_str_speculative.py
     managers/test_finish_length_speculative.py
@@ -219,6 +232,9 @@ ds_tests=(
     utils/test_common.py::TestIntsByKernel
 )
 kimi_tests=(
+    function_call/test_kimik3_structural_tag.py
+    entrypoints/openai/test_serving_chat.py::KimiK3ThinkingTestCase::test_kimi_k3_named_tool_choice_prompt_narrowing
+    entrypoints/openai/test_serving_chat.py::KimiK3ThinkingTestCase::test_named_tool_choice_keeps_message_tools_with_thinking_on_and_off
     entrypoints/openai/test_serving_chat.py::KimiK3ThinkingTestCase::test_media_errors_are_private_before_first_chunk
     entrypoints/openai/test_serving_chat.py::KimiK3ThinkingTestCase::test_reasoning_budget_errors
     multimodal/test_kimi_image_identity.py::TestKimiImageIdentity::test_image_failure_hides_signed_url_and_cause

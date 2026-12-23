@@ -1237,10 +1237,10 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             ),
             patch.object(torch.Tensor, "pin_memory", lambda self: self),
         ):
-            # Test both hit (63->64) and next-step overlap boundary (62->63).
-            for start_len, expected_mask, expected_next in (
-                (63, [False, True], [False, False]),
-                (62, [False, False], [False, True]),
+            # Test both hit (63->64) and the step before it (62->63).
+            for start_len, expected_mask in (
+                (63, [False, True]),
+                (62, [False, False]),
             ):
                 dec_sb.seq_lens = torch.tensor(
                     [start_len, start_len], dtype=torch.int64
@@ -1253,7 +1253,6 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                 )
                 dec_sb.prepare_for_decode()
                 self.assertEqual(dec_sb.mamba_track_mask_cpu, expected_mask)
-                self.assertEqual(dec_sb.mamba_track_mask_next_cpu, expected_next)
 
 
 if __name__ == "__main__":

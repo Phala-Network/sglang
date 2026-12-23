@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import ctypes
+import mmap
 import sys
 import threading
 from collections import OrderedDict
@@ -126,6 +128,29 @@ def estimate_cache_size_bytes(value: Any) -> Optional[int]:
     return visit(value)
 
 
+def _trim_host_heap() -> None:
+    """Return the heap pages that preprocessing has freed to the OS (glibc only)."""
+    if sys.platform != "linux":
+        return
+    try:
+        malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):
+        return
+    malloc_trim(ctypes.c_size_t(0))
+
+
+def copy_to_private_mapping(tensor: torch.Tensor) -> torch.Tensor:
+    """Copy a non-empty CPU tensor into an anonymous mapping of its own.
+
+    The last reference to the copy unmaps it, which returns its pages to the OS.
+    Freed heap blocks of this size can stay in the allocator indefinitely.
+    """
+    mapping = mmap.mmap(-1, tensor.nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    # The tensor's storage holds the only reference to the mapping.
+    copy = torch.frombuffer(mapping, dtype=tensor.dtype).view(tensor.shape)
+    return copy.copy_(tensor)
+
+
 class MultimodalPreprocessCache(Generic[K, V]):
     """Thread-safe CPU LRU with per-key async single-flight.
 
@@ -157,6 +182,12 @@ class MultimodalPreprocessCache(Generic[K, V]):
     def enabled(self) -> bool:
         """Whether values can be retained; zero bytes is the cache kill switch."""
         return self.max_size_bytes > 0
+
+    @property
+    def generation(self) -> int:
+        """Advanced by every ``clear()``; claims made under an older one stay private."""
+        with self._lock:
+            return self._generation
 
     def __len__(self) -> int:
         with self._lock:
@@ -259,6 +290,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
             # Let active requests finish, but prevent work started before this
             # flush from repopulating the cache afterwards.
             self._generation += 1
+        _trim_host_heap()
 
     async def get_or_compute(
         self,
@@ -349,7 +381,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
         keys: list[K],
         *,
         predicate: Optional[Callable[[K, V], bool]] = None,
-        abandoned_generation: Optional[int] = None,
+        claim_generation: Optional[int] = None,
         join: bool = True,
     ) -> list[CacheLookup[V] | CacheMiss[K, V]]:
         """Return hits and single-flight miss handles in input-key order.
@@ -358,24 +390,20 @@ class MultimodalPreprocessCache(Generic[K, V]):
         keys or concurrent callers receive handles with ``should_compute=False``
         and should call ``wait_for_miss`` instead of recomputing the value.
 
-        A caller claiming keys again after their owner abandoned them passes the
-        generation of those claims as ``abandoned_generation``. Once ``clear()``
-        has moved past it, every key is returned as a private miss of that
-        generation, so the result is not cached. With ``join=False``, a key
-        that another caller is computing is returned as a private miss instead
-        of a handle to wait on.
+        A caller passes the generation its work started under as
+        ``claim_generation``. Once ``clear()`` has moved past it, every key is
+        returned as a private miss of that generation, so the result is not
+        cached. With ``join=False``, a key that another caller is computing is
+        returned as a private miss instead of a handle to wait on.
         """
         results: list[CacheLookup[V] | CacheMiss[K, V]] = []
         with self._lock:
-            if (
-                abandoned_generation is not None
-                and abandoned_generation != self._generation
-            ):
+            if claim_generation is not None and claim_generation != self._generation:
                 return [
                     CacheMiss(
                         key,
                         concurrent.futures.Future(),
-                        abandoned_generation,
+                        claim_generation,
                         should_compute=True,
                     )
                     for key in keys

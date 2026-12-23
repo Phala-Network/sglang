@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceS
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
     prepare_mamba_track_for_verify,
@@ -328,11 +329,13 @@ class _SpecRequest:
     spec verifies, and a stop inside the last accepted run. ``written`` models the
     device: how many tokens the state in each tracking slot has consumed."""
 
+    page_size = SPEC_PAGE
+
     def __init__(self, level, strategy, overlap, prompt_len):
         self.lazy = strategy == "extra_buffer_lazy"
         self.overlap = overlap
         cfg = CacheConfig(
-            page_size=SPEC_PAGE,
+            page_size=self.page_size,
             components=(ComponentType.FULL, ComponentType.MAMBA),
             enable_mamba_extra_buffer=True,
             enable_mamba_extra_buffer_lazy=self.lazy,
@@ -590,6 +593,118 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
         # leaves a 15-token key: the finish keeps the prompt's state at 8.
         states = _spec_request_states(2, "extra_buffer", True, 11, (2, 4), 0)
         self.assertEqual(states, [(8, 8)])
+
+
+STOP_TOKEN = 7
+
+
+class _DecodeRequest(_SpecRequest):
+    """The same request on ordinary decode, through the real decode preparation
+    and result processing in the scheduler's order: launch, then settle the
+    previous step."""
+
+    page_size = 1  # The fixture's allocator serves decode one token at a time.
+
+    def launch(self, batch):
+        batch.prepare_for_decode()
+        if batch.mamba_track_mask[0]:
+            slot = int(batch.mamba_track_indices[0])
+            self.written[slot] = int(batch.seq_lens[0])
+        return batch.copy(), int(batch.seq_lens[0])
+
+    def settle(self, step, stop_depth):
+        if step is None:
+            return
+        batch, depth = step
+        result = GenerationBatchResult(
+            logits_output=SimpleNamespace(
+                hidden_states=None, customized_info=None, sampling_mask_output=None
+            ),
+            next_token_ids=[STOP_TOKEN if depth == stop_depth else 1000 + depth],
+            speculative_num_draft_tokens=0,
+        )
+        self.processor.process_batch_result_decode(batch, result)
+
+    def run(self, stop_depth, prefills_before):
+        """Decode until the token sampled at ``stop_depth`` stops the request.
+        Another request's prefill takes the step before each depth in
+        ``prefills_before``, so the decode result ahead of it settles with no
+        later decode of this request in flight."""
+        req = self.req
+        req.vocab_size = 1 << 20
+        req.sampling_params.stop_token_ids = {STOP_TOKEN}
+        reporter = self.processor.metrics_reporter
+        reporter.num_generated_tokens = reporter.forward_ct_decode = 0
+        self.prefill()
+        batch = ScheduleBatch(
+            reqs=[req],
+            req_to_token_pool=self.pool,
+            token_to_kv_pool_allocator=self.allocator,
+            tree_cache=self.cache,
+            model_config=SimpleNamespace(is_encoder_decoder=False),
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            device="cpu",
+        )
+        batch.req_pool_indices = torch.tensor([req.kv.req_pool_idx])
+        batch.req_pool_indices_cpu = batch.req_pool_indices
+        batch.seq_lens = torch.tensor([len(self.prompt)])
+        batch.seq_lens_cpu = batch.seq_lens.clone()
+        batch.orig_seq_lens = batch.seq_lens.to(torch.int32)
+        last = None
+        while not req.finished():
+            if int(batch.seq_lens_cpu[0]) + 1 in prefills_before:
+                self.settle(last, stop_depth)
+                last = None
+                if req.finished():
+                    break
+            step = self.launch(batch)
+            if self.overlap:
+                self.settle(last, stop_depth)
+                last = step
+            else:
+                self.settle(step, stop_depth)
+
+
+class TestDecodeRequestEndState(CustomTestCase):
+    """A stop on the last token before a boundary finishes the request while the
+    forward that writes that boundary's state is in flight. The state the finish
+    donates must sit in the other slot, however the launches and results around
+    the previous boundary interleaved."""
+
+    def _states(self, prompt_len, stop_depth, prefills_before=(), overlap=True):
+        req = _DecodeRequest(2, "extra_buffer", overlap, prompt_len)
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer",
+                mamba_track_interval=SPEC_GRID,
+                _mamba_cache_chunk_size=SPEC_PAGE,
+                disable_overlap_schedule=not overlap,
+                hybrid_cache_checkpoints_level=2,
+            ),
+            patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor),
+        ):
+            req.run(stop_depth, prefills_before)
+        return req.tree_states()
+
+    def test_first_decode_on_a_boundary(self):
+        for overlap in (True, False):
+            with self.subTest(overlap=overlap):
+                self.assertEqual(self._states(15, 23, overlap=overlap), [(16, 16)])
+
+    def test_a_prefill_next_to_a_boundary(self):
+        # Before the boundary's launch, after it, on both sides, and at a later one.
+        for prefills_before, stop_depth, kept in (
+            ((), 23, 16),
+            ((16,), 23, 16),
+            ((17,), 23, 16),
+            ((16, 17), 23, 16),
+            ((24,), 31, 24),
+            ((25,), 31, 24),
+        ):
+            with self.subTest(prefills_before=prefills_before):
+                self.assertEqual(
+                    self._states(12, stop_depth, prefills_before), [(kept, kept)]
+                )
 
 
 if __name__ == "__main__":

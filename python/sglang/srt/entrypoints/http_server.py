@@ -331,6 +331,9 @@ async def init_multi_tokenizer() -> ServerArgs:
             scheduler_info=scheduler_info,
         )
     )
+    # The router waits for every worker to confirm a cache flush, including one
+    # that has not served a request yet.
+    tokenizer_manager.auto_create_handle_loop()
 
     return server_args
 

@@ -12,24 +12,28 @@ import tempfile
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import zmq
 import zmq.asyncio
 
+from sglang.srt.managers import multi_tokenizer_mixin
 from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
     ClearPreprocessCacheBroadcastReq,
     ClearPreprocessCacheReqOutput,
     FlushCacheReqOutput,
+    sock_send,
 )
-from sglang.srt.managers.multi_tokenizer_mixin import (
-    MultiTokenizerRouter,
-    SocketMapping,
+from sglang.srt.managers.multi_tokenizer_mixin import MultiTokenizerRouter
+from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+from sglang.srt.managers.tokenizer_manager import (
+    TokenizerManager,
+    stamp_http_worker_ipc,
 )
-from sglang.srt.managers.preprocess_cache_broadcast import PreprocessCacheBroadcaster
-from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.multimodal.cache.preprocess_cache import MultimodalPreprocessCache
 from sglang.srt.utils import TypeBasedDispatcher
+from sglang.srt.utils.network import get_zmq_socket
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
@@ -37,81 +41,106 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 NUM_WORKERS = 4
 
 
-class _Cluster:
-    """The real router loop and worker receive loops, over ZMQ sockets."""
+class _Worker(TokenizerControlMixin):
+    """The control plane of one tokenizer worker, with a fake scheduler flush."""
 
-    def __init__(self, directory, *, ack_timeout_s=5.0):
-        self.context = zmq.asyncio.Context()
-        self.tasks = []
-        self.sockets = []
-        router_ipc = f"ipc://{directory}/router"
-        self.router = object.__new__(MultiTokenizerRouter)
-        self.router.receive_from_worker = self._socket(zmq.PULL, router_ipc, bind=True)
-        self.router.all_worker_ipcs = set()
-        self.router.socket_mapping = SocketMapping()
-        self.router.preprocess_cache_broadcaster = PreprocessCacheBroadcaster(
-            send=self.router.socket_mapping.send_output,
-            expected_workers=NUM_WORKERS,
-            ack_timeout_s=ack_timeout_s,
-        )
-        self._run(self.router.router_worker_obj())
-        self.workers = [
-            self._worker(f"ipc://{directory}/worker{index}", router_ipc)
-            for index in range(NUM_WORKERS)
-        ]
+    handle_loop = TokenizerManager.handle_loop
+    maybe_init_router_registration = TokenizerManager.maybe_init_router_registration
 
-    def _socket(self, kind, endpoint, *, bind):
-        socket = self.context.socket(kind)
-        socket.bind(endpoint) if bind else socket.connect(endpoint)
-        self.sockets.append(socket)
-        return socket
-
-    def _run(self, coroutine):
-        self.tasks.append(asyncio.create_task(coroutine))
-
-    def _worker(self, ipc_name, router_ipc):
-        worker = object.__new__(TokenizerManager)
-        worker.tokenizer_ipc_name = ipc_name
-        worker.recv_from_detokenizer = self._socket(zmq.PULL, ipc_name, bind=True)
-        worker.send_to_scheduler = self._socket(zmq.PUSH, router_ipc, bind=False)
-        worker.pushed_to_ranks = None
-        worker.soft_watchdog = SimpleNamespace(disable=nullcontext, feed=lambda: None)
-        worker.auto_create_handle_loop = lambda: None
+    def __init__(self, *, context, ipc_name, router_ipc):
+        self.tokenizer_ipc_name = ipc_name
+        self.recv_from_detokenizer = get_zmq_socket(context, zmq.PULL, ipc_name, True)
+        self.send_to_scheduler = get_zmq_socket(context, zmq.PUSH, router_ipc, False)
+        self.soft_watchdog = SimpleNamespace(disable=nullcontext, feed=lambda: None)
         cache = MultimodalPreprocessCache(1 << 20)
         cache.put("image", b"features", 8)
-        worker.mm_processor = SimpleNamespace(
+        self.mm_processor = SimpleNamespace(
             mm_preprocess_cache=cache, clear_preprocess_cache=cache.clear
         )
-        worker.scheduler_flushes = 0
-
-        async def flush_scheduler(_req):
-            worker.scheduler_flushes += 1
-            return [FlushCacheReqOutput(success=True)]
-
-        worker.flush_cache_communicator = flush_scheduler
-        worker.clear_preprocess_cache_communicator = FanOutCommunicator(
-            worker._dispatch_to_scheduler, 1
+        self.clear_preprocess_cache_communicator = FanOutCommunicator(
+            self._dispatch_to_scheduler, 1
         )
-        worker._result_dispatcher = TypeBasedDispatcher(
+        self._result_dispatcher = TypeBasedDispatcher(
             [
                 (
                     ClearPreprocessCacheBroadcastReq,
-                    worker._handle_clear_preprocess_cache,
+                    self._handle_clear_preprocess_cache,
                 ),
                 (
                     ClearPreprocessCacheReqOutput,
-                    worker.clear_preprocess_cache_communicator.handle_recv,
+                    self.clear_preprocess_cache_communicator.handle_recv,
                 ),
             ]
         )
-        return worker
+
+    def auto_create_handle_loop(self):
+        pass
+
+    def _dispatch_to_scheduler(self, obj):
+        stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
+        return sock_send(self.send_to_scheduler, obj)
+
+    async def flush_cache_communicator(self, _req):
+        return [FlushCacheReqOutput(success=True)]
+
+    def close(self):
+        self.recv_from_detokenizer.close(linger=0)
+        self.send_to_scheduler.close(linger=0)
+
+
+def _start_router(directory):
+    port_args = SimpleNamespace(
+        tokenizer_ipc_name=f"ipc://{directory}/from-detokenizer",
+        scheduler_input_ipc_name=f"ipc://{directory}/to-scheduler",
+        tokenizer_worker_ipc_name=f"ipc://{directory}/router",
+        instance_id="test",
+    )
+    with patch.multiple(
+        multi_tokenizer_mixin,
+        get_observability=lambda: SimpleNamespace(enable_trace=False),
+        get_parallel=MagicMock(),
+        get_serving=lambda: SimpleNamespace(tokenizer_worker_num=NUM_WORKERS),
+        zmq_reader_owner=lambda caller: False,
+        start_disagg_service=lambda: None,
+        PushedToRanks=MagicMock(),
+        UnsentToRanks=MagicMock(),
+    ):
+        return MultiTokenizerRouter(MagicMock(), port_args)
+
+
+async def _cancel_loop_tasks():
+    tasks = asyncio.all_tasks() - {asyncio.current_task()}
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class _Cluster:
+    """The real router and worker receive loops, over ZMQ sockets."""
+
+    def __init__(self, directory, *, ack_timeout_s=5.0):
+        self.tasks = []
+        self.router = _start_router(directory)
+        self.router.preprocess_cache_broadcaster._ack_timeout_s = ack_timeout_s
+        context = zmq.asyncio.Context()
+        self.workers = [
+            _Worker(
+                context=context,
+                ipc_name=f"ipc://{directory}/worker{index}",
+                router_ipc=f"ipc://{directory}/router",
+            )
+            for index in range(NUM_WORKERS)
+        ]
+
+    def _run(self, coroutine):
+        self.tasks.append(asyncio.create_task(coroutine))
 
     async def start(self, *, silent=()):
         for index, worker in enumerate(self.workers):
             worker.maybe_init_router_registration()
             if index not in silent:
                 self._run(worker.handle_loop())
-        while len(self.router.all_worker_ipcs) < NUM_WORKERS:
+        while len(self.router.preprocess_cache_broadcaster._workers) < NUM_WORKERS:
             await asyncio.sleep(0.01)
 
     def cached(self):
@@ -121,9 +150,19 @@ class _Cluster:
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
-        for socket in self.sockets:
+        for worker in self.workers:
+            worker.close()
+        router = self.router
+        asyncio.run_coroutine_threadsafe(_cancel_loop_tasks(), router._loop).result(5)
+        router._loop.call_soon_threadsafe(router._loop.stop)
+        router._thread.join(timeout=5)
+        router.socket_mapping.clear_all_sockets()
+        for socket in (
+            router.recv_from_detokenizer,
+            router.send_to_scheduler,
+            router.receive_from_worker,
+        ):
             socket.close(linger=0)
-        self.router.socket_mapping.clear_all_sockets()
 
 
 def _with_cluster(test, **kwargs):

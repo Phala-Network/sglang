@@ -246,15 +246,9 @@ class TokenizerControlMixin:
             setattr(self, f"{name}_communicator", comm)
             dispatch_pairs.append((resp_type, comm.handle_recv))
             self._control_communicator_by_type[resp_type] = comm
-        # The router answers once for all tokenizer workers.
-        self.clear_preprocess_cache_communicator = FanOutCommunicator(
-            self._dispatch_to_scheduler, 1
-        )
+        self._preprocess_cache_clears: Dict[str, asyncio.Future] = {}
         dispatch_pairs.append(
-            (
-                ClearPreprocessCacheReqOutput,
-                self.clear_preprocess_cache_communicator.handle_recv,
-            )
+            (ClearPreprocessCacheReqOutput, self._handle_preprocess_cache_cleared)
         )
         dispatch_pairs.append(
             (ElasticControlOutput, self._handle_elastic_control_reply)
@@ -416,10 +410,29 @@ class TokenizerControlMixin:
         if self.tokenizer_ipc_name is None:
             self.mm_processor.clear_preprocess_cache()
             return result
-        cleared = (
-            await self.clear_preprocess_cache_communicator(ClearPreprocessCacheReq())
-        )[0]
+        cleared = await self._clear_every_preprocess_cache()
         return FlushCacheReqOutput(success=cleared.success, message=cleared.message)
+
+    async def _clear_every_preprocess_cache(
+        self: TokenizerManager,
+    ) -> ClearPreprocessCacheReqOutput:
+        """Clear the cache of every tokenizer worker; the router answers for all."""
+        control_id = uuid.uuid4().hex
+        reply = asyncio.get_running_loop().create_future()
+        self._preprocess_cache_clears[control_id] = reply
+        try:
+            self._dispatch_to_scheduler(ClearPreprocessCacheReq(control_id=control_id))
+            return await reply
+        finally:
+            del self._preprocess_cache_clears[control_id]
+
+    def _handle_preprocess_cache_cleared(
+        self: TokenizerManager, obj: ClearPreprocessCacheReqOutput
+    ) -> None:
+        # None when the flush that asked was cancelled.
+        reply = self._preprocess_cache_clears.get(obj.control_id)
+        if reply is not None and not reply.done():
+            reply.set_result(obj)
 
     def _handle_clear_preprocess_cache(
         self: TokenizerManager, obj: ClearPreprocessCacheBroadcastReq

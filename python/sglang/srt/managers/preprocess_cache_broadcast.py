@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -62,22 +61,22 @@ class PreprocessCacheBroadcaster:
         if len(workers) < self._expected_workers:
             self._reply(
                 req.http_worker_ipc,
+                req.control_id,
                 f"only {len(workers)} of {self._expected_workers} tokenizer "
                 "workers are running",
             )
             return
-        control_id = uuid.uuid4().hex
-        self._pending[control_id] = _PendingClear(
+        self._pending[req.control_id] = _PendingClear(
             requester=req.http_worker_ipc,
             waiting=set(workers),
             num_workers=len(workers),
             timer=asyncio.get_running_loop().call_later(
-                self._ack_timeout_s, self._expire, control_id
+                self._ack_timeout_s, self._expire, req.control_id
             ),
         )
         for ipc_name in workers:
             self._send(
-                ipc_name, ClearPreprocessCacheBroadcastReq(control_id=control_id)
+                ipc_name, ClearPreprocessCacheBroadcastReq(control_id=req.control_id)
             )
 
     def acknowledge(self, ack: ClearPreprocessCacheBroadcastReq) -> None:
@@ -88,17 +87,18 @@ class PreprocessCacheBroadcaster:
         if not pending.waiting:
             pending.timer.cancel()
             del self._pending[ack.control_id]
-            self._reply(pending.requester)
+            self._reply(pending.requester, ack.control_id)
 
     def _expire(self, control_id: str) -> None:
         pending = self._pending.pop(control_id)
         self._reply(
             pending.requester,
+            control_id,
             f"{len(pending.waiting)} of {pending.num_workers} tokenizer workers "
             f"did not confirm within {self._ack_timeout_s:g} s",
         )
 
-    def _reply(self, requester: str, error: str | None = None) -> None:
+    def _reply(self, requester: str, control_id: str, error: str | None = None) -> None:
         message = ""
         if error is not None:
             message = (
@@ -107,7 +107,9 @@ class PreprocessCacheBroadcaster:
             logger.warning(message.rstrip())
         self._send(
             requester,
-            ClearPreprocessCacheReqOutput(success=error is None, message=message),
+            ClearPreprocessCacheReqOutput(
+                control_id=control_id, success=error is None, message=message
+            ),
         )
 
 

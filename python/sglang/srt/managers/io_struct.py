@@ -2379,6 +2379,8 @@ class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
 class ClearPreprocessCacheReq(BaseReq, kw_only=True):
     """Ask the router to clear every worker's multimodal preprocess cache."""
 
+    control_id: str
+
 
 class ClearPreprocessCacheBroadcastReq(BaseReq, kw_only=True):
     """Sent by the router to every worker, which returns it once cleared."""
@@ -2387,6 +2389,7 @@ class ClearPreprocessCacheBroadcastReq(BaseReq, kw_only=True):
 
 
 class ClearPreprocessCacheReqOutput(BaseReq, kw_only=True):
+    control_id: str
     success: bool
     message: str = ""
 

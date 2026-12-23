@@ -18,7 +18,6 @@ import zmq
 import zmq.asyncio
 
 from sglang.srt.managers import multi_tokenizer_mixin
-from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
     ClearPreprocessCacheBroadcastReq,
     ClearPreprocessCacheReqOutput,
@@ -57,19 +56,14 @@ class _Worker(TokenizerControlMixin):
         self.mm_processor = SimpleNamespace(
             mm_preprocess_cache=cache, clear_preprocess_cache=cache.clear
         )
-        self.clear_preprocess_cache_communicator = FanOutCommunicator(
-            self._dispatch_to_scheduler, 1
-        )
+        self._preprocess_cache_clears = {}
         self._result_dispatcher = TypeBasedDispatcher(
             [
                 (
                     ClearPreprocessCacheBroadcastReq,
                     self._handle_clear_preprocess_cache,
                 ),
-                (
-                    ClearPreprocessCacheReqOutput,
-                    self.clear_preprocess_cache_communicator.handle_recv,
-                ),
+                (ClearPreprocessCacheReqOutput, self._handle_preprocess_cache_cleared),
             ]
         )
 
@@ -232,6 +226,37 @@ class TestPreprocessCacheBroadcast(CustomTestCase):
             self.assertEqual(cluster.cached(), [0] * NUM_WORKERS)
 
         _with_cluster(test, ack_timeout_s=0.5)
+
+    def test_reply_to_a_cancelled_flush_does_not_confirm_the_next_one(self):
+        """The late success of a cancelled flush ended the next flush early."""
+
+        async def test(cluster):
+            await cluster.start(silent=(1,))
+            requester, silent = cluster.workers[0], cluster.workers[1]
+            broadcaster = cluster.router.preprocess_cache_broadcaster
+            cancelled = asyncio.create_task(requester.flush_cache())
+            while not broadcaster._pending:
+                await asyncio.sleep(0.01)
+            (first,) = broadcaster._pending
+            cancelled.cancel()
+            await asyncio.gather(cancelled, return_exceptions=True)
+
+            following = asyncio.create_task(requester.flush_cache())
+            while len(broadcaster._pending) < 2:
+                await asyncio.sleep(0.01)
+            silent._dispatch_to_scheduler(
+                ClearPreprocessCacheBroadcastReq(control_id=first)
+            )
+            while first in broadcaster._pending:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+            self.assertFalse(following.done())
+
+            cluster._run(silent.handle_loop())
+            self.assertTrue((await following).success)
+            self.assertEqual(cluster.cached(), [0] * NUM_WORKERS)
+
+        _with_cluster(test)
 
     def test_dead_worker_fails_the_flush_until_it_is_replaced(self):
         async def test(cluster):

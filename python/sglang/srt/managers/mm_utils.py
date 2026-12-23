@@ -1355,6 +1355,18 @@ def get_new_expanded_mm_items(original_mm_items):
     return expanded_mm_items
 
 
+def _write_shm(*, fd: int, data: memoryview) -> None:
+    """Fill a tmpfs file with one kernel copy on the calling thread.
+
+    A full /dev/shm raises ENOSPC here; touching unreserved pages through a
+    mapping would kill the process with SIGBUS instead.
+    """
+    offset = 0
+    # Linux caps one write just below 2 GiB.
+    while offset < len(data):
+        offset += os.pwrite(fd, data[offset:], offset)
+
+
 class ShmPointerMMData:
     """
     Wraps a tensor to be sent via a shared memory handle.
@@ -1405,18 +1417,16 @@ class ShmPointerMMData:
             resource_tracker.register(name, "shared_memory")
             registered = True
             os.ftruncate(fd, nbytes)
+            data = tensor.view(torch.uint8).reshape(-1)
             if sys.platform == "linux":
-                # SharedMemory only ftruncates the segment, so tmpfs pages are
-                # allocated lazily at write time; if /dev/shm fills up mid-copy
-                # the process is killed with SIGBUS. Reserving the pages up
-                # front turns exhaustion into a catchable OSError (ENOSPC).
-                os.posix_fallocate(fd, 0, nbytes)
-            mapping = mmap.mmap(fd, nbytes)
-            dst = torch.frombuffer(mapping, dtype=torch.uint8)
-            dst.copy_(tensor.view(torch.uint8).reshape(-1))
-            dst = None
-            mapping.close()
-            mapping = None
+                _write_shm(fd=fd, data=memoryview(data.numpy()))
+            else:
+                mapping = mmap.mmap(fd, nbytes)
+                dst = torch.frombuffer(mapping, dtype=torch.uint8)
+                dst.copy_(data)
+                dst = None
+                mapping.close()
+                mapping = None
             os.close(fd)
             fd = -1
         except BaseException:

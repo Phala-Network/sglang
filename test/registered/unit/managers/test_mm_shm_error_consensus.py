@@ -1,6 +1,8 @@
 import copy
+import errno
 import gc
 import glob
+import os
 import pickle
 import sys
 import unittest
@@ -372,6 +374,30 @@ class TestShmPointerFailureCleanup(CustomTestCase):
         self.assertEqual(handle._fd, -1)
         with self.assertRaises(FileNotFoundError):
             shared_memory.SharedMemory(name=name)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux tmpfs writes")
+    def test_partial_writes_continue_and_a_full_tmpfs_leaves_no_segment(self):
+        tensor = torch.arange(4096, dtype=torch.int32)
+        pwrite, names = os.pwrite, []
+
+        def short_write(fd, data, offset):
+            return pwrite(fd, data[:5000], offset)
+
+        def full_after_first_write(fd, data, offset):
+            names.append(os.path.basename(os.readlink(f"/proc/self/fd/{fd}")))
+            if offset:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return short_write(fd, data, offset)
+
+        with patch("sglang.srt.managers.mm_utils.os.pwrite", short_write):
+            pointer = pickle.loads(pickle.dumps(ShmPointerMMData(tensor)))
+        self.assertTrue(torch.equal(pointer.materialize(), tensor))
+
+        with patch("sglang.srt.managers.mm_utils.os.pwrite", full_after_first_write):
+            sent = _wrap_shm_or_inline(tensor)
+        self.assertTrue(torch.equal(sent, tensor))
+        self.assertEqual(len(names), 2)
+        self.assertFalse(os.path.exists(f"/dev/shm/{names[0]}"))
 
 
 class TestModelSpecificDataShmWrap(CustomTestCase):

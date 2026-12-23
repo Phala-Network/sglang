@@ -630,7 +630,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     mamba_track_seqlens_cpu: Optional[List[int]] = None
     mamba_prefill_track_mask_cpu: Optional[List[bool]] = None
     mamba_track_mask_cpu: Optional[List[bool]] = None  # shape: [b]
-    mamba_track_mask_next_cpu: Optional[List[bool]] = None  # shape: [b]
     mamba_decode_batch_idx_cpu: Optional[List[int]] = None  # shape: [b]
     # Lazy + spec: this iteration's per-req scatter positions, -1 for none
     # (see mamba_lazy_spec_prepare).
@@ -1743,7 +1742,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             from sglang.srt.speculative.spec_utils import spec_prepare_for_decode
 
             self.mamba_track_mask_cpu = None
-            self.mamba_track_mask_next_cpu = None
             self.mamba_decode_batch_idx_cpu = None
             spec_prepare_for_decode(self)
             return
@@ -1785,8 +1783,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         if get_exec().mamba.enable_mamba_decode_tracking:
             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
-            track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
-            track_mask_cpu = track_remainders_cpu == 0
+            track_mask_cpu = self.seq_lens_cpu % mamba_track_interval == 0
             if self.has_bidir_reqs and track_mask_cpu.any():
                 for i, req in enumerate(self.reqs):
                     if req.bidir_prefix_len >= 0:
@@ -1805,15 +1802,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 set_mamba_track_indices_from_reqs(self)
 
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
-            if get_schedule().launches_before_result:
-                track_mask_next = track_remainders_cpu == mamba_track_interval - 1
-                if self.has_bidir_reqs and track_mask_next.any():
-                    for i, req in enumerate(self.reqs):
-                        if req.bidir_prefix_len >= 0:
-                            track_mask_next[i] = False
-                self.mamba_track_mask_next_cpu = track_mask_next.tolist()
-            else:
-                self.mamba_track_mask_next_cpu = None
             # ScheduleBatch.copy() snapshots the list of requests, but the Req
             # objects remain shared. The next overlapped decode can therefore
             # advance their counters before this batch's result is processed.
@@ -1831,7 +1819,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_seqlens = None
             self.mamba_track_buffer_indices = None
             self.mamba_track_mask_cpu = None
-            self.mamba_track_mask_next_cpu = None
             self.mamba_decode_batch_idx_cpu = None
 
     def filter_batch(
@@ -1900,7 +1887,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
         self.mamba_track_mask_cpu = None
-        self.mamba_track_mask_next_cpu = None
         self.mamba_decode_batch_idx_cpu = None
         self.mamba_lazy_spec_track_positions_cpu = None
         self.mamba_cow_src_indices = None
@@ -1966,7 +1952,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
         self.mamba_track_mask_cpu = None
-        self.mamba_track_mask_next_cpu = None
         self.mamba_decode_batch_idx_cpu = None
         self.mamba_lazy_spec_track_positions_cpu = None
         if self.return_logprob and other.return_logprob:
@@ -2041,7 +2026,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             mamba_track_seqlens_cpu=self.mamba_track_seqlens_cpu,
             mamba_prefill_track_mask_cpu=self.mamba_prefill_track_mask_cpu,
             mamba_track_mask_cpu=self.mamba_track_mask_cpu,
-            mamba_track_mask_next_cpu=self.mamba_track_mask_next_cpu,
             mamba_decode_batch_idx_cpu=self.mamba_decode_batch_idx_cpu,
             mamba_lazy_spec_track_positions_cpu=self.mamba_lazy_spec_track_positions_cpu,
             dp_cooperation_info=self.dp_cooperation_info,

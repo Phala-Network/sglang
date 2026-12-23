@@ -1,0 +1,42 @@
+{
+  "source_commit": "6fcb000110ef0d4dc9c2da7c4d65701f3794826f",
+  "source_tree": "e4d61f9def68a7858c71224c42e4907fccd11988",
+  "manifest_sha256": "fb71dc0609d343fbc6efd7bd0a2b2302c1cf8efe5ebb351f615fbd3f67ba3da9",
+  "canary_approval": {
+    "tag": "sglang-v1.0.1-phala-r5",
+    "operator": "user",
+    "approved_on": "2026-12-22",
+    "gpu_qualification": "DeepSeek TP2 passed on a test CVM, Kimi pending",
+    "deepseek": "one replica at a time with rollback to r3",
+    "kimi": "not approved, no traffic before the GPU gate passes"
+  },
+  "pending_kimi_gate": [
+    "full TP8 start with the production arguments",
+    "GET /server_info with the output adapter loaded",
+    "text and image requests",
+    "mixed base and unc requests",
+    "HiCache backup and restore",
+    "at least 200 requests without a crash or GPU error"
+  ],
+  "cpu": {
+    "deepseek": {
+      "passed": 527,
+      "subtests_passed": 902,
+      "skipped": 11
+    },
+    "kimi": {
+      "passed": 87,
+      "subtests_passed": 140
+    },
+    "model_preparation_passed": 4,
+    "installed_files_verified": 188,
+    "engram_private_triton_interpret_passed": 2,
+    "swa_checkpoint_passed": 46,
+    "swa_checkpoint_subtests_passed": 14,
+    "replay_gate": {
+      "passed": 11,
+      "subtests_passed": 54
+    }
+  },
+  "approval_effective_only_on_merge": true
+}

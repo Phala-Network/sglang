@@ -506,6 +506,26 @@ class TestMediaArtifactProcessor(CustomTestCase):
         )
         self.assertEqual(len(processor.mm_preprocess_cache), 0)
 
+    def test_flush_during_a_snapshot_does_not_repopulate_the_cache(self):
+        """A flush that lands before the request has claimed its miss still keeps
+        that request's work out of the cache; a later request caches again."""
+        processor = _Processor()
+        self.addCleanup(processor.close)
+        snapshot_source = processor.snapshot_media_source
+
+        def flush_during_snapshot(source, modality):
+            processor.mm_preprocess_cache.clear()
+            return snapshot_source(source, modality)
+
+        processor.snapshot_media_source = flush_during_snapshot
+        (artifact,) = asyncio.run(processor.prepare_media_artifacts([b"image"]))
+        self.assertEqual(artifact.feature, b"image")
+        self.assertEqual(len(processor.mm_preprocess_cache), 0)
+
+        processor.snapshot_media_source = snapshot_source
+        asyncio.run(processor.prepare_media_artifacts([b"image"]))
+        self.assertEqual(len(processor.mm_preprocess_cache), 1)
+
     def test_waiter_shares_the_decode_failure_of_its_own_input(self):
         """A request waiting on a corrupt input gets the owner's decode error,
         without decoding the input again."""
@@ -819,8 +839,9 @@ class TestMediaArtifactProcessor(CustomTestCase):
             )
 
         try:
+            # The whole message: it must not echo the server-computed digest.
             with self.assertRaisesRegex(
-                ValueError, "content hash mismatch for media_data\\[0\\]"
+                ValueError, r"^content hash mismatch for media_data\[0\]$"
             ):
                 asyncio.run(prepare())
         finally:

@@ -6179,6 +6179,49 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
                 ["write_audit_log"],
             )
 
+    def test_named_tool_choice_keeps_message_tools_with_thinking_on_and_off(self):
+        def tool(name):
+            return {"type": "function", "function": {"name": name}}
+
+        messages = [
+            {
+                "role": "system",
+                "content": "",
+                "tools": [tool("lookup"), tool("translate")],
+            },
+            {"role": "user", "content": "hi"},
+        ]
+        top_level = [tool("get_weather"), tool("write_audit_log"), tool("search")]
+        # Each case: target tool, top-level tools left in the prompt.
+        cases = [
+            ("write_audit_log", ["write_audit_log"]),
+            ("lookup", None),
+        ]
+        for target, expected in cases:
+            for thinking in (True, False):
+                with self.subTest(target=target, thinking=thinking):
+                    request = ChatCompletionRequest(
+                        model="x",
+                        messages=messages,
+                        tools=top_level,
+                        tool_choice=tool(target),
+                        chat_template_kwargs={"thinking": thinking},
+                    )
+                    self.chat._process_messages(request, is_multimodal=False)
+                    call = self.tm.tokenizer.apply_chat_template.call_args
+                    rendered = call.kwargs["tools"]
+                    self.assertEqual(
+                        rendered and [t["function"]["name"] for t in rendered],
+                        expected,
+                    )
+                    self.assertEqual(call.kwargs["tool_choice"], "required")
+                    self.assertIs(call.kwargs["thinking"], thinking)
+                    self.assertEqual(
+                        [t["function"]["name"] for t in call.args[0][0]["tools"]],
+                        ["lookup", "translate"],
+                    )
+                    self.assertEqual(len(request.tools), len(top_level))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

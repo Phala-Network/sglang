@@ -272,7 +272,6 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
         )
         batch = SimpleNamespace(
             mamba_track_mask_cpu=[False],
-            mamba_track_mask_next_cpu=[True],
             mamba_decode_batch_idx_cpu=[4],
         )
         processor = SimpleNamespace(

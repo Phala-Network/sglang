@@ -55,6 +55,7 @@ CUDA_HEADERS = {
     "python/sglang/kernels/jit/csrc/deepseek_v4/fused_norm_rope_v2.cuh",
     "python/sglang/kernels/jit/csrc/deepseek_v4/mhc_mix_sinkhorn_sm103.cuh",
     "python/sglang/kernels/jit/csrc/deepseek_v4/mhc_post_combine_norm_sm103.cuh",
+    "python/sglang/kernels/jit/csrc/elementwise/fused_metadata_copy.cuh",
 }
 BUILD_FILES = {
     ACCEPTANCE,

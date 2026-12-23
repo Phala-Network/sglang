@@ -156,8 +156,9 @@ class Mm(msgspec.Struct):
             help=(
                 "CPU memory budget for content-addressed multimodal preprocessing "
                 "artifacts. Unset selects a model-specific default (256 MiB for "
-                "Kimi-K3); 0 disables the cache. The budget is divided across "
-                "tokenizer workers and does not reserve GPU memory."
+                "Kimi-K3); 0 disables the cache. DeepSeek-V4.1 is off when unset "
+                "and caches only requests that carry a cache_salt. The budget is "
+                "divided across tokenizer workers and does not reserve GPU memory."
             ),
             resolvable=True,
         ),

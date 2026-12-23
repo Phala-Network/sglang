@@ -3,14 +3,20 @@
 import asyncio
 import base64
 import io
+import logging
 import threading
+import traceback
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
 import torch
 from PIL import Image
 
+from sglang.srt.configs.deepseek_v41 import DeepseekV41Config
+from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.multimodal.cache import snapshot_media
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     materialize_image_gpu,
@@ -289,6 +295,244 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
             ValueError, "0 image placeholders but 1 image input"
         ):
             self._process([], images)
+
+
+class _StubTokenizer:
+    def convert_ids_to_tokens(self, token_id):
+        return IMAGE_TOKEN
+
+    def convert_tokens_to_ids(self, token):
+        return _IMAGE_ID
+
+    def decode(self, ids, **kwargs):
+        return " ".join(map(str, ids))
+
+
+_IMAGE_ID = 7
+
+
+def _screenshot(seed, size=(640, 320)):
+    pixels = torch.randint(
+        0, 256, (size[1], size[0], 3), generator=torch.Generator().manual_seed(seed)
+    )
+    buffer = io.BytesIO()
+    Image.fromarray(pixels.to(torch.uint8).numpy()).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _data_uri(payload):
+    return ImageData(url="data:image/png;base64," + base64.b64encode(payload).decode())
+
+
+class TestDeepseekV41PreprocessCache(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def _processor(self, *, cache_mb=64, backend="pil", trust=False, **vision):
+        reset_context()
+        args = ServerArgs(
+            model_path="dummy",
+            image_processor_backend=backend,
+            mm_process_config={},
+            mm_preprocess_cache_size_mb=cache_mb,
+            trust_mm_content_hashes=trust,
+        )
+        publish(args, role="tokenizer")
+        vision_config = {
+            "patch_size": 14,
+            "downsample_ratio": 3,
+            "max_image_tokens": 1024,
+            "min_pixels": 295936,
+            "max_wh_ratio": None,
+        }
+        config = DeepseekV41Config(
+            vision_config={**vision_config, **vision}, image_token_id=_IMAGE_ID
+        )
+        processor = DeepseekV41ImageProcessor(config, args, _StubTokenizer(), "default")
+        self.addCleanup(processor.shutdown)
+        processor.patchified = []
+        patchify = processor.cpu_patchify
+
+        def counted(image, config):
+            processor.patchified.append(image.size)
+            return patchify(image, config)
+
+        processor.cpu_patchify = counted
+        return processor
+
+    @staticmethod
+    async def _request(processor, payloads, *, salt="tenant-a", ids=None, hashes=None):
+        request = GenerateReqInput(
+            input_ids=[1], cache_salt=salt, mm_content_hashes=hashes
+        )
+        output = await processor.process_mm_data_async(
+            [_data_uri(payload) for payload in payloads],
+            ids or [1] + [_IMAGE_ID, 2] * len(payloads),
+            request_obj=request,
+        )
+        processor.finalize_cache_identities(output)
+        for item in output.mm_items:
+            item.set_pad_value()
+        return output
+
+    def _assert_same_output(self, output, expected):
+        self.assertEqual(output.input_ids, expected.input_ids)
+        self.assertEqual(len(output.mm_items), len(expected.mm_items))
+        for item, reference in zip(output.mm_items, expected.mm_items):
+            self.assertEqual(item.feature.dtype, torch.bfloat16)
+            self.assertTrue(torch.equal(item.feature, reference.feature))
+            self.assertEqual(item.offsets, reference.offsets)
+            self.assertEqual(item.model_specific_data, reference.model_specific_data)
+            self.assertEqual(item.identity, reference.identity)
+            self.assertEqual(item.pad_values, reference.pad_values)
+
+    def test_cached_output_is_identical_to_uncached(self):
+        """Misses and hits give the patches, offsets and identities of the uncached
+        path, in prompts that place the same images differently."""
+        payloads = [_screenshot(0), _screenshot(1, (320, 640)), _screenshot(2)]
+        prompts = (
+            (payloads, [1, 7, 7, 4, 128799, 7, 9]),
+            (payloads[::-1], [7, 5, 7, 3, 3, 7]),
+        )
+        for backend in ("pil", "auto"):
+            uncached = self._processor(cache_mb=0, backend=backend)
+            expected = [
+                asyncio.run(self._request(uncached, images, ids=ids))
+                for images, ids in prompts
+            ]
+            cached = self._processor(backend=backend)
+            with self.subTest(backend=cached.preprocess_backend):
+                for (images, ids), reference in zip(prompts, expected):
+                    output = asyncio.run(self._request(cached, images, ids=ids))
+                    self._assert_same_output(output, reference)
+                self.assertEqual(len(cached.patchified), len(payloads))
+
+    def test_salts_share_neither_entries_nor_running_work(self):
+        processor = self._processor()
+        payload = _screenshot(0)
+
+        async def together(*salts):
+            await asyncio.gather(
+                *(self._request(processor, [payload], salt=salt) for salt in salts)
+            )
+            return len(processor.patchified)
+
+        self.assertEqual(asyncio.run(together("a", "a")), 1)
+        self.assertEqual(asyncio.run(together("b", "c")), 3)
+        self.assertEqual(asyncio.run(together("a", "b", "c")), 3)
+        self.assertEqual(len(processor.mm_preprocess_cache), 3)
+
+    def test_unsalted_requests_bypass_the_cache(self):
+        processor = self._processor()
+        payload = _screenshot(0)
+        asyncio.run(self._request(processor, [payload]))
+
+        async def unsalted():
+            await asyncio.gather(
+                *(self._request(processor, [payload], salt=salt) for salt in (None, ""))
+            )
+
+        with patch.object(
+            processor, "prepare_media_artifacts", side_effect=AssertionError
+        ):
+            asyncio.run(unsalted())
+        self.assertEqual(len(processor.patchified), 3)
+        self.assertEqual(processor.mm_preprocess_cache.stats()["entries"], 1)
+        self.assertEqual(processor.mm_preprocess_cache.stats()["hits"], 0)
+
+    def test_eviction_flush_and_shutdown_free_the_patches(self):
+        processor = self._processor(cache_mb=4)
+        cache = processor.mm_preprocess_cache
+
+        def cached_feature(seed):
+            output = asyncio.run(self._request(processor, [_screenshot(seed)]))
+            return weakref.ref(output.mm_items[0].feature)
+
+        features = [cached_feature(seed) for seed in range(5)]
+        self.assertGreater(cache.evictions, 0)
+        self.assertLessEqual(cache.current_size_bytes, 4 * 1024 * 1024)
+        self.assertIsNone(features[0]())
+        self.assertIsNotNone(features[-1]())
+        processor.clear_preprocess_cache()
+        self.assertIsNone(features[-1]())
+        last = cached_feature(9)
+        self.assertIsNotNone(last())
+        processor.shutdown()
+        self.assertIsNone(last())
+
+    def test_malformed_image_fails_without_leaking_its_identity(self):
+        """The error and the logs carry no image bytes, digest, artifact key or
+        salt, nothing is cached, and the next request works."""
+        processor = self._processor()
+        good, sentinel = _screenshot(0), b"SENTINEL-IMAGE-BYTES"
+        for corrupt in (sentinel, good[:200] + sentinel):
+            with self.subTest(length=len(corrupt)):
+                digest = snapshot_media(corrupt).content_digest
+                key = processor._artifact_key(
+                    digest, _data_uri(corrupt), cache_salt="SALT-SENTINEL"
+                )
+                records = []
+                handler = logging.Handler()
+                handler.emit = lambda record: records.append(record.getMessage())
+                root = logging.getLogger()
+                root.addHandler(handler)
+                try:
+                    with self.assertRaises(ValueError) as raised:
+                        asyncio.run(
+                            self._request(processor, [corrupt], salt="SALT-SENTINEL")
+                        )
+                finally:
+                    root.removeHandler(handler)
+                error = raised.exception
+                text = "".join(traceback.format_exception(error)) + "\n".join(records)
+                for secret in (
+                    sentinel.decode(),
+                    base64.b64encode(corrupt).decode()[-24:],
+                    digest.removeprefix("sha256:"),
+                    key.removeprefix("sha256:"),
+                    "SALT-SENTINEL",
+                ):
+                    self.assertNotIn(secret, text)
+                self.assertEqual(len(processor.mm_preprocess_cache), 0)
+                self.assertEqual(processor.mm_preprocess_cache.stats()["inflight"], 0)
+        asyncio.run(self._request(processor, [good]))
+        self.assertEqual(len(processor.mm_preprocess_cache), 1)
+
+    def test_caller_content_hash_never_selects_an_entry(self):
+        """Even with trusted hashes on, a caller that names another image's digest
+        gets its own image."""
+        processor = self._processor(trust=True)
+        victim, own = _screenshot(0), _screenshot(1)
+        asyncio.run(self._request(processor, [victim]))
+        expected = asyncio.run(self._request(processor, [own]))
+        processor.clear_preprocess_cache()
+        asyncio.run(self._request(processor, [victim]))
+        output = asyncio.run(
+            self._request(
+                processor, [own], hashes=[snapshot_media(victim).content_digest]
+            )
+        )
+        self._assert_same_output(output, expected)
+
+    def test_fingerprint_covers_backend_and_vision_settings(self):
+        fingerprints = [
+            self._processor(**options).processor_fingerprint
+            for options in (
+                {},
+                {"patch_size": 16},
+                {"downsample_ratio": 2},
+                {"max_image_tokens": 512},
+                {"min_pixels": 1000},
+                {"max_wh_ratio": 4},
+            )
+        ]
+        processor = self._processor()
+        self.assertEqual(processor.processor_fingerprint, fingerprints[0])
+        payload = processor.preprocess_fingerprint_payload()
+        processor.preprocess_backend = "rust"
+        self.assertNotEqual(processor.preprocess_fingerprint_payload(), payload)
+        self.assertEqual(len(set(fingerprints)), len(fingerprints))
 
 
 if __name__ == "__main__":

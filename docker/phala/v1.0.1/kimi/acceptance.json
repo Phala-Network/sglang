@@ -1,0 +1,32 @@
+{
+  "source_commit": "b810d1cf93b1da6a48dfdc6f21c46d504b756126",
+  "source_tree": "7f61fa27575b31efe7e77cfe6b3f75695cfe1392",
+  "manifest_sha256": "52d45b15dc95db07fc49068bb7870728658dce5e929b84aa9c2eed817464d6b0",
+  "gpu": {
+    "operator_passed": true,
+    "boots": 2,
+    "adapter_sha256": "b718109ad43856802c8c5768fb02f45d3da4c204e9df915af6430082533bbff6",
+    "base_ratio": 1.268676,
+    "adapter_ratio": 1.22736,
+    "scope": "Qwen4 35B A3B, one B300, base and rank-one adapter only",
+    "candidate_digest": "sha256:814ce55422b3460bc6bbe7a333520f479aad488d3a8560745efa1326e89c329f",
+    "candidate_commit": "fcd630de0d5078341cb3f279e1a0af71355f6916",
+    "baseline_digest": "sha256:fab771e6cff3cea81fbb32bc5433a585ffdfda4551d9629e0db473065df52abb",
+    "method": "A1 / B / A2 on one GPU. Each route: 3 warmup batches then 16 timed batches of 16 concurrent requests with 96 output tokens. Ratios use the lower candidate boot median divided by the baseline median. End-to-end, not kernel throughput.",
+    "median_output_tokens_per_second": {
+      "A1": {
+        "base": 1493.1224,
+        "adapter": 1433.5814
+      },
+      "B": {
+        "base": 1176.9143,
+        "adapter": 1162.6364
+      },
+      "A2": {
+        "base": 1503.8909,
+        "adapter": 1426.9732
+      }
+    },
+    "initial_short_comparison": "A three-batch comparison gave 0.9760 base and 0.8862 adapter. The longer fixed repeat above supersedes this noisy estimate. No throughput improvement is claimed."
+  }
+}

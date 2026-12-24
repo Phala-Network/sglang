@@ -65,6 +65,7 @@ from transformers import (
 
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.multimodal_processor import get_mm_processor
+from sglang.srt.multimodal.media_budget import charge_media_bytes, media_budget
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
@@ -610,6 +611,59 @@ class TestQwenTokenizedMedia(CustomTestCase):
         )
         self.assertEqual(first.mm_items[0].cache_key, appended.mm_items[0].cache_key)
         self.assertEqual(rotated.mm_items[0].cache_key, appended.mm_items[2].cache_key)
+
+    def test_qwen4_cancel_waits_for_video_read_before_closing(self):
+        cfg = _qwen3_vl_config()
+        cfg.model_type = "qwen4_exp"
+        args = ServerArgs(
+            model_path="dummy", mm_process_config={"video": {"nframes": 2}}
+        )
+        reset_context()
+        publish(args, role="test")
+        processor = QwenVLImageProcessor(
+            cfg, args, _make_hf_processor(Qwen3VLProcessor, 16)._processor, None
+        )
+        self.addCleanup(processor.shutdown)
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            started = loop.create_future()
+            release = threading.Event()
+
+            class Clip(_VideoDecoder):
+                def get_frames_as_tensor(self, indices):
+                    charge_media_bytes(1)
+                    loop.call_soon_threadsafe(started.set_result, indices)
+                    if not release.wait(3):
+                        raise TimeoutError("event loop blocked by video decode")
+                    raise ValueError("invalid frame")
+
+            clip = Clip(torch.empty(8, 1, 1, 3))
+            with (
+                media_budget(1) as budget,
+                patch.object(
+                    processor,
+                    "load_mm_data",
+                    return_value=SimpleNamespace(videos=[clip]),
+                ),
+            ):
+                decoding = asyncio.create_task(
+                    processor.process_mm_data_async([], [], GenerateReqInput())
+                )
+                try:
+                    self.assertEqual(await asyncio.wait_for(started, 5), [0, 7])
+                    self.assertEqual(budget.remaining, 0)
+                    decoding.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(decoding.done())
+                    self.assertEqual(clip.close_count, 0)
+                finally:
+                    release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await decoding
+                self.assertEqual(clip.close_count, 1)
+
+        asyncio.run(run())
 
     def test_qwen4_processor_receives_input_ids(self):
         seen, b = [], _make_hf_processor(Qwen3VLProcessor, 16)._processor

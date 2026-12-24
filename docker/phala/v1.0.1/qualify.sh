@@ -253,12 +253,18 @@ kimi_tests=(
     entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_excluded_reasoning_hides_overlapping_internal_ids
     layers/attention/linear/test_kda_fused_accept_rows.py
 )
-files=("${ds_tests[@]%%::*}" "${kimi_tests[@]%%::*}" entrypoints/openai/utils.py
+qwen_tests=(
+    parser/test_reasoning_parser.py::TestQwen4ReasoningParser
+    function_call/test_qwen4_detector.py::test_output_parses_the_same_however_it_is_chunked
+    function_call/test_qwen4_detector.py::test_dropped_call_is_reported_to_serving
+)
+files=("${ds_tests[@]%%::*}" "${kimi_tests[@]%%::*}" "${qwen_tests[@]%%::*}" entrypoints/openai/utils.py
        mem_cache/kv/test_declared_parts.py
        mem_cache/unified_radix_cache/test_unified_radix_cache_core.py
        mem_cache/unified_radix_cache/test_decoder_replay_gate.py)
 git archive "$rev" "${files[@]/#/$unit/}" "$recipe/replay_gate.py" \
   "$engram_test" "$recipe/dsv41-models/test_prepare_models.py" "$recipe/kimi" | tar -x -C "$tmp"
+git show "$rev:test/manual/test_phala_qwen4.py" > "$tmp/$unit/test_phala_qwen4.py"
 model=deepseek-ai/DeepSeek-V4.1-Flash-1017
 tokenizer_rev=1bae0e1088993b9b82de08f59de5be5a34e42170
 tokenizer="$tmp/hub/models--${model/\//--}/snapshots/$tokenizer_rev/tokenizer.json"
@@ -267,6 +273,8 @@ curl --fail --silent --show-error --location "https://huggingface.co/$model/reso
 printf '%s  %s\n' c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b "$tokenizer" | sha256sum --check --status
 tests=("${run[@]}" "${cpu_env[@]}" -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixtures/hub:ro"
        -e HF_HUB_CACHE=/fixtures/hub -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider)
+"${tests[@]}" "${qwen_tests[@]}" test_phala_qwen4.py
+printf 'Qwen4 CPU parser, diagnostic privacy and LoRA dimensions passed. Adapter loading and inference require GPU validation.\n' >> "$summary"
 "${tests[@]}" "${ds_tests[@]}"
 printf 'Two B300s are required for live serve validation, CUDA-private Engram, DSPARK, graph capture, LoRA weight loading, and `test_v4_cuda_host_alloc_views_survive_pool_destroy`.\n' >> "$summary"
 "${run[@]}" "${cpu_env[@]}" -e TRITON_INTERPRET=1 -v "$tmp/$engram_test:/checks/test_engram_gather.py:ro" \

@@ -1010,6 +1010,13 @@ class LoRAManager:
                 # Otherwise, infer target_modules from adapter configs.
                 self.target_modules.update(adapter_target_modules)
 
+        # Unlike a linear projection, ffn_out has no checkpoint parameter to
+        # discover. Only models with an explicit post-FFN site can apply it.
+        if "ffn_out" in self.target_modules and "ffn_out" not in getattr(
+            self.base_model, "supported_lora_modules", ()
+        ):
+            raise ValueError("This model does not support the ffn_out LoRA target")
+
         # Fusion folds wk + weights_proj into wk_weights_proj, so the modules
         # LoRA wraps are absent and an indexer-targeted adapter is silently dropped.
         # Each Indexer decides fusion when it is built (CUDA, env, RoPE style).

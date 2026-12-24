@@ -429,6 +429,8 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                     f"{self.sampling_seed}."
                 )
         validate_custom_params(self.custom_params)
+        if (self.custom_params or {}).get("yarn_factor") is not None:
+            raise ValueError("custom_params.yarn_factor requires request-static YaRN")
 
         if (
             isinstance(self.custom_params, dict)

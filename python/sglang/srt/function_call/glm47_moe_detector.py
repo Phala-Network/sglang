@@ -17,6 +17,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import safe_literal_eval
+from sglang.srt.utils.framework_log_privacy import safe_exception_trace
 
 logger = logging.getLogger(__name__)
 
@@ -408,7 +409,7 @@ class Glm47MoeDetector(BaseFormatDetector):
                 calls.extend(self.parse_base_json(match_result, tools))
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
-            logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
+            logger.error("Error in detect_and_parse (%s)", safe_exception_trace(e))
             # return the normal text if parsing fails
             return StreamingParseResult(normal_text=text)
 
@@ -735,7 +736,7 @@ class Glm47MoeDetector(BaseFormatDetector):
                         arguments
                     )
             except Exception as e:
-                logger.debug(f"Failed to parse arguments: {e}", exc_info=True)
+                logger.debug("Failed to parse arguments (%s)", safe_exception_trace(e))
 
         self._buffer = current_text[match_end_pos:]
 
@@ -814,9 +815,7 @@ class Glm47MoeDetector(BaseFormatDetector):
                 and self._drops_undefined_tool(func_name, tools)
             ):
                 if is_tool_end == self.eot_token:
-                    logger.warning(
-                        "Model attempted to call undefined function: %s", func_name
-                    )
+                    logger.warning("Model attempted to call undefined function")
                     self._buffer = current_text[match_end:]
                 return StreamingParseResult(normal_text=normal_text, calls=[])
 
@@ -872,7 +871,9 @@ class Glm47MoeDetector(BaseFormatDetector):
                     return StreamingParseResult(normal_text=normal_text, calls=calls)
 
         except Exception as e:
-            logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
+            logger.error(
+                "Error in parse_streaming_increment (%s)", safe_exception_trace(e)
+            )
             return StreamingParseResult(normal_text=current_text)
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)

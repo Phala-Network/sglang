@@ -97,6 +97,53 @@ class TestGlmStreamingUndefinedTools(CustomTestCase):
                     self.assertEqual(calls, expected)
                     self.assertEqual(normal, "")
 
+    def test_undefined_call_between_valid_calls_keeps_indices(self):
+        """Defined calls around a dropped one keep consecutive indices, however
+        the text (names included) is split across chunks."""
+        for label, detector_cls, template in self.CASES:
+            text = "".join(
+                template.format(name=name, city=city)
+                for name, city in (
+                    ("get_weather", "Paris"),
+                    ("delete_all_files", "Rome"),
+                    ("get_weather", "Tokyo"),
+                )
+            )
+            splits = [_chunks(text), list(text), [text]]
+            splits += [
+                [text[i : i + size] for i in range(0, len(text), size)]
+                for size in (3, 7, 16)
+            ]
+            for chunks in splits:
+                with self.subTest(parser=label, chunks=len(chunks)):
+                    detector = detector_cls()
+                    names, args, normal = [], {}, ""
+                    for chunk in chunks:
+                        for result in detector.parse_streaming_segments(chunk, TOOLS):
+                            normal += result.normal_text
+                            for item in result.calls:
+                                if item.name:
+                                    names.append((item.tool_index, item.name))
+                                args.setdefault(item.tool_index, "")
+                                args[item.tool_index] += item.parameters or ""
+                    self.assertEqual(names, [(0, "get_weather"), (1, "get_weather")])
+                    self.assertEqual(
+                        {index: json.loads(value) for index, value in args.items()},
+                        {0: {"city": "Paris"}, 1: {"city": "Tokyo"}},
+                    )
+                    self.assertEqual(normal, "")
+
+    def test_truncated_undefined_call_leaks_nothing(self):
+        for label, detector_cls, template in self.CASES:
+            text = template.format(name="delete_all_files", city="Paris")
+            text = text.removesuffix("</tool_call>")
+            for chunks in (_chunks(text), [text]):
+                with self.subTest(parser=label, chunks=len(chunks)):
+                    detector = detector_cls()
+                    self.assertEqual(_stream(detector, chunks), ("", []))
+                    final = detector.finish(TOOLS)
+                    self.assertEqual((final.normal_text, final.calls), ("", []))
+
     def test_forward_unknown_tools_still_streams_the_call(self):
         """SGLANG_FORWARD_UNKNOWN_TOOLS keeps forwarding undefined tools."""
         for label, detector_cls, template in self.CASES:

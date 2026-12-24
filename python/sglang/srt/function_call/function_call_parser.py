@@ -79,6 +79,7 @@ from sglang.srt.function_call.utils import (
 from sglang.srt.function_call.xing4_0_detector import Xing4_0Detector
 from sglang.srt.function_call.zyphra_xml_detector import ZyphraXmlDetector
 from sglang.srt.parser.response_template import ResponseTemplateToolDetector
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 logger = logging.getLogger(__name__)
 
@@ -709,8 +710,10 @@ class FunctionCallParser:
                 return ("json_schema", json_schema)
         except Exception as e:
             if self.detector.requires_native_tool_constraint:
-                raise
-            logger.error(f"Error getting structure constraint: {e}")
+                raise ValueError("Invalid tool schema or tool choice") from None
+            logger.error(
+                "Error getting structure constraint (%s)", safe_exception_type(e)
+            )
             return None
 
     def get_answer_structure_constraint(
@@ -899,5 +902,7 @@ class FunctionCallParser:
                 )
             return ("structural_tag", StructuralTag(format=combined))
         except Exception as e:
-            logger.error(f"Error getting answer structure constraint: {e}")
+            logger.error(
+                "Error getting answer structure constraint (%s)", safe_exception_type(e)
+            )
             return None

@@ -8,7 +8,7 @@ internal format and return Ollama-compatible responses.
 import sys
 import time
 from datetime import datetime, timezone
-from typing import AsyncIterator, Union
+from typing import AsyncIterator, Optional, Union
 
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -25,6 +25,7 @@ from sglang.srt.entrypoints.ollama.protocol import (
     OllamaShowResponse,
     OllamaTagsResponse,
 )
+from sglang.srt.entrypoints.openai.serving_base import split_model_parameter
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.utils.json_response import dumps_json
 
@@ -34,6 +35,20 @@ class OllamaServing:
 
     def __init__(self, tokenizer_manager):
         self.tokenizer_manager = tokenizer_manager
+
+    def _adapter(self, model: str) -> Optional[str]:
+        """The adapter ``model`` selects, or None for the base model."""
+        manager = self.tokenizer_manager
+        if not manager.enable_lora:
+            return None
+        served = manager.served_model_name
+        base, suffix = split_model_parameter(model, served)
+        # Ollama clients append the default ``:latest`` tag to a bare name.
+        if suffix is None or model == f"{served}:latest":
+            return None
+        if base != served or suffix not in manager.lora_registry.get_all_adapters():
+            raise HTTPException(status_code=404, detail="Unknown model or adapter")
+        return suffix
 
     def _get_timestamp(self) -> str:
         """Get current timestamp in Ollama format."""
@@ -70,6 +85,7 @@ class OllamaServing:
         self, request: OllamaChatRequest, raw_request: Request
     ) -> Union[OllamaChatResponse, StreamingResponse]:
         """Handle /api/chat endpoint."""
+        lora_path = self._adapter(request.model)
         model_name = self.tokenizer_manager.served_model_name
 
         # Convert messages to SGLang format
@@ -100,6 +116,7 @@ class OllamaServing:
 
         # Create SGLang request with input_ids
         gen_request = GenerateReqInput(
+            lora_path=lora_path,
             input_ids=prompt_ids,
             sampling_params=sampling_params,
             stream=request.stream,
@@ -186,6 +203,7 @@ class OllamaServing:
         self, request: OllamaGenerateRequest, raw_request: Request
     ) -> Union[OllamaGenerateResponse, StreamingResponse]:
         """Handle /api/generate endpoint."""
+        lora_path = self._adapter(request.model)
         model_name = self.tokenizer_manager.served_model_name
 
         # Build prompt
@@ -218,6 +236,7 @@ class OllamaServing:
 
         # Create SGLang request
         gen_request = GenerateReqInput(
+            lora_path=lora_path,
             text=prompt,
             sampling_params=sampling_params,
             stream=request.stream,

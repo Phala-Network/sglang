@@ -351,7 +351,9 @@ class TestProcessReqWithGrammar(unittest.TestCase):
 
         self.assertFalse(result)
         req.set_finish_with_abort.assert_called_once()
-        self.assertIn("bad schema", req.set_finish_with_abort.call_args[0][0])
+        self.assertEqual(
+            "Failed to compile grammar", req.set_finish_with_abort.call_args[0][0]
+        )
 
     def test_no_backend_aborts(self):
         """No grammar backend should abort request."""
@@ -475,6 +477,18 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         self.assertIs(req.grammar, grammar_obj)
         self.assertEqual(req.grammar.max_think_tokens, 3)
 
+    def test_boolean_thinking_budget_keeps_default(self):
+        mgr = self._make_mgr()
+        mgr._enable_strict_thinking = True
+        for budget, expected in ((True, 99), (False, 99), (0, 0)):
+            with self.subTest(budget=budget):
+                grammar = ReasonerGrammarObject(None, [0], max_think_tokens=99)
+                mgr.grammar_backend.init_strict_reasoning_grammar.return_value = grammar
+                req = _make_req(custom_params={"thinking_budget": budget})
+                req.require_reasoning = True
+                mgr.process_req_with_grammar(req)
+                self.assertEqual(req.grammar.max_think_tokens, expected)
+
 
 class TestAbortRequests(unittest.TestCase):
     def setUp(self):
@@ -533,17 +547,16 @@ class TestAbortRequests(unittest.TestCase):
         abort_req = AbortReq(rid="", abort_all=True)
         mgr.grammar_queue.abort(abort_req)  # Should not raise
 
-    def test_abort_prefix_match(self):
-        """rid.startswith means prefix matching, not exact matching."""
+    def test_abort_only_owned_batch_children(self):
         mgr = self._make_mgr_with_queue()
-        req = _make_req(rid="req-123-suffix")
-        req.grammar = MagicMock(spec=Future)
-        move([req], mgr.grammar_queue)
-
-        abort_req = AbortReq(rid="req-123", abort_all=False)
-
-        mgr.grammar_queue.abort(abort_req)
-        req.set_finish_with_abort.assert_called_once()
+        child = _make_req(rid="req-123_0")
+        unrelated = _make_req(rid="req-123-suffix")
+        for req in (child, unrelated):
+            req.grammar = MagicMock(spec=Future)
+        move([child, unrelated], mgr.grammar_queue)
+        mgr.grammar_queue.abort(AbortReq(rid="req-123", abort_all=False))
+        child.set_finish_with_abort.assert_called_once()
+        unrelated.set_finish_with_abort.assert_not_called()
 
 
 def _pending_json_req(schema, future, **options):
@@ -603,7 +616,9 @@ class TestGetReadyGrammarRequests(unittest.TestCase):
         result = mgr.get_ready_grammar_requests()
         self.assertEqual(len(result), 1)
         req.set_finish_with_abort.assert_called_once()
-        self.assertIn("compile error", req.set_finish_with_abort.call_args[0][0])
+        self.assertEqual(
+            "Failed to compile grammar", req.set_finish_with_abort.call_args[0][0]
+        )
         mgr.grammar_backend.set_cache.assert_called_once_with(
             ("json", "bad"), invalid_copy
         )
@@ -624,7 +639,7 @@ class TestGetReadyGrammarRequests(unittest.TestCase):
         mgr.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = 1
 
         future = Future()  # Never completes
-        req = _pending_json_req("slow", future)
+        req = _pending_json_req("private-timeout-schema", future)
         req.grammar_wait_ct = 0
         move([req], mgr.grammar_queue)
 
@@ -633,7 +648,9 @@ class TestGetReadyGrammarRequests(unittest.TestCase):
         # Should timeout and abort
         self.assertEqual(len(result), 1)
         req.set_finish_with_abort.assert_called_once()
-        self.assertIn("timed out", req.set_finish_with_abort.call_args[0][0])
+        self.assertEqual(
+            "Grammar preprocessing timed out", req.set_finish_with_abort.call_args[0][0]
+        )
 
     def test_timeout_does_not_poison_cache(self):
         """A grammar that times out once must not abort later requests with the same schema."""
@@ -1046,7 +1063,7 @@ class TestStrictReasoningPaths(unittest.TestCase):
         mgr = self._make_mgr()
 
         future = Future()
-        future.set_exception(RuntimeError("compilation failed"))
+        future.set_exception(RuntimeError("private-compiler-sentinel"))
 
         req = _make_req(json_schema='{"type": "object"}')
         req.require_reasoning = True
@@ -1055,11 +1072,14 @@ class TestStrictReasoningPaths(unittest.TestCase):
         move([req], mgr.grammar_queue)
 
         mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 0.001
-        result = mgr.get_ready_grammar_requests()
+        with self.assertLogs("sglang.srt.constrained.grammar_manager", "ERROR") as logs:
+            result = mgr.get_ready_grammar_requests()
+        self.assertNotIn("private-compiler-sentinel", "".join(logs.output))
 
         self.assertEqual(len(result), 1)
         self.assertIsInstance(result[0].grammar, InvalidGrammarObject)
-        req.set_finish_with_abort.assert_called_once()
+        req.set_finish_with_abort.assert_called_once_with("Failed to compile grammar")
+        self.assertNotIn("private-compiler-sentinel", result[0].grammar.error_message)
 
 
 class TestContinuedReasoningGrammar(unittest.TestCase):

@@ -41,6 +41,10 @@ class _KimiStub(KimiGridMMDataMixin, BaseMultimodalProcessor):
     uses_wide_image_identity = True
 
 
+def _load_kimi_image(value):
+    return _KimiStub._load_single_item(value, Modality.IMAGE)
+
+
 class _PolicyTestCase(CustomTestCase):
     def setUp(self):
         self.addCleanup(configure_media_url_security, [], max_file_size_mb=64)
@@ -96,7 +100,12 @@ class TestLocalMediaFiles(_PolicyTestCase):
         ):
             with (
                 self.subTest(fn=fn, value=value),
-                self.assertRaisesRegex(ValueError, "not a regular file"),
+                self.assertRaisesRegex(
+                    ValueError,
+                    "^Could not load media$"
+                    if fn is snapshot_media
+                    else "not a regular file",
+                ),
             ):
                 self._call(fn, value)
 
@@ -107,11 +116,16 @@ class TestLocalMediaFiles(_PolicyTestCase):
             (load_audio, "/dev/zero"),
             (load_video, self.dir),
             (load_audio, self.dir),
-            (lambda v: _KimiStub._load_single_item(v, Modality.IMAGE), self.dir),
+            (_load_kimi_image, self.dir),
         ):
             with (
                 self.subTest(fn=fn, value=value),
-                self.assertRaisesRegex(ValueError, "not a regular file|Is a directory"),
+                self.assertRaisesRegex(
+                    ValueError,
+                    "^Could not load media$"
+                    if fn is _load_kimi_image
+                    else "not a regular file|Is a directory",
+                ),
             ):
                 self._call(fn, value)
 
@@ -143,7 +157,7 @@ class TestLocalMediaFiles(_PolicyTestCase):
         loaders = (
             get_image_bytes,
             snapshot_media,
-            lambda v: _KimiStub._load_single_item(v, Modality.IMAGE),
+            _load_kimi_image,
             load_video,
             get_video_bytes,
             load_audio,
@@ -164,7 +178,12 @@ class TestLocalMediaFiles(_PolicyTestCase):
                     continue  # relative names without file:// are base64 here
                 with (
                     self.subTest(fn=fn, value=value),
-                    self.assertRaisesRegex(ValueError, "not allowed"),
+                    self.assertRaisesRegex(
+                        ValueError,
+                        "^Could not load media$"
+                        if fn in (snapshot_media, _load_kimi_image)
+                        else "not allowed",
+                    ),
                 ):
                     fn(value)
 

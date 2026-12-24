@@ -1600,9 +1600,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                         ),
                         dtype=input_ids.dtype,
                     )
-                except Exception as e:
+                except Exception:
                     logger.warning(
-                        f"Due to {e}, falling back to decode+retokenize, which may change prompt length (token drift)."
+                        "Falling back to decode+retokenize, which may change prompt length (token drift)."
                     )
         else:
             ret = None

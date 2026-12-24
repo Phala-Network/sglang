@@ -91,6 +91,7 @@ from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.framework_log_privacy import safe_exception_trace
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
     WeightVersionEvent,
@@ -409,6 +410,7 @@ class Req(ReqDllmMixin):
     ):
         # Input and output info
         self.rid = rid
+        self.session_turn_id = rid
         self.cache_request_handle = CacheRequestHandle(rid=rid, attempt_id=0)
         self.origin_input_ids = origin_input_ids
         self.origin_input_ids_unpadded = (
@@ -1193,9 +1195,8 @@ class Req(ReqDllmMixin):
         ):
             logger.warning(
                 "logprob_start_len=%d is not supported for streaming sessions "
-                "and will be ignored (rid=%s). Only new-token logprobs are returned.",
+                "and will be ignored. Only new-token logprobs are returned.",
                 self.logprob_start_len,
-                self.rid,
             )
             self.logprob_start_len = -1
 
@@ -1477,6 +1478,12 @@ class Req(ReqDllmMixin):
         for i, token_id in enumerate(new_accepted_tokens):
             if token_id in stop_token_ids:
                 matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
+                # A string or regex ending on this token must still be trimmed.
+                if (
+                    self.finished_len is not None
+                    and self.finished_len <= matched_pos + 1
+                ):
+                    return False
                 if self.sampling_params.ignore_eos:
                     if matched_pos + 1 <= self.sampling_params.max_new_tokens:
                         self.ignored_stop_token_len = matched_pos + 1
@@ -1541,6 +1548,7 @@ class Req(ReqDllmMixin):
             tail_str = self.tail_str(new_accepted_len)
             if not tail_str:
                 return False
+            first_new_len = len(self.output_ids) - new_accepted_len + 1
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
@@ -1549,13 +1557,21 @@ class Req(ReqDllmMixin):
                         match = self._locate_str_stop_match(
                             new_accepted_len, tail_str=tail_str, stop_str=stop_str
                         )
-                        if match is not None:
-                            finished_len, _, suffix_len = match
+                        if match is None:
+                            continue
+                        finished_len, _, suffix_len = match
+                        if (
+                            self.finished_len is None
+                            or finished_len < self.finished_len
+                        ):
                             self.finished_reason = FINISH_MATCHED_STR(
                                 matched=stop_str, trim_suffix_len=suffix_len
                             )
                             self.finished_len = finished_len
-                            return True
+                            if finished_len == first_new_len:
+                                return True
+                if self.finished_len is not None:
+                    return True
 
             # Check stop regex
             if len(self.sampling_params.stop_regex_strs) > 0:
@@ -1568,15 +1584,10 @@ class Req(ReqDllmMixin):
                     # instead.
                     try:
                         matched = re.search(stop_regex_str, tail_str)
-                    except (re.error, RecursionError) as e:
-                        logger.warning(
-                            "req %s: invalid stop_regex %r (%s); aborting the request",
-                            self.rid,
-                            stop_regex_str,
-                            e,
-                        )
+                    except (re.error, RecursionError):
+                        logger.warning("Invalid stop_regex, aborting the request")
                         self.finished_reason = FINISH_ABORT(
-                            f"invalid stop_regex {stop_regex_str!r}: {e}",
+                            "Invalid stop_regex",
                             HTTPStatus.BAD_REQUEST,
                             "BadRequestError",
                         )
@@ -1677,18 +1688,14 @@ class Req(ReqDllmMixin):
             self._cap_finished_len_at_max_new_tokens()
             return
 
-        # Stop string beats EOS/stop-token matched in the same step (speculative
-        # decoding can accept >1 token): token-based would trim only the last
-        # token and leak the stop string.
-        if self._check_str_based_finish(new_accepted_len):
-            self._cap_finished_len_at_max_new_tokens()
-            return
-
-        # Stop token/EOS beats the length cap for the same reason: a spec accept
-        # run can cross max_new_tokens in the very step the EOS lands, and a
-        # length-first finish would keep the over-accepted tokens after the EOS
-        # (up to the cap) in the emitted output.
-        if self._check_token_based_finish(new_accepted_tokens):
+        # Multiple stops can complete in one speculative step. Only an earlier
+        # token stop can replace a text match. Apply the length cap last.
+        text_stop = self._check_str_based_finish(new_accepted_len)
+        if not text_stop or (
+            new_accepted_len > 1 and not self.sampling_params.ignore_eos
+        ):
+            self._check_token_based_finish(new_accepted_tokens)
+        if self.finished_len is not None:
             self._cap_finished_len_at_max_new_tokens()
             return
 
@@ -1755,8 +1762,8 @@ class Req(ReqDllmMixin):
                 if self.output_ids:
                     live.rollback(len(self.output_ids))
                 saved = live.restore_after_rollback(saved)
-            except Exception:
-                logger.exception("Cannot roll back grammar for request %s", self.rid)
+            except Exception as e:
+                logger.error("Cannot roll back a grammar (%s)", safe_exception_trace(e))
                 return False
         self.grammar = saved
         self._initial_grammar = None
@@ -1863,14 +1870,8 @@ class Req(ReqDllmMixin):
         if self.has_log_time_stats:
             return
 
-        bootstrap_info = (
-            f", bootstrap_room={self.bootstrap_room}"
-            if self.bootstrap_room is not None
-            else ""
-        )
         prefix = (
             f"ReqTimeStats("
-            f"rid={self.rid}{bootstrap_info}, "
             f"input_len={len(self.origin_input_ids)}, "
             f"cached_input_len={self.cached_tokens}, "
             f"output_len={len(self.output_ids)}, "
@@ -1887,7 +1888,7 @@ class Req(ReqDllmMixin):
         err_type: str = "BadRequestError",
     ):
         if get_parallel().tp_rank == 0:
-            logger.error(f"{error_msg}, {self.rid=}")
+            logger.error("Request aborted (status=%d)", status_code)
         # Session requests share historical multimodal inputs with their prior
         # request. The session owns and releases those features when it closes.
         self.release_mm_inputs_on_abort()
@@ -2041,8 +2042,6 @@ class Req(ReqDllmMixin):
 
     def __repr__(self):
         return (
-            f"Req(rid={self.rid}, "
-            f"input_ids={self.origin_input_ids}, output_ids={self.output_ids}, "
-            f"{self.grammar=}, "
-            f"{self.sampling_params=})"
+            f"Req(input_tokens={len(self.origin_input_ids)}, "
+            f"output_tokens={len(self.output_ids)}, has_grammar={self.grammar is not None})"
         )

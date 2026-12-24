@@ -324,10 +324,7 @@ class EncoderPreprocessor:
                 if content_hash is not None:
                     snapshot = snapshot_media(data)
                     if snapshot.content_digest != content_hash:
-                        raise BadRequestError(
-                            "Encoder media content hash mismatch: "
-                            f"expected {content_hash}, got {snapshot.content_digest}"
-                        )
+                        raise BadRequestError("Encoder media content hash mismatch")
                     data = snapshot.data
                 gpu_image_decode = (
                     self.encoder_media_processor_config.image_decode_mode

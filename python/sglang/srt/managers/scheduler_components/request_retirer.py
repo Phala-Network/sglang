@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.common import (
 )
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 logger = logging.getLogger(__name__)
 
@@ -221,9 +222,8 @@ class RequestRetirer:
         if envs.SGLANG_IS_IN_CI.get():
             raise error
         logger.error(
-            f"Release of request {req.rid} (bootstrap room {req.bootstrap_room}) "
-            "failed; abandoning what it holds",
-            exc_info=error,
+            "Request release failed (%s)",
+            safe_exception_type(error),
         )
         if req.owner_list is None:
             return

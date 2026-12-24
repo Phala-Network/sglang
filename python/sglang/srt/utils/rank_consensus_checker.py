@@ -416,7 +416,6 @@ def _check_for_consensus(events: list[str]) -> None:
         hasher.update(msg.encode("utf-8"))
 
     # Determine if some rank has a different value.
-    value_bytes = hasher.digest()
     min_value = torch.tensor(list(hasher.digest()), dtype=torch.uint8)
     max_value = min_value.clone()
     for group in _sync_groups:
@@ -424,9 +423,7 @@ def _check_for_consensus(events: list[str]) -> None:
         dist.all_reduce(max_value, op=dist.ReduceOp.MAX, group=group)
     if not torch.equal(min_value, max_value):
         # When divergence, all rank should output the following log.
-        logger.critical(
-            f"Found rank divergence for {len(events)} events(s)! local hash: {value_bytes.hex()}, events = {events}"
-        )
+        logger.critical("Found rank divergence for %d event(s)", len(events))
         for handler in logger.handlers:
             handler.flush()
 

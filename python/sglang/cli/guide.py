@@ -189,10 +189,9 @@ def run_guide(model: str, recipes: list[dict], dry_run: bool) -> None:
     if dry_run:
         print(recipe["command"])
         return
+    _print_launch_command(env, argv, recipe["command"])
     if interactive:
-        env, argv = _ask_edits(env=env, argv=argv, command=recipe["command"])
-    else:
-        print(recipe["command"])
+        env, argv = _ask_edits(env=env, argv=argv)
     yours = [key for key in env if os.environ.get(key, env[key]) != env[key]]
     if yours:
         _log(f"Using your exported {', '.join(yours)} instead of the Cookbook's.")
@@ -300,10 +299,16 @@ def _default_recipe(recipes: list[dict]) -> dict:
     return by_mode[modes[0]]
 
 
+def _print_launch_command(env: dict[str, str], argv: list[str], original: str = ""):
+    from sglang.srt.server_args import redact_secret_cli_args
+
+    display = redact_secret_cli_args(argv)
+    print(original if original and display == argv else format_command(env, display))
+
+
 def _ask_edits(
-    env: dict[str, str], argv: list[str], command: str
+    env: dict[str, str], argv: list[str]
 ) -> tuple[dict[str, str], list[str]]:
-    print(command)
     while True:
         answer = _ask(EDIT_PROMPT).strip()
         if not answer:
@@ -316,7 +321,7 @@ def _ask_edits(
         except ValueError as e:
             _log(str(e))
             continue
-        print(format_command(env=env, argv=argv))
+        _print_launch_command(env, argv)
 
 
 def _edit_in_editor(

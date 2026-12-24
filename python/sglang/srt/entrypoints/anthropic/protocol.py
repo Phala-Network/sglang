@@ -355,8 +355,8 @@ class AnthropicThinkingParam(BaseModel):
     """Anthropic extended-thinking control on the request.
 
     Mirrors the SDK's ``thinking_config_{enabled,disabled,adaptive}_param.py``
-    variants. ``budget_tokens`` and ``display="omitted"``/``"updates"`` are
-    accepted for SDK compatibility but not enforced; the serving layer logs them.
+    variants. Omitted display hides reasoning while preserving generation.
+    Budget and updates parameters are accepted for SDK compatibility.
     Some Anthropic-compatible clients omit ``budget_tokens`` on ``enabled``.
     """
 

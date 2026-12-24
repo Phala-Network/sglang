@@ -540,7 +540,7 @@ class ResponseTemplateStreamAdapter:
             return value
         value = value[_RAW_MEMBERS_KEY]
         if not isinstance(value, list):
-            logger.warning("response_template: malformed tool call value: %r", value)
+            logger.warning("response_template: malformed tool call value")
             return []
         json_values = _json_valued(self._template.fields[_TOOL_FIELD])
         members = []
@@ -850,15 +850,15 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
             name = function["name"]
             arguments = function["arguments"]
         except (TypeError, KeyError):
-            logger.warning("response_template: malformed tool call value: %r", value)
+            logger.warning("response_template: malformed tool call value")
             return None
 
         if not isinstance(name, str):
-            logger.warning("response_template: malformed tool name: %r", name)
+            logger.warning("response_template: malformed tool name")
             return None
 
         if name not in tool_indices:
-            logger.warning("Model attempted to call undefined function: %s", name)
+            logger.warning("Model attempted to call an undefined function")
             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                 return None
 

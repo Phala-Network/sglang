@@ -36,6 +36,7 @@ from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
+from sglang.srt.utils.framework_log_privacy import safe_exception_trace
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -82,11 +83,7 @@ def _http_error_response(
 ) -> Response:
     """Render an HTTP exception, keeping its status and headers (e.g. Retry-After)."""
     if error.status_code >= 500:
-        # The client only sees a generic message, so the detail is kept here.
-        logger.error(
-            f"Cohere embedding request failed with HTTP {error.status_code}: "
-            f"{error.detail}, {rid=}"
-        )
+        logger.error("Cohere embedding request failed with HTTP %d", error.status_code)
     return create_error_response(
         str(error.detail), error.status_code, headers=error.headers
     )
@@ -112,8 +109,10 @@ def render_request_errors(handler):
         # FastAPI raises itself when the request body cannot be read.
         except StarletteHTTPException as error:
             return _http_error_response(error)
-        except Exception:
-            logger.exception("Error handling Cohere embedding request")
+        except Exception as e:
+            logger.error(
+                "Error handling Cohere embedding request (%s)", safe_exception_trace(e)
+            )
             return create_error_response("Internal server error", 500)
 
     return wrapped

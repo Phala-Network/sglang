@@ -11,16 +11,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""CUDA core dump and py-spy dump utilities."""
+"""CUDA core dump utilities."""
 
 from __future__ import annotations
 
-import ctypes
 import logging
 import os
 import platform
-import subprocess
-import sys
 import time
 from errno import ENXIO
 from pathlib import Path
@@ -28,25 +25,17 @@ from typing import List
 
 import psutil
 
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
+
 logger = logging.getLogger(__name__)
 
-# Yama's prctl option and "any process" value, from <linux/prctl.h>.
-_PR_SET_PTRACER = 0x59616D61
-_PR_SET_PTRACER_ANY = ctypes.c_ulong(-1)
 
-
-def allow_pyspy_attach() -> None:
-    """Let any same-user process ptrace this one under Yama ptrace_scope=1."""
-    if sys.platform != "linux":
-        return
+def _best_effort_error(message, *args):
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        if libc.prctl(_PR_SET_PTRACER, _PR_SET_PTRACER_ANY, 0, 0, 0) != 0:
-            logger.debug(
-                "prctl(PR_SET_PTRACER_ANY) failed: %s", os.strerror(ctypes.get_errno())
-            )
-    except (OSError, AttributeError) as e:
-        logger.debug("prctl(PR_SET_PTRACER_ANY) unavailable: %s", e)
+        logger.error(message, *args)
+    except Exception:
+        # Diagnostic output failure must not abort later recovery or targets.
+        pass
 
 
 def _resolve_cuda_coredump_pipe_path(proc: psutil.Process) -> Path:
@@ -87,35 +76,10 @@ def collect_scheduler_processes() -> List[psutil.Process]:
     ]
 
 
-def pyspy_dump_schedulers(scheduler_only=False):
-    """py-spy dump on all scheduler in a local node."""
-    if scheduler_only:
-        procs = collect_scheduler_processes()
-        if not procs:
-            logger.error("No sglang scheduler processes found for py-spy dump.")
-            return
-        pids = [proc.pid for proc in procs]
-    else:
-        pids = [psutil.Process().pid]
-    for pid in pids:
-        for attempt, native_flag in enumerate(["--native", ""]):
-            try:
-                cmd = f"py-spy dump {native_flag} --pid {pid}".strip()
-                result = subprocess.run(
-                    cmd, shell=True, capture_output=True, text=True, check=True
-                )
-                logger.error(f"Pyspy dump for PID {pid} ({cmd}):\n{result.stdout}")
-                break
-            except subprocess.CalledProcessError as e:
-                logger.error(f"Pyspy failed ({cmd}). Error: {e.stderr}")
-                if attempt == 1:
-                    logger.error(f"All pyspy dump attempts failed for PID {pid}.")
-
-
 def trigger_cuda_user_coredump(scheduler_only=False):
     """Trigger CUDA user-induced GPU core dumps by writing to coredump pipes."""
     if os.environ.get("CUDA_ENABLE_USER_TRIGGERED_COREDUMP") != "1":
-        logger.error(
+        _best_effort_error(
             "CUDA user-triggered coredump is not enabled. Set "
             "CUDA_ENABLE_USER_TRIGGERED_COREDUMP=1 before CUDA initialization."
         )
@@ -123,42 +87,44 @@ def trigger_cuda_user_coredump(scheduler_only=False):
     if scheduler_only:
         procs = collect_scheduler_processes()
         if not procs:
-            logger.error("No sglang scheduler processes found for CUDA coredump.")
+            _best_effort_error("No sglang scheduler processes found for CUDA coredump.")
             return
     else:
         procs = [psutil.Process()]
 
     for proc in procs:
-        pipe_path = _resolve_cuda_coredump_pipe_path(proc)
         try:
+            pipe_path = _resolve_cuda_coredump_pipe_path(proc)
             fd = os.open(pipe_path, os.O_WRONLY | os.O_NONBLOCK)
             try:
                 os.write(fd, b"1")
             finally:
                 os.close(fd)
-            logger.error(
-                "Triggered CUDA user coredump for PID %s via %s",
+            _best_effort_error(
+                "Triggered CUDA user coredump (pid=%s)",
                 proc.pid,
-                pipe_path,
             )
         except FileNotFoundError:
-            logger.error(
-                "CUDA coredump pipe not found for PID %s: %s. Ensure "
+            _best_effort_error(
+                "CUDA coredump pipe not found (pid=%s). Ensure "
                 "CUDA_ENABLE_USER_TRIGGERED_COREDUMP=1 was set before this "
                 "process initialized CUDA.",
                 proc.pid,
-                pipe_path,
             )
         except OSError as e:
             if e.errno == ENXIO:
-                logger.error(
-                    "CUDA coredump pipe has no reader for PID %s: %s",
+                _best_effort_error(
+                    "CUDA coredump pipe has no reader (pid=%s)",
                     proc.pid,
-                    pipe_path,
                 )
             else:
-                logger.exception(
-                    "Failed to trigger CUDA user coredump for PID %s via %s",
+                _best_effort_error(
+                    "Failed to trigger CUDA user coredump (pid=%s, type=%s)",
                     proc.pid,
-                    pipe_path,
+                    safe_exception_type(e),
                 )
+        except psutil.Error as e:
+            _best_effort_error(
+                "Failed to resolve CUDA coredump target (type=%s)",
+                safe_exception_type(e),
+            )

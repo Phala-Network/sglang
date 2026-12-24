@@ -30,6 +30,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from sglang.kernels.arch import current_arch
+from sglang.srt.utils import is_confidential_compute
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.communication.all_reduce import Communicator
@@ -460,6 +461,9 @@ def _on_all_ranks(group: ProcessGroup, value: bool) -> bool:
 
 
 def _device_has_multicast(device: torch.device) -> bool:
+    if is_confidential_compute():
+        return False
+
     from torch._C._autograd import DeviceType
     from torch._C._distributed_c10d import _SymmetricMemory
 

@@ -80,9 +80,7 @@ def add_http_request_metrics_middleware(app):
         if metrics is None:
             return await call_next(request)
 
-        # With recording all requests, we have the risk of high cardinality if requests have arbitrary unhandled paths.
-        # But given that SGLang engines with metrics enabled are usually behind routers this looks safe.
-        path, is_handled_path = _get_fastapi_request_path(request)
+        path, _ = _get_fastapi_request_path(request)
         method = request.method
         routing_key = request.headers.get(ROUTING_KEY_HEADER)
 
@@ -114,6 +112,6 @@ def _get_fastapi_request_path(request) -> Tuple[str, bool]:
     for route in request.app.routes:
         match, child_scope = route.matches(request.scope)
         if match == Match.FULL:
-            return getattr(route, "path", request.url.path), True
+            return getattr(route, "path", None) or "unmatched", True
 
-    return request.url.path, False
+    return "unmatched", False

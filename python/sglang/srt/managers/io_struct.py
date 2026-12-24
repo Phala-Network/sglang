@@ -249,6 +249,14 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
             )
 
 
+def _validate_lora_input(obj):
+    if isinstance(obj.lora_path, list):
+        if len(obj.lora_path) != obj.batch_size:
+            raise ValueError("lora_path list length must match batch size")
+        if obj.is_single:
+            obj.lora_path = obj.lora_path[0]
+
+
 @dataclass
 class GenerateReqInput:
     # Request ID(s). If omitted, generated during normalization. For batch
@@ -544,6 +552,7 @@ class GenerateReqInput:
         """
         self._validate_inputs()
         self._determine_batch_size()
+        _validate_lora_input(self)
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
@@ -1299,6 +1308,7 @@ class GenerateReqInput:
 
 
 class TokenizedGenerateReqInput(BaseReq, kw_only=True):
+    client_rid: Optional[str] = None
     input_text: Optional[Union[str, List[Union[str, List[str]]]]]
     # The input token ids
     input_ids: Optional[array]  # Optional[array[int]]
@@ -1629,6 +1639,8 @@ class EmbeddingReqInput:
 
         if not self.is_single:
             self._validate_mm_batch_lengths()
+        else:
+            _validate_lora_input(self)
 
         # Fill in default arguments
         if self.is_single:
@@ -1805,6 +1817,7 @@ class EmbeddingReqInput:
 
 
 class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
+    client_rid: Optional[str] = None
     input_text: Optional[Union[str, List[Union[str, List[str]]]]]
     # The input token ids
     input_ids: Optional[array]  # array[int]
@@ -2377,10 +2390,35 @@ class ContinueGenerationReqInput(BaseReq, kw_only=True):
     control_id: Optional[str] = None
 
 
+class ReleaseAbortAliasReq(BaseReq, kw_only=True):
+    """An owner has received the terminal output for this internal ID."""
+
+    client_rid: str
+
+
 class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
     """Sent by each tokenizer worker on startup to register its IPC name with the router."""
 
     worker_ipc_name: str
+    pid: int
+
+
+class ClearPreprocessCacheReq(BaseReq, kw_only=True):
+    """Ask the router to clear every worker's multimodal preprocess cache."""
+
+    control_id: str
+
+
+class ClearPreprocessCacheBroadcastReq(BaseReq, kw_only=True):
+    """Sent by the router to every worker, which returns it once cleared."""
+
+    control_id: str
+
+
+class ClearPreprocessCacheReqOutput(BaseReq, kw_only=True):
+    control_id: str
+    success: bool
+    message: str = ""
 
 
 class PauseContinueBroadcastReq(BaseReq, kw_only=True):
@@ -2767,7 +2805,14 @@ class AbortReq(BaseReq, kw_only=True):
 
     def matches(self, rid: str) -> bool:
         """Whether this abort targets the request `rid`."""
-        return self.abort_all or rid.startswith(self.rid)
+        if self.abort_all:
+            return True
+        if not self.rid:
+            return False
+        if rid == self.rid:
+            return True
+        suffix = rid.removeprefix(self.rid + "_")
+        return suffix != rid and suffix.isascii() and suffix.isdecimal()
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):

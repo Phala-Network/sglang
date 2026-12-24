@@ -3,7 +3,6 @@ import asyncio
 import logging
 import math
 from typing import Any, Optional
-from urllib.parse import urlsplit
 
 import msgspec
 
@@ -73,17 +72,6 @@ def _epochal_location(location: str | dict[str, Any] | None) -> Any:
     if country is not None:
         place["country"] = country
     return place
-
-
-def _log_origin(url: str) -> str:
-    # A page URL can carry userinfo and a signed query, which ``hostname`` drops;
-    # a malformed one must not abort the whole batch from a log line.
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname
-    except ValueError:
-        return "<invalid-url>"
-    return f"{parts.scheme}://{host}" if host else "<unknown-host>"
 
 
 def _page_error(
@@ -223,9 +211,8 @@ class EpochalClient(SearchClient):
                 if isinstance(page, SearchClientError) and page.status_code:
                     status_code = page.status_code
                     logged = f"{kind} (HTTP {status_code})"
-                # The failure detail can quote the request, so the log gets the
-                # origin and the kind of failure, never the URL or its query.
-                logger.warning("Web fetch failed for %s: %s", _log_origin(url), logged)
+                # The URL and the failure detail can quote the request.
+                logger.warning("Web fetch failed: %s", logged)
                 # asyncio.TimeoutError stringifies to "", which a caller would
                 # read back as "no error".
                 page = _page_error(url, str(page) or kind, status_code=status_code)
@@ -239,17 +226,13 @@ class EpochalClient(SearchClient):
             if self.is_keyless:
                 logger.warning(
                     "Web search rejected keyless access; set EPOCHAL_API_KEY on "
-                    "this server: %s",
-                    error,
+                    "this server"
                 )
             else:
-                logger.warning(
-                    "Web search rejected EPOCHAL_API_KEY on this server: %s", error
-                )
+                logger.warning("Web search rejected EPOCHAL_API_KEY on this server")
         elif status == 429 and self.is_keyless:
             logger.warning(
                 "Web search keyless rate limit reached; set EPOCHAL_API_KEY on "
-                "this server for higher limits: %s",
-                error,
+                "this server for higher limits"
             )
         return error

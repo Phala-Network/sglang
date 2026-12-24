@@ -1,6 +1,8 @@
 import copy
+import errno
 import gc
 import glob
+import os
 import pickle
 import sys
 import unittest
@@ -393,6 +395,30 @@ class TestShmPointerFailureCleanup(CustomTestCase):
         with self.assertRaises(FileNotFoundError):
             shared_memory.SharedMemory(name=name)
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux tmpfs writes")
+    def test_partial_writes_continue_and_a_full_tmpfs_leaves_no_segment(self):
+        tensor = torch.arange(4096, dtype=torch.int32)
+        pwrite, names = os.pwrite, []
+
+        def short_write(fd, data, offset):
+            return pwrite(fd, data[:5000], offset)
+
+        def full_after_first_write(fd, data, offset):
+            names.append(os.path.basename(os.readlink(f"/proc/self/fd/{fd}")))
+            if offset:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return short_write(fd, data, offset)
+
+        with patch("sglang.srt.managers.mm_utils.os.pwrite", short_write):
+            pointer = pickle.loads(pickle.dumps(ShmPointerMMData(tensor)))
+        self.assertTrue(torch.equal(pointer.materialize(), tensor))
+
+        with patch("sglang.srt.managers.mm_utils.os.pwrite", full_after_first_write):
+            sent = _wrap_shm_or_inline(tensor)
+        self.assertTrue(torch.equal(sent, tensor))
+        self.assertEqual(len(names), 2)
+        self.assertFalse(os.path.exists(f"/dev/shm/{names[0]}"))
+
 
 class TestModelSpecificDataShmWrap(CustomTestCase):
     """The opt-in SHM wrap of ``model_specific_data`` (crop tiles).
@@ -599,6 +625,25 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
 
 
 class TestShmRequestFailureConsensus(CustomTestCase):
+    def test_multimodal_failure_excludes_rid_and_diagnostic(self):
+        rid = "private-multimodal-rid"
+        sentinel = "private-image-url-sentinel"
+        req = _request(torch.ones(1), rid=rid)
+
+        def reject(inputs):
+            raise ValueError(sentinel)
+
+        with self.assertLogs(
+            "sglang.srt.managers.scheduler_components.request_receiver", "ERROR"
+        ) as logs:
+            _receiver(reject)._finalize_shm_features([req])
+        self.assertIsInstance(req.mm_inputs, MMInputsProcessError)
+        output = "".join(logs.output) + str(req.mm_inputs)
+        self.assertIn("Failed to prepare multimodal features", output)
+        self.assertNotIn(rid, output)
+        self.assertNotIn(sentinel, output)
+        self.assertIsNone(logs.records[0].exc_info)
+
     def test_local_materialization_failure_becomes_request_error(self):
         req = _request(_failed_pointer())
         parallel = SimpleNamespace(attn_dp_enabled=False, tp_size=1)

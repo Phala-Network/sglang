@@ -407,7 +407,7 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
         old_generation = owner.generation
         cache.clear()
         (reclaim,) = cache.lookup_or_claim_many(
-            ["key"], abandoned_generation=old_generation
+            ["key"], claim_generation=old_generation
         )
         self.assertTrue(reclaim.should_compute)
         self.assertEqual(reclaim.generation, old_generation)

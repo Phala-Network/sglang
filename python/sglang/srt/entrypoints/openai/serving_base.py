@@ -4,8 +4,10 @@ import asyncio
 import json
 import logging
 from abc import ABC, abstractmethod
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
+import anyio
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
@@ -17,12 +19,45 @@ from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability, get_serving, get_spec
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dfly_validation import resolve_hy4_dfly_sampling_defaults
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.json_response import ORJSONResponse, loads_json
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
+
+
+class GenerationStreamingResponse(StreamingResponse):
+    """Close owned generators even if ASGI send fails while they are at yield."""
+
+    def __init__(self, content, *, generation=None, **kwargs):
+        super().__init__(content, **kwargs)
+        self.generation = generation
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._close_generators()
+
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            # Release generation before Starlette runs delayed background tasks.
+            await self._close_generators()
+
+    async def _close_generators(self):
+        # Starlette may cancel the stream's AnyIO scope on disconnect.
+        # Shield awaited cleanup from that scope, then propagate cancellation.
+        with anyio.CancelScope(shield=True):
+            async with AsyncExitStack() as stack:
+                # Close events before generation, even if one close fails or
+                # streaming never starts (for example response.start fails).
+                if self.generation is not None:
+                    stack.push_async_callback(self.generation.aclose)
+                stack.push_async_callback(self.body_iterator.aclose)
 
 
 def request_chat_template_error(
@@ -54,7 +89,16 @@ def request_chat_template_error(
     )
 
 
-# Base class for specific endpoint handlers
+def split_model_parameter(model: str, served: str) -> Tuple[str, Optional[str]]:
+    # Match the full name first because object-storage URIs contain colons.
+    if model == served or ":" not in model:
+        return model, None
+    if model.startswith(f"{served}:"):
+        return served, model[len(served) + 1 :]
+    base, _, suffix = model.partition(":")
+    return base, suffix
+
+
 class OpenAIServingBase(ABC):
     """Abstract base class for OpenAI endpoint handlers"""
 
@@ -80,26 +124,12 @@ class OpenAIServingBase(ABC):
         )
 
     def _parse_model_parameter(self, model: str) -> Tuple[str, Optional[str]]:
-        """Parse 'base-model:adapter-name' syntax to extract LoRA adapter.
-
-        Returns (base_model, adapter_name), preserving an exact served model
-        name even when it contains colons (e.g. an object-storage URI).
-        """
-        if ":" not in model:
-            return model, None
-
-        served_model_name = self.tokenizer_manager.served_model_name
-        if model == served_model_name:
-            return model, None
-
-        # Match the full served name before splitting URI schemes like s3://.
-        if model.startswith(f"{served_model_name}:"):
-            base_model = served_model_name
-            adapter_name = model[len(served_model_name) + 1 :]
-        else:
-            base_model, adapter_name = model.split(":", 1)
-
-        return base_model.strip(), adapter_name.strip() or None
+        base, suffix = split_model_parameter(
+            model, self.tokenizer_manager.served_model_name
+        )
+        if suffix is None:
+            return base, None
+        return base.strip(), suffix.strip() or None
 
     def _resolve_lora_path(
         self,
@@ -168,17 +198,17 @@ class OpenAIServingBase(ABC):
                 err_type="BadRequest",
                 status_code=400,
             )
-        except DS32EncodingError as e:
-            logger.info(f"DS32EncodingError: {e}")
+        except DS32EncodingError:
+            logger.info("DS32EncodingError")
             return self.create_error_response(
-                message=str(e),
+                message="Invalid message encoding",
                 err_type="BadRequest",
                 status_code=400,
             )
         except Exception as e:
-            logger.exception(f"Error in request: {e}")
+            logger.error("OpenAI request failed (type=%s)", safe_exception_type(e))
             return self.create_error_response(
-                message=f"Internal server error: {str(e)}",
+                message="Internal server error",
                 err_type="InternalServerError",
                 status_code=500,
             )
@@ -289,7 +319,7 @@ class OpenAIServingBase(ABC):
                 else None
             )
         except json.JSONDecodeError as e:
-            logger.exception(f"Error in request: {e}")
+            logger.warning("Invalid custom labels (%s)", safe_exception_type(e))
             raw_labels = None
 
         if isinstance(raw_labels, dict):

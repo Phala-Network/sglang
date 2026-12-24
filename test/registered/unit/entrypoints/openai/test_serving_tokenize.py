@@ -93,6 +93,20 @@ class TestTokenizeFormattingOptions(CustomTestCase):
         )
         return OpenAIServingTokenize(tm, templates)
 
+    def test_tokenize_internal_error_is_private(self):
+        serving = self._serving()
+        serving.tokenizer_manager.tokenizer.encode = Mock(
+            side_effect=RuntimeError("CANARY_TOKENIZER_ERROR")
+        )
+        with self.assertLogs(
+            "sglang.srt.entrypoints.openai.serving_tokenize", level="ERROR"
+        ) as logs:
+            status, message = _tokenize(serving, prompt="CANARY_PROMPT")
+        self.assertEqual(status, 500)
+        self.assertEqual(message, "Internal server error during tokenization")
+        self.assertNotIn("CANARY_", "".join(logs.output))
+        self.assertTrue(all(record.exc_info is None for record in logs.records))
+
     def test_formatting_options(self):
         turn = "<user> hi </s> <assistant> call lookup Paris hello </s>"
         expected = {

@@ -21,6 +21,7 @@ import pickle
 import sys
 import time
 import unittest
+import weakref
 from array import array
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -334,6 +335,7 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     tm.server_args.dp_size = 1
     tm.disaggregation_mode = "none"
     tm.rid_to_state = {}
+    tm._engine_owners = weakref.WeakValueDictionary()
     tm.pending_aborts = PendingAbortTable()
     tm.encoder_dispatch_ready = {}
     tm.enable_metrics = False
@@ -561,6 +563,213 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
             await self.tm._handle_abort_finish_reason(out, state, is_stream=False)
         self.assertEqual(ctx.exception.status_code, 502)
         self.assertNotIn(state.obj.rid, self.tm.rid_to_state)
+
+
+class TestRequestLogPrivacy(CustomTestCase):
+    def test_framework_filter_removes_exception_and_access_fields(self):
+        import logging
+
+        from sglang.srt.utils.framework_log_privacy import FrameworkPrivacyFilter
+
+        secret = "framework-private-7a33"
+        for name in ("uvicorn.access", "granian", "urllib3.connectionpool"):
+            record = logging.LogRecord(
+                name,
+                logging.ERROR,
+                __file__,
+                1,
+                "failed %s",
+                (secret,),
+                (ValueError, ValueError(secret), None),
+            )
+            record.color_message = record.exc_text = record.stack_info = secret
+            record.request_line = record.client_addr = record.body = secret
+            privacy = FrameworkPrivacyFilter()
+            privacy.filter(record)
+            privacy.filter(record)
+            self.assertNotIn(secret, logging.Formatter().format(record))
+            self.assertNotIn(secret, repr(vars(record)))
+
+    @staticmethod
+    def _sentinels():
+        return {
+            name: f"private_{name}_f2a78d"
+            for name in (
+                "prompt",
+                "rid",
+                "tool",
+                "parameter",
+                "salt",
+                "media",
+                "adapter",
+                "error",
+            )
+        }
+
+    def test_request_failure_and_drain(self):
+        import subprocess
+
+        # A child process captures native writes to both descriptors and keeps
+        # the deployed global logging and exception hooks out of the test runner.
+        child = subprocess.run(
+            [sys.executable, __file__, "TestRequestLogPrivacy.run_failure_and_drain"],
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+        output = child.stdout + child.stderr
+        self.assertEqual(child.returncode, 0, output)
+        for marker in (
+            "Gracefully exiting",
+            "Reloading evicted adapter",
+            "retract_victim",
+            "Dropped the text",
+            "structure constraint",
+            "copy-worker",
+            "Uncaught exception",
+            "Unraisable exception",
+            "Async task failed",
+            "Python warning",
+            "Dynamic tokenization failed",
+        ):
+            self.assertIn(marker, output)
+        for secret in self._sentinels().values():
+            self.assertNotIn(secret, output)
+        self.assertNotIn("Traceback", output)
+
+    def run_failure_and_drain(self):
+        import logging
+        import sys
+        import threading
+        import warnings
+
+        from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
+        from sglang.srt.function_call.function_call_parser import FunctionCallParser
+        from sglang.srt.managers.async_dynamic_batch_tokenizer import (
+            AsyncDynamicbatchTokenizer,
+        )
+        from sglang.srt.managers.detokenizer_manager import DetokenizerManager
+        from sglang.srt.managers.incremental_detokenize import DetokenizeState
+        from sglang.srt.managers.schedule_batch import retract_victim
+        from sglang.srt.managers.tokenizer_manager import ServerStatus
+        from sglang.srt.utils.log_utils import configure_logger
+
+        secrets = self._sentinels()
+        rid = secrets["rid"]
+        name = secrets["adapter"]
+        tm = _make_tm_for_generate(self, enable_lora=True)
+        ref = LoRARef(lora_name=name, lora_path="/example/adapter")
+        tm.lora_ref_cache = {name: ref}
+
+        async def reload_adapter(request):
+            await tm.lora_registry.register(ref)
+            return SimpleNamespace(success=True)
+
+        tm.load_lora_adapter = reload_adapter
+
+        def fail():
+            raise ValueError(secrets["error"])
+
+        async def drive():
+            obj = GenerateReqInput(
+                text=secrets["prompt"],
+                rid=rid,
+                lora_path=name,
+                cache_salt=secrets["salt"],
+                image_data="https://example.invalid/" + secrets["media"],
+            )
+            obj.normalize_batch_and_arguments()
+            tm._init_req_state(obj)
+            await tm._validate_and_resolve_lora(obj)
+            self.assertEqual(obj.lora_id, ref.lora_id)
+            tool = Tool(
+                function={
+                    "name": secrets["tool"],
+                    "strict": True,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {},
+                        "required": [secrets["parameter"]],
+                    },
+                }
+            )
+            parser = FunctionCallParser([tool], "kimi_k3")
+            for choice in (
+                "required",
+                ToolChoice(function={"name": secrets["tool"] + "_missing"}),
+            ):
+                with contextlib.suppress(ValueError):
+                    parser.get_structure_constraint(choice)
+            victim = SimpleNamespace(rid=rid, beam_group=None, request_finish=Mock())
+            self.assertFalse(
+                retract_victim(
+                    victim,
+                    request_retirer=SimpleNamespace(retract=lambda *a, **kw: False),
+                    evict_for_req_count=1,
+                )
+            )
+            victim.request_finish.assert_called_once()
+            detokenizer = SimpleNamespace(vocab_size=42, detokenize_state_table={})
+            batch = SimpleNamespace(
+                rids=[rid], detokenize_headers=None, beam_search_output=None
+            )
+            self.assertEqual(
+                DetokenizerManager._update_detokenize_states(detokenizer, batch), [None]
+            )
+            with envs.SGLANG_IS_IN_CI.override(False):
+                DetokenizeState._check_continuity(
+                    rid=rid, num_received=1, num_new=1, completion_tokens=4
+                )
+            tm.server_status = ServerStatus.Up
+            tm.gracefully_exit = True
+            tm._subprocess_watchdog = None
+            tm.tokenizer_ipc_name = "worker"
+            tm._server_stop_hook = Mock()
+            tm.asyncio_tasks = set()
+
+            async def drain(_):
+                tm._handle_abort_req(_make_abort_req(rid))
+                await asyncio.gather(*tm._lora_release_tasks)
+                self.assertNotIn(rid, tm.rid_to_state)
+
+            with (
+                patch("sglang.srt.managers.tokenizer_manager.asyncio.sleep", drain),
+                patch("sglang.srt.managers.tokenizer_manager.kill_process_tree"),
+            ):
+                await tm.sigterm_watchdog()
+            tm._server_stop_hook.assert_called_once()
+            loop = asyncio.get_running_loop()
+            configure_logger(SimpleNamespace(log_level="info"))
+            warnings.warn(secrets["prompt"], UserWarning)
+            tokenizer = AsyncDynamicbatchTokenizer(Mock(side_effect=ValueError(rid)))
+            results = await asyncio.gather(
+                tokenizer.encode(rid), tokenizer.encode("other"), return_exceptions=True
+            )
+            self.assertEqual(
+                [str(error) for error in results], ["Tokenization failed"] * 2
+            )
+            loop.call_exception_handler(
+                {"message": rid, "exception": ValueError(secrets["error"])}
+            )
+
+        root = logging.getLogger()
+        with (
+            warnings.catch_warnings(),
+            patch.object(root, "handlers", []),
+            patch.object(root, "level", root.level),
+            patch.object(sys, "excepthook"),
+            patch.object(sys, "unraisablehook"),
+            patch.object(threading, "excepthook"),
+        ):
+            configure_logger(SimpleNamespace(log_level="info"))
+            asyncio.run(drive())
+            thread = threading.Thread(target=fail, name="copy-worker")
+            thread.start()
+            thread.join()
+            sys.excepthook(ValueError, ValueError(secrets["error"]), None)
+            sys.unraisablehook(
+                SimpleNamespace(exc_value=ValueError(secrets["error"]), object=rid)
+            )
 
 
 class TestRidToStateCleanupOnAbort(CustomTestCase):
@@ -1311,6 +1520,7 @@ def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
 
 def _make_generate_obj(rid, is_single):
     obj = MagicMock(spec=GenerateReqInput)
+    obj.lora_id = None
     obj.routed_dp_rank = None
     obj.is_single = is_single
     obj.rid = rid
@@ -1519,6 +1729,45 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
     over-context request) used to leak those entries permanently.
     """
 
+    def test_batch_close_releases_inner_generator(self):
+        tm = _make_tm_for_generate(self)
+        closed = asyncio.Event()
+
+        async def responses(*args):
+            try:
+                yield "first"
+                yield "second"
+            finally:
+                closed.set()
+
+        tm._handle_batch_request = responses
+
+        async def drive():
+            stream = tm.generate_request(
+                _make_generate_obj(["a", "b"], is_single=False)
+            )
+            self.assertEqual(await anext(stream), "first")
+            await stream.aclose()
+            self.assertTrue(closed.is_set())
+
+        asyncio.run(drive())
+
+    def test_context_check_precedes_media(self):
+        tm = _make_tm_for_generate(self)
+        tm.model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[]))
+        tm.mm_processor = Mock()
+        tm.max_req_input_len = 4
+        tm._validate_mm_limits = Mock(
+            side_effect=AssertionError("started media processing")
+        )
+        obj = GenerateReqInput(
+            input_ids=list(range(10)), image_data="https://example.invalid/media"
+        )
+        obj.normalize_batch_and_arguments()
+        with self.assertRaises(ValueError):
+            asyncio.run(tm._tokenize_one_request(obj))
+        tm._validate_mm_limits.assert_not_called()
+
     def test_batch_failure_before_dispatch_cleans_up_all(self):
         tm = _make_tm_for_generate(self)
         rids = ["b0", "b1", "b2"]
@@ -1624,6 +1873,20 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
             asyncio.run(drive())
         self.assertEqual(tm.unsent_to_ranks.totals()[0], (0, 0))
         self.assertFalse(tm.rid_to_state)
+
+    def test_invalid_thinking_budget_rejected_before_dispatch(self):
+        tm = _make_tm_for_generate(self)
+        with get_context().override_server_args(enable_strict_thinking=True):
+            for value in (-1, False, True, 1.5, "3"):
+                with self.subTest(value=value):
+                    obj = GenerateReqInput(
+                        text="hello", sampling_params={}, max_thinking_tokens=value
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, "max_thinking_tokens must be a nonnegative integer"
+                    ):
+                        asyncio.run(tm.generate_request(obj).__anext__())
+                    self.assertFalse(tm.rid_to_state)
 
     def test_thinking_budget_rejects_runtime_without_strict_thinking(self):
         tm = _make_tm_for_generate(self)
@@ -2160,11 +2423,11 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
                                 )
                             )
                             self.assertEqual(received.mm_inputs.mm_items[0].hash, 123)
-                        state = tm.rid_to_state[received.rid]
+                        state = tm._engine_owner(received.rid, finished=False)
                         self.assertTrue(state.dispatched)
                         self.assertTrue(state.abort_sent)
                         await tm._handle_batch_output(
-                            _make_batch_str_output(received.rid)
+                            _make_batch_str_output(received.rid), engine_ids=True
                         )
                     tm.cuda_vmm_feature_transport.cancel_for_dispatch.assert_not_called()
                     tm.positional_embeds_transport.cancel_for_dispatch.assert_not_called()
@@ -2583,6 +2846,7 @@ class TestPendingAbortReplay(CustomTestCase):
         router.all_worker_ipcs = {"ipc_a", "ipc_b"}
         router.socket_mapping = Mock()
         router.pending_aborts = PendingAbortTable()
+        router.abort_aliases = {}
         router.pushed_to_ranks = PushedToRanks(num_dp_ranks=1)
         return router
 
@@ -2629,6 +2893,41 @@ class TestPendingAbortReplay(CustomTestCase):
 
         asyncio.run(drive())
 
+    def test_overlapping_public_ids_are_private_to_the_worker(self):
+        workers = [_make_tokenizer_manager(self) for _ in range(2)]
+        states = [_make_req_state("shared") for _ in workers]
+        router = self._make_router()
+        rows = []
+        for tm, state, ipc in zip(workers, states, ("ipc_a", "ipc_b")):
+            tm.tokenizer_ipc_name = ipc
+            tm.pushed_to_ranks = None
+            tm.rid_to_state["shared"] = state
+            row = tm._engine_request(_tokenized("shared"))
+            row.http_worker_ipc = ipc
+            rows.append(row)
+        self.assertEqual(len({row.rid for row in rows}), 2)
+        self.assertNotIn("shared", [row.rid for row in rows])
+        with self._sched_patch() as sent:
+            self._route_all(router, *rows, AbortReq(rid="shared", from_non_owner=True))
+        self.assertEqual(sent, rows)
+        with patch("sglang.srt.managers.tokenizer_manager.sock_send") as send:
+            workers[0].abort_request("shared")
+            abort = send.call_args.args[1]
+            self.assertTrue(abort.matches(rows[0].rid))
+            self.assertFalse(abort.matches(rows[1].rid))
+            for i, row in enumerate(rows):
+                batch = _make_batch_str_output(row.rid)
+                batch.output_strs = [f"answer-{i}"]
+                # Even a misrouted or replayed output cannot reach the other user.
+                for worker in workers:
+                    asyncio.run(worker._handle_batch_output(batch, engine_ids=True))
+                release = send.call_args.args[1]
+                self._route_all(router, release)
+                self.assertEqual(len(states[i].out_list), 1)
+                self.assertEqual(states[i].out_list[0]["text"], f"answer-{i}")
+                self.assertEqual(states[i].out_list[0]["meta_info"]["id"], "shared")
+        self.assertFalse(router.abort_aliases)
+
     def test_non_owner_abort_is_replayed_behind_the_late_generate(self):
         # The AbortReq comes from a real worker that does not hold the rid.
         tm = _make_tokenizer_manager(self)
@@ -2643,18 +2942,19 @@ class TestPendingAbortReplay(CustomTestCase):
 
         router = self._make_router()
         with self._sched_patch() as send:
-            self._route_all(router, abort, _tokenized("early"), _tokenized("early"))
+            first, second = _tokenized("first"), _tokenized("second")
+            first.client_rid = second.client_rid = "early"
+            self._route_all(router, abort, first, second)
         # One-shot: a second generate reusing the rid is not aborted.
         self.assertEqual(
             self._sched_kinds(send),
             [
-                ("AbortReq", "early"),
-                ("TokenizedGenerateReqInput", "early"),
-                ("AbortReq", "early"),
-                ("TokenizedGenerateReqInput", "early"),
+                ("TokenizedGenerateReqInput", "first"),
+                ("AbortReq", "first"),
+                ("TokenizedGenerateReqInput", "second"),
             ],
         )
-        self.assertFalse(send[2].from_non_owner)
+        self.assertFalse(send[1].from_non_owner)
         router.socket_mapping.send_output.assert_not_called()
 
 
@@ -2884,14 +3184,16 @@ class TestLoRARequestLifecycle(CustomTestCase):
             future = asyncio.get_running_loop().create_future()
             futures.append(future)
             if isinstance(packet, AbortReq):
-                tm._handle_abort_req(packet)
+                tm._handle_engine_abort(packet)
             else:
                 packet.unwrap_pickle_fields()
                 self.assertEqual(packet.lora_id, "adapter")
                 if packet.sampling_params.max_new_tokens == 0:
                     responders.append(
                         asyncio.create_task(
-                            tm._handle_batch_output(_make_batch_str_output(packet.rid))
+                            tm._handle_batch_output(
+                                _make_batch_str_output(packet.rid), engine_ids=True
+                            )
                         )
                     )
                 else:
@@ -2912,7 +3214,8 @@ class TestLoRARequestLifecycle(CustomTestCase):
                             responders.append(
                                 asyncio.create_task(
                                     tm._handle_batch_output(
-                                        _make_batch_str_output(packet.rid)
+                                        _make_batch_str_output(packet.rid),
+                                        engine_ids=True,
                                     )
                                 )
                             )
@@ -2947,7 +3250,7 @@ class TestLoRARequestLifecycle(CustomTestCase):
                     await asyncio.wait_for(pending.wait(), 3)
                     await asyncio.gather(*responders)
                     await asyncio.gather(*tm._lora_release_tasks)
-                    self.assertNotIn(samples[0].rid, tm.rid_to_state)
+                    self.assertIsNone(tm._engine_owner(samples[0].rid, finished=False))
                     self.assertEqual(references(), 2)
                     self.assertEqual(len(tm.rid_to_state), 2)
                     self.assertTrue(
@@ -3076,6 +3379,31 @@ class TestPriorityRange(CustomTestCase):
 
 class TestChatDisconnectAbort(CustomTestCase):
     """Regression tests for Issue #46517: Disconnected chat requests must abort on scheduler."""
+
+    def test_delayed_stream_cleanup_preserves_reused_rid(self):
+        async def drive(batch):
+            tm = _make_tokenizer_manager(self)
+            tm.abort_request = Mock()
+            obj = (
+                GenerateReqInput(input_ids=[[1], [2]], rid=["reused", "pending"])
+                if batch
+                else GenerateReqInput(input_ids=[1], rid="reused")
+            )
+            obj.normalize_batch_and_arguments()
+            tm._init_req_state(obj)
+            cleanup = tm.create_abort_task(obj)
+            replacement = tm.rid_to_state["reused"] = _make_req_state("reused")
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await cleanup()
+            if batch:
+                tm.abort_request.assert_called_once_with("pending")
+            else:
+                tm.abort_request.assert_not_called()
+            self.assertIs(tm.rid_to_state["reused"], replacement)
+
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                asyncio.run(drive(batch))
 
     def test_completed_stream_cleanup_preserves_prefix_related_request(self):
         """Finishing job must not abort job-1 when delayed response cleanup runs."""
@@ -3316,10 +3644,12 @@ class TestChatStreamDisconnect(CustomTestCase):
 
     @staticmethod
     def _make_raw_request():
-        raw = Mock()
-        raw.headers = {}
-        raw.is_disconnected = AsyncMock(return_value=False)
-        return raw
+        from starlette.requests import Request
+
+        async def receive():
+            await asyncio.Future()
+
+        return Request({"type": "http", "headers": []}, receive)
 
     async def _start_stream(self, tm, rid):
         """Return the StreamingResponse once the first chunk is ready."""
@@ -3403,8 +3733,7 @@ class TestChatStreamDisconnect(CustomTestCase):
         asyncio.run(drive())
 
     def test_closing_finished_stream_spares_prefix_related_request(self):
-        """Closing a stream whose request already finished must not abort
-        "job-1", which the scheduler would match against rid "job"."""
+        """Closing a finished stream must not send an abort for its old RID."""
         from starlette.requests import ClientDisconnect
 
         async def drive():

@@ -716,7 +716,12 @@ class InputMessageConstructionTestCase(CustomTestCase):
             seen_ids.append(req.input_ids)
             yield {"text": "ok", "meta_info": {}}
 
-        om = SimpleNamespace(served_model_name="m", tokenizer=et, generate_request=_gen)
+        om = SimpleNamespace(
+            served_model_name="m",
+            tokenizer=et,
+            generate_request=_gen,
+            enable_lora=False,
+        )
         ms = [{"role": "user", "content": "x"}]
         os = osrv.OllamaServing(om)
         for tk, tail in ((None, [99, 1]), (False, [99, 1, 2]), (True, [99, 1])):
@@ -1475,6 +1480,98 @@ def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, statu
             "code": status,
         }
     }
+
+
+@pytest.fixture
+def adapter_serving(response_serving):
+    from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
+
+    serving = response_serving(enabled=True)
+    manager = serving.tokenizer_manager
+    manager.enable_lora = True
+    manager.lora_registry = LoRARegistry([LoRARef(lora_name="demo", lora_path="/demo")])
+    return serving
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_adapter_continuation(adapter_serving, stream):
+    serving = adapter_serving
+    manager = serving.tokenizer_manager
+
+    async def run():
+        previous = None
+        for model in ("x:demo", None, "demo", "x"):
+            response = await create_response_result(
+                serving,
+                ResponsesRequest(
+                    model=model,
+                    input="next",
+                    previous_response_id=previous,
+                    stream=stream,
+                ),
+            )
+            assert response.status == "completed"
+            actual = manager.generate_request.call_args.args[0].lora_path
+            assert actual == (None if model == "x" else "demo")
+            previous = response.id
+        error = await serving.create_responses(
+            ResponsesRequest(model="x:missing", input="next")
+        )
+        assert error.status_code == 404
+        assert manager.generate_request.call_count == 4
+
+    asyncio.run(run())
+
+
+def test_prompt_failure_redacts_cause(response_serving, caplog):
+    serving = response_serving()
+    sentinel = "private-prompt-sentinel"
+
+    async def fail(*args, **kwargs):
+        raise ValueError(sentinel) from RuntimeError(sentinel)
+
+    serving._make_request = fail
+    response = asyncio.run(
+        serving.create_responses(ResponsesRequest(model="x", input=sentinel))
+    )
+    assert response.status_code == 400
+    assert "Prompt preprocessing failed" in caplog.text
+    assert sentinel not in caplog.text
+    assert sentinel.encode() not in bytes(response.body)
+
+
+def test_ollama_adapter_routes(adapter_serving):
+    from fastapi import HTTPException
+
+    from sglang.srt.entrypoints.ollama.protocol import (
+        OllamaChatRequest,
+        OllamaGenerateRequest,
+    )
+    from sglang.srt.entrypoints.ollama.serving import OllamaServing
+
+    manager = adapter_serving.tokenizer_manager
+    serving = OllamaServing(manager)
+
+    chat = OllamaChatRequest(model="x", messages=[dict(role="user", content="hi")])
+    generate = OllamaGenerateRequest(model="x", prompt="hi")
+    for handler, request in (
+        (serving.handle_chat, chat),
+        (serving.handle_generate, generate),
+    ):
+        for enabled, model, path in (
+            (False, "x:demo", None),
+            (True, "x", None),
+            (True, "x:latest", None),
+            (True, "x:demo", "demo"),
+        ):
+            manager.enable_lora = enabled
+            request.model, request.stream = model, False
+            asyncio.run(handler(request, None))
+            assert manager.generate_request.call_args.args[0].lora_path == path
+        request.model, request.stream = "x:missing", True
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(handler(request, None))
+        assert error.value.status_code == 404
 
 
 @pytest.mark.parametrize("stream", [False, True])

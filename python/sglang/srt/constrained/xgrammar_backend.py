@@ -49,6 +49,7 @@ from sglang.srt.constrained.utils import is_legacy_structural_tag
 from sglang.srt.function_call.glm4_moe_detector import glm47_thinking_grammar_prefix
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 _is_hip = is_hip()
 
@@ -132,12 +133,7 @@ class XGrammarGrammar(BaseGrammarObject):
             self.current_token = token
             accepted = self.matcher.accept_token(token)
             if not accepted:
-                # log for debugging
-                raise ValueError(
-                    f"Tokens not accepted: {token}\n"
-                    f"Accepted tokens: {self.accepted_tokens}\n"
-                    f"Key string: {self.key_string}"
-                )
+                raise ValueError("Token rejected by grammar")
             else:
                 self.accepted_tokens.append(token)
 
@@ -236,7 +232,7 @@ class XGrammarGrammar(BaseGrammarObject):
         return size if isinstance(size, int) else None
 
     def __repr__(self):
-        return f"XGrammarGrammar({self.key_string=}, {self.accepted_tokens=}, {self.current_token=})"
+        return f"XGrammarGrammar(accepted_count={len(self.accepted_tokens)})"
 
 
 class TokenizerNotSupportedError(Exception):
@@ -561,7 +557,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             json.decoder.JSONDecodeError,
             UnicodeDecodeError,
         ) as e:
-            logger.error(f"Hit invalid json_schema: {key_string=}, {e=}")
+            logger.error("Invalid XGrammar JSON schema (%s)", safe_exception_type(e))
             return InvalidGrammarObject(str(e))
         return self._from_context(ctx, key_string, GrammarStats(dispatch_type="json"))
 
@@ -571,7 +567,9 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             dispatch_type = "ebnf"
         except RuntimeError as ebnf_error:
             if not _XGRAMMAR_SUPPORTS_LARK:
-                logger.error(f"Hit invalid ebnf: {key_string=}, {ebnf_error=}")
+                logger.error(
+                    "Invalid XGrammar EBNF (%s)", safe_exception_type(ebnf_error)
+                )
                 return InvalidGrammarObject(str(ebnf_error))
             try:
                 ctx = self.grammar_compiler.compile_lark(key_string)
@@ -581,7 +579,10 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                     f"Failed to compile grammar as EBNF ({ebnf_error}) "
                     f"or Lark ({lark_error})"
                 )
-                logger.error(f"Hit invalid grammar: {key_string=}, {error_message}")
+                logger.error(
+                    "Invalid XGrammar EBNF and Lark grammar (%s)",
+                    safe_exception_type(lark_error),
+                )
                 return InvalidGrammarObject(error_message)
         return self._from_context(
             ctx, key_string, GrammarStats(dispatch_type=dispatch_type)
@@ -649,7 +650,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         try:
             ctx = self.grammar_compiler.compile_regex(key_string)
         except RuntimeError as e:
-            logger.error(f"Hit invalid regex: {key_string=}, {e=}")
+            logger.error("Invalid XGrammar regex (%s)", safe_exception_type(e))
             return InvalidGrammarObject(str(e))
         return self._from_context(ctx, key_string, GrammarStats(dispatch_type="regex"))
 
@@ -680,7 +681,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                     key_string = json.dumps(structural_tag)
                 ctx = self.grammar_compiler.compile_structural_tag(key_string)
         except (RuntimeError, json.decoder.JSONDecodeError) as e:
-            logger.error(f"Hit invalid structural_tag: {key_string=}, {e=}")
+            logger.error("Invalid XGrammar structural tag (%s)", safe_exception_type(e))
             return InvalidGrammarObject(str(e))
         return self._from_context(
             ctx, key_string, GrammarStats(dispatch_type="structural_tag")

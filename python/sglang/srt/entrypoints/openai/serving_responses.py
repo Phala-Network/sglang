@@ -146,6 +146,10 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
 from sglang.srt.utils import random_uuid
+from sglang.srt.utils.framework_log_privacy import (
+    safe_exception_trace,
+    safe_exception_type,
+)
 from sglang.srt.utils.json_response import ORJSONResponse, dumps_json, loads_json
 
 if TYPE_CHECKING:
@@ -680,6 +684,15 @@ class OpenAIServingResponses(OpenAIServingChat):
             names.update(registry.get_all_adapters().keys())
         return names
 
+    def _response_lora_path(self, request: ResponsesRequest) -> Optional[str]:
+        """The adapter ``request.model`` selects, or None for the base model."""
+        if not self.tokenizer_manager.enable_lora or request.model in (
+            None,
+            self.tokenizer_manager.served_model_name,
+        ):
+            return None
+        return self._resolve_lora_path(request.model, request.model)
+
     def _validate_model(self, model: Optional[str]) -> Optional[ORJSONResponse]:
         """Reject an unknown ``model``, as the Responses API does.
 
@@ -688,9 +701,16 @@ class OpenAIServingResponses(OpenAIServingChat):
         """
         if model is None:
             return None
-        base_model, _ = self._parse_model_parameter(model)
+        base_model, suffix = self._parse_model_parameter(model)
         known = self._known_model_names()
-        if model in known or base_model in known:
+        if model in known or (
+            base_model in known and not self.tokenizer_manager.enable_lora
+        ):
+            return None
+        if (
+            base_model == self.tokenizer_manager.served_model_name
+            and suffix in self.tokenizer_manager.lora_registry.get_all_adapters()
+        ):
             return None
         return self.create_error_response(
             message=f"The model '{model}' does not exist",
@@ -763,9 +783,11 @@ class OpenAIServingResponses(OpenAIServingChat):
         if request.model is None:
             # ``model`` is optional here and means "whatever is loaded", but the
             # chat request a turn renders and the response body both need a name.
-            request = request.model_copy(
-                update={"model": self.tokenizer_manager.served_model_name}
-            )
+            # A continuation stays on the adapter of the response it extends.
+            model = self.tokenizer_manager.served_model_name
+            if prev_response is not None and self.tokenizer_manager.enable_lora:
+                model = prev_response.model
+            request = request.model_copy(update={"model": model})
 
         # FIXME: If the engine is dead, raise an error
         # This is required for the streaming case
@@ -885,8 +907,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         except ResponseToolChoiceError as e:
             return self.create_error_response(str(e), param="tool_choice")
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
-            logger.exception("Error in preprocessing prompt inputs")
-            return self.create_error_response(f"{e} {e.__cause__}")
+            logger.error("Prompt preprocessing failed (%s)", safe_exception_type(e))
+            return self.create_error_response("Invalid prompt inputs")
 
         request_metadata = RequestResponseMetadata(request_id=request.request_id)
         if raw_request:
@@ -1184,6 +1206,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             stream=stream,
             rid=request.request_id,
             session_id=request.session_id,
+            lora_path=self._response_lora_path(request),
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
             bootstrap_host=request.bootstrap_host,
@@ -1441,7 +1464,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     finish_reason=meta_info.get("finish_reason") if meta_info else None,
                 )
             except ToolCallParseError as e:
-                logger.warning("Request %s: %s", request.request_id, e)
+                logger.warning("Tool call parsing failed (%s)", safe_exception_type(e))
                 return self.create_error_response(
                     str(e), err_type=e.error_type, status_code=500
                 )
@@ -1800,7 +1823,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 except ToolCallParseError:
                     raise
                 except Exception as e:
-                    logger.error("Tool call parsing error: %s", e)
+                    logger.error("Tool call parsing error (%s)", safe_exception_type(e))
             elif request._answer_or_tools_constrained and should_try_native:
                 content = parser.strip_answer_outer_markers(content)
 
@@ -1903,7 +1926,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     )
                 content = ""
         except Exception as e:
-            logger.error("Required tool JSON parse error: %s", e)
+            logger.error("Required tool JSON parse error (%s)", safe_exception_type(e))
         return content, calls
 
     def _make_response_output_items_with_harmony(
@@ -2815,8 +2838,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tool_adapter=tool_adapter,
             )
         except Exception as e:
-            logger.exception("Background request failed for %s", request.request_id)
-            response = self.create_error_response(str(e))
+            logger.error("Background request failed (%s)", safe_exception_type(e))
+            response = self.create_error_response("Background request failed")
 
         if isinstance(response, ORJSONResponse):
             # If the request has failed, update the status to "failed"
@@ -2891,7 +2914,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             try:
                 await task
             except asyncio.CancelledError:
-                logger.exception("Background task for %s was cancelled", response_id)
+                logger.warning("Background task was cancelled")
         return response
 
     def _make_invalid_id_error(self, response_id: str):
@@ -4041,9 +4064,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     for ev in _emit_tool_calls(opening):
                         yield ev
         except Exception as e:
-            logger.exception(
-                "Error while streaming /v1/responses %s", request.request_id
-            )
+            logger.error("Responses stream failed (%s)", safe_exception_type(e))
             failed = ResponsesResponse.from_request(
                 request,
                 sampling_params,
@@ -4059,7 +4080,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     if isinstance(e, ToolCallParseError)
                     else "server_error"
                 ),
-                "message": str(e),
+                "message": "Responses stream failed",
             }
             await self._store_claimed_response(request, failed, stream_owner)
             yield _send_event(
@@ -4167,6 +4188,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             remaining_min = max(0, minimum - context.num_output_tokens)
             adapted_request = GenerateReqInput(
                 input_ids=prompt_token_ids,
+                lora_path=adapted_request.lora_path,
                 sampling_params={
                     **sampling_params,
                     "max_new_tokens": room,
@@ -4298,7 +4320,7 @@ class OpenAIServingResponses(OpenAIServingChat):
     ) -> ORJSONResponse:
         """The error response a failed web tool turn answers with."""
         if isinstance(e, ToolCallParseError):
-            logger.warning("Request %s: %s", request.request_id, e)
+            logger.warning("Built-in web tools: a tool call did not parse")
             return self.create_error_response(
                 str(e), err_type=e.error_type, status_code=500
             )
@@ -4306,7 +4328,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             return self.create_error_response(str(e), param="tool_choice")
         if isinstance(e, (_ReplayedCallError, _MediaInputValidationError)):
             return self.create_error_response(str(e), param="input")
-        logger.exception("Request %s: built-in web tools failed", request.request_id)
+        logger.error("Built-in web tools failed (%s)", safe_exception_trace(e))
         return self.create_error_response(str(e))
 
     async def _create_web_tool_response(
@@ -4683,8 +4705,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ):
                     yield event
         except Exception as e:
-            logger.exception(
-                "Request %s: built-in web tool stream failed", request.request_id
+            logger.error(
+                "Built-in web tool stream failed (%s)", safe_exception_trace(e)
             )
             final_response = lifecycle_response("failed", emitted_items)
             final_response.error = {

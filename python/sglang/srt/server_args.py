@@ -746,6 +746,7 @@ def _declared_default(name: str):
 # display, log or dump of the configuration carries them.
 SERVER_ARGS_SECRET_FIELD_NAMES = frozenset(
     {
+        "random_seed",
         "api_key",
         "admin_api_key",
         "ssl_keyfile_password",
@@ -757,8 +758,8 @@ _REDACTED = "<redacted>"
 
 
 def redact_server_args_secrets(values: dict[str, Any]) -> dict[str, Any]:
-    """A copy of a server-args mapping with the credentials and the watermark
-    secrets replaced. An unset credential stays None, so readers can still
+    """Omit the shared sampling seed and replace credentials and watermark
+    secrets. An unset credential stays None, so readers can still
     tell whether one is configured."""
     return redact_watermark_secrets(
         {
@@ -768,6 +769,7 @@ def redact_server_args_secrets(values: dict[str, Any]) -> dict[str, Any]:
                 else value
             )
             for name, value in values.items()
+            if name != "random_seed"
         }
     )
 

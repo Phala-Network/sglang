@@ -31,6 +31,9 @@ from sglang.srt.managers.io_struct import (
     CheckWeightsReqOutput,
     ClearHiCacheReqInput,
     ClearHiCacheReqOutput,
+    ClearPreprocessCacheBroadcastReq,
+    ClearPreprocessCacheReq,
+    ClearPreprocessCacheReqOutput,
     CloseSessionReqInput,
     ContinueGenerationReqInput,
     DestroyWeightsUpdateGroupReqInput,
@@ -242,6 +245,10 @@ class TokenizerControlMixin:
             setattr(self, f"{name}_communicator", comm)
             dispatch_pairs.append((resp_type, comm.handle_recv))
             self._control_communicator_by_type[resp_type] = comm
+        self._preprocess_cache_clears: Dict[str, asyncio.Future] = {}
+        dispatch_pairs.append(
+            (ClearPreprocessCacheReqOutput, self._handle_preprocess_cache_cleared)
+        )
         dispatch_pairs.append(
             (ElasticControlOutput, self._handle_elastic_control_reply)
         )
@@ -397,9 +404,41 @@ class TokenizerControlMixin:
             FlushCacheReqInput(timeout_s=timeout_s)
         )
         result = next((reply for reply in results if not reply.success), results[0])
-        if result.success and self.mm_processor is not None:
+        if not result.success or self.mm_processor is None:
+            return result
+        if self.tokenizer_ipc_name is None:
             self.mm_processor.clear_preprocess_cache()
-        return result
+            return result
+        cleared = await self._clear_every_preprocess_cache()
+        return FlushCacheReqOutput(success=cleared.success, message=cleared.message)
+
+    async def _clear_every_preprocess_cache(
+        self: TokenizerManager,
+    ) -> ClearPreprocessCacheReqOutput:
+        """Clear the cache of every tokenizer worker; the router answers for all."""
+        control_id = uuid.uuid4().hex
+        reply = asyncio.get_running_loop().create_future()
+        self._preprocess_cache_clears[control_id] = reply
+        try:
+            self._dispatch_to_scheduler(ClearPreprocessCacheReq(control_id=control_id))
+            return await reply
+        finally:
+            del self._preprocess_cache_clears[control_id]
+
+    def _handle_preprocess_cache_cleared(
+        self: TokenizerManager, obj: ClearPreprocessCacheReqOutput
+    ) -> None:
+        # None when the flush that asked was cancelled.
+        reply = self._preprocess_cache_clears.get(obj.control_id)
+        if reply is not None and not reply.done():
+            reply.set_result(obj)
+
+    def _handle_clear_preprocess_cache(
+        self: TokenizerManager, obj: ClearPreprocessCacheBroadcastReq
+    ) -> None:
+        if self.mm_processor is not None:
+            self.mm_processor.clear_preprocess_cache()
+        self._dispatch_to_scheduler(obj)
 
     async def clear_hicache_storage(self: TokenizerManager) -> ClearHiCacheReqOutput:
         """Clear the hierarchical cache storage."""

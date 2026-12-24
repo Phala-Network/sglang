@@ -220,7 +220,8 @@ class TestDetokenizeState(CustomTestCase):
                 _output(sent, [("gone", [], None, False), ("kept", [6], None, False)])
             )
 
-        self.assertIn("rid='gone'", logs.output[0])
+        self.assertIn("Dropped the text", logs.output[0])
+        self.assertNotIn("gone", logs.output[0])
         self.assertEqual(out.output_strs, ["", "6."])
         self.assertEqual(out.http_worker_ipcs, [None, "worker-a"])
 
@@ -342,6 +343,219 @@ class TestDetokenizeState(CustomTestCase):
         ):
             out = detok.handle_batch_token_id_out(evicted_finish)
         self.assertEqual(out.finished_reasons[0], {"type": "stop", "matched": "E[0-9]"})
+
+
+class TestHTTPPrivacy(CustomTestCase):
+    """Check both log descriptors across the HTTP and tokenizer IPC boundary."""
+
+    prompt = "privateprompt43477"
+    answer = "privateanswer73922"
+    salt = "privatesalt33184"
+    caller_id = "privatecaller66904"
+    invalid = "privateinvalid72201"
+    tool = "privatetool87943"
+    parameter = "privateparam37201"
+
+    def test_http_logs_exclude_request_and_generated_content(self):
+        import os
+        import subprocess
+        import sys
+
+        child = subprocess.run(
+            [sys.executable, __file__, "TestHTTPPrivacy.run_http"],
+            env={
+                **os.environ,
+                "SGLANG_USE_CPU_ENGINE": "1",
+                "TOKENIZERS_PARALLELISM": "false",
+            },
+            capture_output=True,
+            timeout=240,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr.decode(errors="replace"))
+        for marker in (
+            self.prompt,
+            self.answer,
+            self.salt,
+            self.caller_id,
+            self.invalid,
+            self.tool,
+            self.parameter,
+        ):
+            self.assertNotIn(marker.encode(), child.stdout)
+            self.assertNotIn(marker.encode(), child.stderr)
+
+    def run_http(self):
+        import asyncio
+        import tempfile
+
+        from sglang.srt.entrypoints import http_server
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(self._exercise_routes(directory, http_server))
+
+    async def _exercise_routes(self, directory, http_server):
+        import asyncio
+        import contextlib
+
+        import httpx
+        import zmq.asyncio
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import WhitespaceSplit
+        from transformers import LlamaConfig, PreTrainedTokenizerFast
+
+        from sglang.srt.entrypoints.engine import init_tokenizer_manager
+        from sglang.srt.managers.io_struct import (
+            AbortReq,
+            RequestOutputStats,
+            async_sock_recv,
+            sock_send,
+            tokenized_requests,
+        )
+        from sglang.srt.runtime_context import publish
+        from sglang.srt.server_args import PortArgs, prepare_server_args
+        from sglang.srt.utils.log_utils import configure_logger
+
+        vocab = {"[UNK]": 0, self.prompt: 1, self.answer: 2, "[EOS]": 3}
+        tok = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+        tok.pre_tokenizer = WhitespaceSplit()
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=tok, unk_token="[UNK]", eos_token="[EOS]"
+        )
+        tokenizer.chat_template = "{% for m in messages %}{{ m.content }} {% endfor %}"
+        tokenizer.save_pretrained(directory)
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            vocab_size=len(vocab),
+            num_hidden_layers=1,
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            eos_token_id=3,
+        ).save_pretrained(directory)
+        args = prepare_server_args(
+            [
+                "--model-path",
+                directory,
+                "--served-model-name",
+                "local",
+                "--device",
+                "cpu",
+                "--log-level",
+                "info",
+            ]
+        )
+        args.resolve_once()
+        args.check_server_args()
+        publish(args, role="tokenizer")
+        configure_logger(args)
+        ports = PortArgs.init_new(args)
+        tm, templates = init_tokenizer_manager(args, ports)
+        tm.max_req_len = 2048
+        tm.max_req_input_len = 2047
+        detok = DetokenizerManager(args, ports)
+        http_server.set_global_state(http_server._GlobalState(tm, templates, {}))
+        app = http_server.app
+        app.server_args = args
+        app.is_single_tokenizer_mode = True
+        app.warmup_thread_kwargs = {}
+        abort = False
+        dispatched = 0
+
+        async def scheduler(socket):
+            nonlocal dispatched
+            while True:
+                msg = await async_sock_recv(socket)
+                for req in tokenized_requests(msg):
+                    self.assertIn(1, req.input_ids)
+                    dispatched += 1
+                    if abort:
+                        output = AbortReq(
+                            rid=req.rid,
+                            finished_reason={
+                                "type": "abort",
+                                "message": "Aborted",
+                                "status_code": 400,
+                            },
+                        )
+                    else:
+                        batch = _output(
+                            {}, [(req.rid, [2], _header([], ipc=None), True)], ipc=None
+                        )
+                        batch.request_stats = [
+                            RequestOutputStats(
+                                prompt_tokens=len(req.input_ids),
+                                cached_tokens=0,
+                                cached_tokens_details=None,
+                                retraction_count=0,
+                                image_tokens=0,
+                                audio_tokens=0,
+                                video_tokens=0,
+                                time_stats=None,
+                            )
+                        ]
+                        output = detok.handle_batch_token_id_out(batch)
+                    sock_send(detok.send_to_tokenizer, output)
+
+        messages = [{"role": "user", "content": self.prompt}]
+        parameters = {
+            "type": "object",
+            "properties": {self.parameter: {"type": "string"}},
+        }
+        tool = {
+            "type": "function",
+            "function": {"name": self.tool, "parameters": parameters},
+        }
+        cases = {
+            "/v1/chat/completions": dict(
+                messages=messages,
+                cache_salt=self.salt,
+                rid=self.caller_id,
+                tools=[tool],
+                tool_choice="none",
+            ),
+            "/v1/completions": dict(prompt=self.prompt, cache_salt=self.salt),
+            "/v1/responses": dict(input=self.prompt, store=False),
+            "/v1/messages": dict(messages=messages, max_tokens=8, cache_salt=self.salt),
+        }
+        with (
+            zmq.asyncio.Context() as ctx,
+            ctx.socket(zmq.PULL) as socket,
+            mock.patch.object(http_server, "_wait_and_warmup"),
+        ):
+            socket.connect(ports.scheduler_input_ipc_name)
+            task = asyncio.create_task(scheduler(socket))
+            try:
+                async with (
+                    http_server.lifespan(app),
+                    httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://test"
+                    ) as client,
+                ):
+                    for path, data in cases.items():
+                        for mode in ("success", "invalid", "abort"):
+                            abort = mode == "abort"
+                            body = {"model": "local", **data}
+                            if mode == "invalid":
+                                body["model"] = [self.invalid]
+                            result = await asyncio.wait_for(
+                                client.post(path, json=body), timeout=15
+                            )
+                            self.assertEqual(
+                                result.status_code,
+                                200 if mode == "success" else 400,
+                                (path, mode),
+                            )
+                            self.assertEqual(
+                                self.answer in result.text, mode == "success"
+                            )
+                            self.assertNotIn(self.invalid, result.text)
+                    self.assertEqual(dispatched, 8)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.srt.hf_transformers.mistral_utils import (
     uses_mistral_common_image_placeholders,
 )
+from sglang.srt.utils.framework_log_privacy import safe_exception_trace
 
 logger = logging.getLogger(__name__)
 
@@ -84,10 +85,10 @@ class OpenAIServingTokenize(OpenAIServingBase):
             )
         except ValueError as e:
             return self.create_error_response(str(e))
-        except Exception as e:
-            logger.error("Error during tokenization", exc_info=True)
+        except Exception:
+            logger.error("Error during tokenization")
             return self.create_error_response(
-                f"Internal server error during tokenization: {e}",
+                "Internal server error during tokenization",
                 err_type="InternalServerError",
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
@@ -158,11 +159,14 @@ class OpenAIServingTokenize(OpenAIServingBase):
             raise ValueError(
                 "Image chat tokenization requires the multimodal processor."
             )
-        mm_inputs = await mm_processor.process_mm_data_async(
-            image_data=image_data,
-            input_text=prompt_ids,
-            request_obj=None,
-        )
+        from sglang.srt.multimodal.media_errors import sanitize_media_errors
+
+        with sanitize_media_errors("Could not process media"):
+            mm_inputs = await mm_processor.process_mm_data_async(
+                image_data=image_data,
+                input_text=prompt_ids,
+                request_obj=None,
+            )
         return mm_inputs.input_ids
 
 
@@ -230,7 +234,7 @@ class OpenAIServingDetokenize(OpenAIServingBase):
 
             return DetokenizeResponse(text=text_out)
         except Exception as e:
-            logger.error("Error during detokenization", exc_info=True)
+            logger.error("Error during detokenization (%s)", safe_exception_trace(e))
             if "decode" in str(e).lower():
                 return self.create_error_response(
                     f"Error decoding tokens: {e}. Input tokens might be invalid for the model.",

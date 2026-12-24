@@ -11,7 +11,9 @@ register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 import asyncio
 import base64
 import binascii
+import errno
 import io
+import os
 import threading
 import traceback
 import unittest
@@ -109,6 +111,42 @@ class TestBadInputIsClientError(CustomTestCase):
 
 
 class TestBadInputDoesNotLeakMedia(CustomTestCase):
+    def test_image_source_os_error(self):
+        with (
+            patch(
+                "sglang.srt.multimodal.media_io.get_image_bytes",
+                side_effect=OSError(
+                    errno.EMFILE, "too many open files", "private-image.png"
+                ),
+            ),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            _StubProcessor._load_single_item(
+                "file:///private-image.png", Modality.IMAGE
+            )
+        self.assertIn(os.strerror(errno.EMFILE), str(ctx.exception))
+        self.assertNotIn(
+            "private-image.png", "".join(traceback.format_exception(ctx.exception))
+        )
+
+    def test_os_failure_during_pil_decode_stays_server_error(self):
+        image = Image.new("RGB", (1, 1))
+        with (
+            patch.object(
+                image,
+                "load",
+                side_effect=OSError(
+                    errno.ENOMEM, "allocation failed", "private-image.png"
+                ),
+            ),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            _StubProcessor._load_single_item(image, Modality.IMAGE)
+        self.assertIn(os.strerror(errno.ENOMEM), str(ctx.exception))
+        self.assertNotIn(
+            "private-image.png", "".join(traceback.format_exception(ctx.exception))
+        )
+
     """Loader failures must not expose request media in formatted exceptions."""
 
     def test_malformed_url_preserves_sanitized_client_error(self):
@@ -193,8 +231,49 @@ class TestBadInputDoesNotLeakMedia(CustomTestCase):
 
 
 class _LoaderStub(_StubProcessor):
+    def __init__(self, io_executor):
+        self.io_executor = io_executor
+
     async def process_mm_data_async(self, *args, **kwargs):
         raise NotImplementedError
+
+
+class TestImageFailurePrivacy(CustomTestCase):
+    def test_fetch_failure_keeps_signed_url_out_of_logs_and_error(self):
+        from sglang.srt.utils import logger
+
+        secret = "private-signature-sentinel"
+        url = f"https://media.example/image?signature={secret}"
+        response = requests.Response()
+        response.status_code = 403
+        fetch_error = requests.HTTPError(f"403 for {url}", response=response)
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch(
+                "sglang.srt.multimodal.multimodal_processor_mixin.load_image",
+                side_effect=fetch_error,
+            ),
+            self.assertLogs(logger, level="INFO") as logs,
+        ):
+            processor = _LoaderStub(executor)
+            try:
+                asyncio.run(
+                    processor._load_media_lists(
+                        [url],
+                        None,
+                        None,
+                        audio_sample_rate=None,
+                        discard_alpha_channel=True,
+                    )
+                )
+            except ValueError:
+                error = traceback.format_exc()
+            else:
+                self.fail("the failed fetch must reject the request")
+        self.assertIn("HTTP 403", error)
+        self.assertIn("index=0", "\n".join(logs.output))
+        self.assertNotIn(secret, error)
+        self.assertNotIn(secret, "\n".join(logs.output))
 
 
 class TestPlaceholderMismatchIsClientError(CustomTestCase):

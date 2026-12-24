@@ -1,17 +1,23 @@
 import asyncio
 import base64
+import gc
 import io
+import mmap
 import threading
 import unittest
+import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from typing import Optional
+from unittest.mock import patch
 
+import numpy as np
 from PIL import Image
 
 from sglang.srt.multimodal.cache import (
     MissAbandoned,
     MultimodalPreprocessCache,
+    preprocess_cache,
     snapshot_media,
 )
 from sglang.srt.multimodal.media_artifacts import (
@@ -106,7 +112,8 @@ class _BatchedTensorProcessor(_Processor):
     def prepare_artifact_batch(self, entries):
         import torch
 
-        batch = torch.zeros(len(entries), self.image_numel)
+        batch = torch.arange(float(len(entries) * self.image_numel))
+        batch = batch.view(len(entries), self.image_numel)
         return [
             replace(artifact, feature=row)
             for artifact, row in zip(super().prepare_artifact_batch(entries), batch)
@@ -240,6 +247,46 @@ class TestMediaArtifactProcessor(CustomTestCase):
             processor.mm_preprocess_cache.current_size_bytes, 3 * image_bytes
         )
 
+    def test_evicted_and_flushed_features_are_unmapped(self):
+        """Freed features used to stay in the heap, so a full cache kept growing
+        the process past its budget and a flush returned little of it. A request
+        that still uses an evicted feature must keep it."""
+        mappings = []
+
+        class RecordedMapping(mmap.mmap):
+            def __init__(self, *args, **kwargs):
+                mappings.append(weakref.ref(self))
+
+        processor = _BatchedTensorProcessor()
+        image_bytes = processor.image_numel * 4
+        cache = processor.mm_preprocess_cache = MultimodalPreprocessCache(
+            image_bytes * 3 // 2
+        )
+
+        def prepare(image):
+            (artifact,) = asyncio.run(processor.prepare_media_artifacts([image]))
+            return artifact.feature
+
+        def mapped():
+            gc.collect()
+            return [mapping() is not None for mapping in mappings]
+
+        try:
+            with patch.object(preprocess_cache.mmap, "mmap", RecordedMapping):
+                in_use = prepare(b"\x01first")
+                address = np.frombuffer(mappings[0](), dtype=np.uint8).ctypes.data
+                self.assertEqual(in_use.data_ptr(), address)
+                prepare(b"\x02second")
+                self.assertEqual((cache.evictions, len(cache)), (1, 1))
+                self.assertEqual(mapped(), [True, True])
+                self.assertEqual(in_use.sum().item(), sum(range(processor.image_numel)))
+                del in_use
+                self.assertEqual(mapped(), [False, True])
+                cache.clear()
+                self.assertEqual(mapped(), [False, False])
+        finally:
+            processor.close()
+
     def test_features_over_the_cache_budget_stay_in_their_batch(self):
         """A feature larger than the cache budget must not be copied out of its
         batch only for the cache to reject it."""
@@ -299,12 +346,25 @@ class TestMediaArtifactProcessor(CustomTestCase):
                     self.assertTrue(torch.all(composited == 255).item())
 
     def test_default_image_decoder_rejects_lazy_pil_failure(self):
+        from unittest.mock import patch
+
         malformed_png = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLJSwAAAABJRU5ErkJggg=="
         )
         processor = MediaArtifactCacheMixin()
         processor.gpu_image_decode = False
         processor.apply_exif_orientation = True
+
+        with (
+            patch(
+                "sglang.srt.multimodal.media_artifacts.base.load_image",
+                side_effect=ValueError("CANARY_DECODER"),
+            ),
+            self.assertRaisesRegex(ValueError, "^Could not decode image$") as error,
+        ):
+            processor.decode_media_snapshot(snapshot_media(b"fetched"), Modality.IMAGE)
+        self.assertIsNone(error.exception.__context__)
+        self.assertNotIn("CANARY_DECODER", str(error.exception.__cause__))
 
         with self.assertRaisesRegex(ValueError, "Could not decode image"):
             processor.decode_media_snapshot(
@@ -493,6 +553,26 @@ class TestMediaArtifactProcessor(CustomTestCase):
         )
         self.assertEqual(len(processor.mm_preprocess_cache), 0)
 
+    def test_flush_during_a_snapshot_does_not_repopulate_the_cache(self):
+        """A flush that lands before the request has claimed its miss still keeps
+        that request's work out of the cache; a later request caches again."""
+        processor = _Processor()
+        self.addCleanup(processor.close)
+        snapshot_source = processor.snapshot_media_source
+
+        def flush_during_snapshot(source, modality):
+            processor.mm_preprocess_cache.clear()
+            return snapshot_source(source, modality)
+
+        processor.snapshot_media_source = flush_during_snapshot
+        (artifact,) = asyncio.run(processor.prepare_media_artifacts([b"image"]))
+        self.assertEqual(artifact.feature, b"image")
+        self.assertEqual(len(processor.mm_preprocess_cache), 0)
+
+        processor.snapshot_media_source = snapshot_source
+        asyncio.run(processor.prepare_media_artifacts([b"image"]))
+        self.assertEqual(len(processor.mm_preprocess_cache), 1)
+
     def test_waiter_shares_the_decode_failure_of_its_own_input(self):
         """A request waiting on a corrupt input gets the owner's decode error,
         without decoding the input again."""
@@ -521,6 +601,32 @@ class TestMediaArtifactProcessor(CustomTestCase):
                 asyncio.run(processor.prepare_media_artifacts([b"image"]))
         finally:
             processor.close()
+
+    def test_preprocess_cache_isolated_by_salt(self):
+        processor = _Processor()
+        self.addCleanup(processor.close)
+        digest = snapshot_media(b"image").content_digest
+        processor.trust_mm_content_hashes = True
+
+        async def fetch(salt, trusted):
+            return (
+                await processor.prepare_media_artifacts(
+                    [b"image"],
+                    cache_salt=salt,
+                    content_hashes=[digest] if trusted else None,
+                )
+            )[0]
+
+        first = asyncio.run(fetch("private-a", False))
+        second = asyncio.run(fetch("private-b", True))
+        self.assertNotEqual(first.artifact_key, second.artifact_key)
+        self.assertEqual(
+            first.artifact_key, asyncio.run(fetch("private-a", True)).artifact_key
+        )
+        self.assertEqual(
+            second.artifact_key, asyncio.run(fetch("private-b", False)).artifact_key
+        )
+        self.assertEqual(len(processor.batches), 2)
 
     def test_trusted_hit_uses_identity_without_reading_source(self):
         processor = _Processor()
@@ -780,8 +886,9 @@ class TestMediaArtifactProcessor(CustomTestCase):
             )
 
         try:
+            # The whole message: it must not echo the server-computed digest.
             with self.assertRaisesRegex(
-                ValueError, "content hash mismatch for media_data\\[0\\]"
+                ValueError, r"^content hash mismatch for media_data\[0\]$"
             ):
                 asyncio.run(prepare())
         finally:

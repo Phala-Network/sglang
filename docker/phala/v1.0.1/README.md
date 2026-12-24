@@ -1,4 +1,10 @@
-# Unified r6 qualification
+# Unified r7 qualification
+
+The image includes Qwen4 tool parsing, output adapters and isolated video processing.
+The CPU checks exercise the installed parser and adapter dimensions. They do not
+qualify a GPU deployment. Before tagging, record two boots, the adapter SHA-256,
+paired base and adapter throughput ratios of at least 0.95 and operator approval.
+The r6 canary record does not apply to r7.
 
 See the [patch inventory and next rebase procedure](PATCHES.md).
 

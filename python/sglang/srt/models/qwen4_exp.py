@@ -86,6 +86,7 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.lora.layers import LoRAIdentity
 from sglang.srt.mem_cache.engram.embedding import HiCacheVocabParallelEmbedding
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -1839,6 +1840,7 @@ class Qwen4ExpLayerExtensionMixin:
     ) -> None:
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
+        self.ffn_out = LoRAIdentity()
         self.ple = None
         self._ple_forward_batch = None
         self._ple_batch = None
@@ -2052,7 +2054,9 @@ class Qwen4ExpLayerExtensionMixin:
                     )
             else:
                 hidden_states = self.mlp(hidden_states)
-        return ffn_exit.finish(hidden_states)
+        # The routed and shared experts are combined here. A remaining TP sum
+        # commutes with the replicated output transform.
+        return ffn_exit.finish(self.ffn_out(hidden_states))
 
 
 class Qwen4ExpLinearDecoderLayer(
@@ -2341,7 +2345,13 @@ ALL_DECODER_LAYER_TYPES = {
 
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
+    supported_lora_modules = [*Qwen3_5ForCausalLM.supported_lora_modules, "ffn_out"]
     capture_final_mix = False
+
+    def get_hidden_dim(self, module_name: str, layer_idx: int):
+        if module_name == "ffn_out":
+            return self.hidden_size, self.hidden_size
+        return super().get_hidden_dim(module_name, layer_idx)
 
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
         num_layers = self.config.num_hidden_layers
@@ -2633,6 +2643,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
     capture_hc_with_aux = False
+    supported_lora_modules = Qwen4ExpModel.supported_lora_modules
+
+    def get_hidden_dim(self, module_name: str, layer_idx: int):
+        return self.model.get_hidden_dim(module_name, layer_idx)
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")

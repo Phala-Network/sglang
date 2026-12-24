@@ -65,6 +65,7 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
             _fused_input_proj_cpu_enabled=types.SimpleNamespace(value=False),
         )
         for name in (
+            "_has_input_proj_lora",
             "_finalize_fused_fp8_in_proj",
             "_fused_fp8_in_proj_sources_valid",
             "_forward_input_proj_fused_quant_amd",
@@ -75,11 +76,6 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
                 self.module,
                 "get_parallel",
                 return_value=types.SimpleNamespace(pp_size=pp_size),
-            ),
-            patch.object(
-                self.module,
-                "get_lora",
-                return_value=types.SimpleNamespace(enable_lora=False, lora_paths=None),
             ),
             patch.dict(os.environ, {"SGLANG_QWEN35_PACKED_IN_PROJ": "1"}),
         ):

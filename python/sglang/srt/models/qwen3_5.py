@@ -114,6 +114,7 @@ from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -139,7 +140,6 @@ from sglang.srt.models.qwen2_moe import (
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
     get_forward,
-    get_lora,
     get_model,
     get_parallel,
     get_stream,
@@ -735,6 +735,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         return query, key, value, z, b, a
 
+    def _has_input_proj_lora(self) -> bool:
+        return isinstance(self.in_proj_qkvz, BaseLayerWithLoRA) or isinstance(
+            self.in_proj_ba, BaseLayerWithLoRA
+        )
+
     def finalize_fused_in_proj(self) -> None:
         """Prepare one BF16 or FP8 GEMM for both input projections.
 
@@ -748,9 +753,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self.config.model_type not in _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES
         ):
             return
-        if get_lora().enable_lora or get_lora().lora_paths:
-            # LoRA wraps the individual Linear modules; the fused GEMM would
-            # bypass their adapters.
+        if self._has_input_proj_lora():
             return
         if _use_aiter and not get_bool_env_var("SGLANG_QWEN35_PACKED_IN_PROJ", "True"):
             return
@@ -857,7 +860,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
     def _forward_input_proj(self, hidden_states: torch.Tensor):
-        if _use_aiter and self._fused_in_proj_weight is not None:
+        # Wrapping can happen after packing. Only adapters on the two inputs
+        # require separate projections; an output-only adapter keeps the GEMM.
+        use_fused = (
+            self._fused_in_proj_weight is not None and not self._has_input_proj_lora()
+        )
+        if _use_aiter and use_fused:
             # Unquantized BF16 projections consume the bf16 side of the fused
             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
             # projections. Measured on MI355X the packed GEMM only pays off for
@@ -909,7 +917,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         if (
             not _use_aiter
-            and self._fused_in_proj_weight is not None
+            and use_fused
             and hidden_states.dtype == torch.bfloat16
             # Measured on cuBLAS above ~1k rows:
             # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.
@@ -945,7 +953,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             with torch.cuda.stream(self.alt_stream):
                 projected_states_ba, _ = self.in_proj_ba(hidden_states)
             current_stream.wait_stream(self.alt_stream)
-        elif self._fused_input_proj_cpu_enabled.value:
+        elif (
+            self._fused_input_proj_cpu_enabled.value and not self._has_input_proj_lora()
+        ):
             projected_states_qkvz, projected_states_ba = (
                 torch.ops.sgl_kernel.fused_input_proj_cpu(
                     hidden_states,

@@ -95,6 +95,7 @@ class TestCpuOffloader(CustomTestCase):
         from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
 
         class InputProjections(nn.Module):
+            _has_input_proj_lora = Qwen3_5GatedDeltaNet._has_input_proj_lora
             forward = Qwen3_5GatedDeltaNet._forward_input_proj
 
             def __init__(self, device):
@@ -127,11 +128,7 @@ class TestCpuOffloader(CustomTestCase):
                 for projection in projections:
                     offloader.maybe_offload_to_cpu(projection)
 
-                with patch(
-                    "sglang.srt.models.qwen3_5.get_lora",
-                    return_value=SimpleNamespace(enable_lora=False, lora_paths=None),
-                ):
-                    Qwen3_5GatedDeltaNet.finalize_fused_in_proj(model)
+                Qwen3_5GatedDeltaNet.finalize_fused_in_proj(model)
 
                 self.assertIsNone(model._fused_in_proj_weight)
                 torch.testing.assert_close(model(inputs), expected)

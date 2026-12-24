@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 import time
+from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, List, Optional, Union
@@ -39,6 +40,7 @@ from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
 )
+from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -67,6 +69,7 @@ from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
 from sglang.srt.utils.framework_log_privacy import safe_exception_type
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
@@ -213,13 +216,33 @@ async def preprocess_video(
     image_factor: int = IMAGE_FACTOR,
     video_config: dict = {},
     retry_on_cpu_after_gpu_oom: bool = False,
+    *,
+    executor=None,
 ):
-    return preprocess_video_sync(
-        vr,
-        image_factor=image_factor,
-        video_config=video_config,
-        retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
-    )
+    args = (vr, image_factor, video_config, retry_on_cpu_after_gpu_oom)
+    if executor is None:
+        job = None
+        future = asyncio.get_running_loop().run_in_executor(
+            None, copy_context().run, preprocess_video_sync, *args
+        )
+    else:
+        job = executor.submit(preprocess_video_sync, *args)
+        future = asyncio.wrap_future(job)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        # The caller can close the decoder as soon as this coroutine returns.
+        # Cancel queued work, but never race close() with an active native read.
+        if job is not None:
+            job.cancel()
+        while not future.done():
+            try:
+                await asyncio.wait((future,))
+            except asyncio.CancelledError:
+                continue
+        if not future.cancelled():
+            future.exception()
+        raise
 
 
 # Compatible with Qwen-VL & Qwen-Omni Series
@@ -314,6 +337,18 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
+        # A single clip can already fan out to multiple decoder threads. Keep
+        # clips serial, carrying the request budget and selecting the base GPU.
+        self._video_executor = MediaThreadPool(
+            max_workers=1,
+            thread_name_prefix="sglang-qwen-video",
+            initializer=self._worker_thread_initializer(),
+            prepare_task=self._worker_task_setup(),
+        )
+
+    def shutdown(self) -> None:
+        self._video_executor.shutdown(wait=False, cancel_futures=True)
+        super().shutdown()
 
     def normalize_chat_messages(self, messages, template_kwargs):
         return normalize_qwen_chat_messages(self._processor, messages, template_kwargs)
@@ -1084,14 +1119,20 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         video_metadata = None
         if base_output.videos and not isinstance(base_output.videos[0], dict):
-            videos_processed = [
-                await preprocess_video(
-                    video,
-                    video_config=self.video_config,
-                    retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
-                )
-                for video in base_output.videos
-            ]
+            try:
+                videos_processed = [
+                    await preprocess_video(
+                        video,
+                        video_config=self.video_config,
+                        retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
+                        executor=self._video_executor,
+                    )
+                    for video in base_output.videos
+                ]
+            finally:
+                for video in base_output.videos:
+                    if isinstance(video, VideoDecoderWrapper):
+                        video.close()
             base_output.videos, video_metadata = map(list, zip(*videos_processed))
 
         preprocess_time = time.perf_counter()

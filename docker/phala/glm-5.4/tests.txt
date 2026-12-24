@@ -1,0 +1,35 @@
+# One pytest run per line, relative to test/registered/unit. A file is listed by
+# class or test when its other cases need the network or a newer Rust extension.
+cli/test_guide.py
+constrained/test_grammar_log_privacy.py
+constrained/test_grammar_manager.py
+distributed/test_symm_workspace_finalize_order.py
+entrypoints/anthropic/test_serving.py
+entrypoints/openai/test_protocol.py
+entrypoints/openai/test_serving_chat.py
+entrypoints/openai/test_serving_responses.py::test_ollama_adapter_routes entrypoints/openai/test_serving_responses.py::test_prompt_failure_redacts_cause entrypoints/openai/test_serving_responses.py::test_responses_adapter_continuation
+entrypoints/openai/test_serving_tokenize.py
+entrypoints/test_ready.py
+function_call/test_glm_streaming_undefined_tools.py
+function_call/test_normalize_json_schema_types.py
+managers/test_deferred_output.py
+managers/test_finish_length_speculative.py
+managers/test_incremental_detokenize.py
+managers/test_mm_cache_namespace.py -k "not append_reuses and not raw_prompt_shares"
+managers/test_mm_shm_dispatch_cleanup.py
+managers/test_mm_shm_error_consensus.py
+managers/test_preprocess_cache_broadcast.py
+managers/test_stop_str_speculative.py
+managers/test_tokenizer_manager_rid_cleanup.py
+multimodal/test_base_processor_bad_input.py
+multimodal/test_feature_identity.py
+multimodal/test_kimi_image_identity.py
+multimodal/test_media_artifact_processor.py
+multimodal/test_media_input_errors.py
+multimodal/test_preprocess_cache.py
+observability/test_crash_dump.py::TestCrashDumpTriggers observability/test_crash_dump.py::TestTokenizerManagerCrashDump
+observability/test_req_time_stats.py::TestSchedulerRequestDiagnostics
+sampling/test_identity_grammar_mask.py
+sampling/test_sampling_params.py -k "not rust_sampling_schema"
+server_args/test_server_args.py::TestAccessKeyRedaction
+utils/test_exception_trace.py

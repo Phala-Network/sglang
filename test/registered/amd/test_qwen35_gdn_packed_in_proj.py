@@ -69,18 +69,12 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
 
         if not qwen3_5._use_aiter:
             raise unittest.SkipTest("qwen3_5 was imported without SGLANG_USE_AITER")
-        lora = patch.object(
-            qwen3_5,
-            "get_lora",
-            return_value=types.SimpleNamespace(enable_lora=False, lora_paths=None),
-        )
-        lora.start()
-        cls.addClassCleanup(lora.stop)
         cls.module = qwen3_5
         cls.gdn_cls = qwen3_5.Qwen3_5GatedDeltaNet
         torch.manual_seed(0)
         cls.gdn = _GDN(torch.device("cuda", 0))
         for name in (
+            "_has_input_proj_lora",
             "_finalize_fused_fp8_in_proj",
             "_fused_fp8_in_proj_sources_valid",
             "_forward_input_proj_fused_quant_amd",
@@ -93,8 +87,7 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
         ]
         cls.gdn_cls.finalize_fused_in_proj(cls.gdn)
 
-    @staticmethod
-    def _scope_gdn(model_type):
+    def _scope_gdn(self, model_type):
         def linear(rows):
             return types.SimpleNamespace(
                 weight=torch.nn.Parameter(
@@ -107,13 +100,17 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
                 quant_method=UnquantizedLinearMethod(),
             )
 
-        return types.SimpleNamespace(
+        gdn = types.SimpleNamespace(
             config=types.SimpleNamespace(model_type=model_type),
             in_proj_qkvz=linear(8),
             in_proj_ba=linear(4),
             _fused_in_proj_weight=None,
             _finalize_fused_fp8_in_proj=lambda: False,
         )
+        gdn._has_input_proj_lora = types.MethodType(
+            self.gdn_cls._has_input_proj_lora, gdn
+        )
+        return gdn
 
     def test_rocm_packing_is_limited_to_allowlist(self):
         for model_type, supported in (

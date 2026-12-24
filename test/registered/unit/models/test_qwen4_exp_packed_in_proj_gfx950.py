@@ -2,14 +2,15 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch import nn
 
 from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
 from sglang.srt.arg_groups.fields.lora import SUPPORTED_LORA_TARGET_MODULES
-from sglang.srt.layers.linear import ReplicatedLinear, RowParallelLinear
+from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+from sglang.srt.layers.linear import RowParallelLinear
 from sglang.srt.lora.backend.torch_backend import TorchNativeLoRABackend
 from sglang.srt.lora.layers import LoRAIdentity, get_lora_layer
 from sglang.srt.lora.lora_manager import LoRAManager
@@ -21,10 +22,26 @@ from sglang.srt.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
     Qwen4ExpModel,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+
+
+def _text_config():
+    return Qwen4ExpTextConfig(
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        hidden_size=64,
+        num_attention_heads=4,
+        head_dim=32,
+        linear_num_key_heads=4,
+        linear_key_head_dim=16,
+        linear_num_value_heads=8,
+        linear_value_head_dim=16,
+        vocab_size=16,
+    )
 
 
 class TestQwen4ExpPackedInProjGfx950(CustomTestCase):
@@ -60,9 +77,10 @@ class TestQwen4ExpPackedInProjGfx950(CustomTestCase):
     def test_qwen4_ffn_out_lora_target_has_hidden_dim(self):
         self.assertIn("out_proj", SUPPORTED_LORA_TARGET_MODULES)
         self.assertIn("ffn_out", SUPPORTED_LORA_TARGET_MODULES)
-        model = Qwen4ExpModel.__new__(Qwen4ExpModel)
-        model.hidden_size = 32
-        self.assertEqual(model.get_hidden_dim("ffn_out", 0), (32, 32))
+        dims = Qwen4ExpModel.get_hidden_dim(
+            SimpleNamespace(hidden_size=32), "ffn_out", 0
+        )
+        self.assertEqual(dims, (32, 32))
         backend = TorchNativeLoRABackend(2, torch.device("cpu"))
         with self.assertRaisesRegex(Exception, "No corresponding LoRA layer"):
             get_lora_layer(nn.Identity(), backend)
@@ -72,13 +90,7 @@ class TestQwen4ExpPackedInProjGfx950(CustomTestCase):
         with published_topology(
             enable_lora=True, max_lora_rank=1, lora_target_modules=["out_proj"]
         ):
-            gdn = q35.Qwen3_5GatedDeltaNet.__new__(q35.Qwen3_5GatedDeltaNet)
-            nn.Module.__init__(gdn)
-            gdn._fused_in_proj_weight = None
-            gdn._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
-            gdn.alt_stream = None
-            gdn.in_proj_qkvz = ReplicatedLinear(64, 64, bias=False).bfloat16().cuda()
-            gdn.in_proj_ba = ReplicatedLinear(64, 64, bias=False).bfloat16().cuda()
+            gdn = q35.Qwen3_5GatedDeltaNet(_text_config(), 0).bfloat16().cuda()
             gdn.in_proj_qkvz.weight.data.zero_()
             gdn.in_proj_ba.weight.data.zero_()
             gdn.finalize_fused_in_proj()
@@ -92,46 +104,51 @@ class TestQwen4ExpPackedInProjGfx950(CustomTestCase):
                 False,
             )
             x = torch.ones(1, 64, dtype=torch.bfloat16, device="cuda")
-            a = x.new_ones(2, 1, 64)
+            widths = (gdn.in_proj_qkvz.output_size, gdn.in_proj_ba.output_size)
             for idx, name in enumerate(("in_proj_qkvz", "in_proj_ba")):
                 base = getattr(gdn, name)
                 wrapped = get_lora_layer(base, backend)
-                wrapped.set_lora_info(a, a.transpose(1, 2))
-                setattr(gdn, name, wrapped)
-                outputs = gdn._forward_input_proj(x)
-                torch.testing.assert_close(outputs[idx], x * 64)
-                torch.testing.assert_close(outputs[1 - idx], torch.zeros_like(x))
-                setattr(gdn, name, base)
+                # One rank-one factor for each merged Q/K/V/Z or B/A slice.
+                wrapped.set_lora_info(
+                    x.new_ones(2, len(base.output_partition_sizes), 64),
+                    x.new_ones(2, base.output_size, 1),
+                )
+                with patch.object(gdn, name, wrapped):
+                    outputs = gdn._forward_input_proj(x)
+                torch.testing.assert_close(
+                    outputs[idx], x.new_full((1, widths[idx]), 64)
+                )
+                torch.testing.assert_close(
+                    outputs[1 - idx], x.new_zeros(1, widths[1 - idx])
+                )
 
     @unittest.skipUnless(torch.cuda.is_available() and not torch.version.hip, "CUDA")
     def test_qwen4_r3_mixed_batch(self):
         # PhalaCloud/Qwen4-35B-A3B-Uncensored-LoRA @ 80ad1914, reduced width.
         targets = ["o_proj", "out_proj", "ffn_out"]
         with published_topology(lora_strict_loading=True) as args:
-            model = Qwen4ExpForConditionalGeneration.__new__(
-                Qwen4ExpForConditionalGeneration
+            config = Qwen4ExpConfig(
+                text_config=_text_config(), language_model_only=True
             )
-            nn.Module.__init__(model)
-            model.model = Qwen4ExpModel.__new__(Qwen4ExpModel)
-            nn.Module.__init__(model.model)
-            model.model.hidden_size = 64
-            model.config = model.model.config = SimpleNamespace(
-                model_type="qwen4_exp_text",
-                num_hidden_layers=2,
-                hidden_size=64,
-                num_attention_heads=4,
-                head_dim=32,
-                linear_num_value_heads=8,
-                linear_value_head_dim=16,
-                vocab_size=16,
-            )
+            # Build the serving wrapper and its text model on a decoder-only
+            # pipeline stage, retaining just the projections targeted by R3.
             gdn, attn = nn.Module(), nn.Module()
-            model.model.layers = nn.ModuleList([gdn, attn])
+            gdn.ple = attn.ple = None
             gdn.linear_attn = nn.Module()
             gdn.linear_attn.out_proj = RowParallelLinear(128, 64, bias=False)
             attn.o_proj = RowParallelLinear(128, 64, bias=False)
             gdn.ffn_out, attn.ffn_out = LoRAIdentity(), LoRAIdentity()
-            model.bfloat16().cuda()
+            with (
+                get_parallel().override(
+                    pp_group=SimpleNamespace(is_first_rank=False, is_last_rank=False)
+                ),
+                patch.object(
+                    q35,
+                    "make_pp_layers",
+                    return_value=(nn.ModuleList([gdn, attn]), 0, 2),
+                ),
+            ):
+                model = Qwen4ExpForConditionalGeneration(config).bfloat16().cuda()
             manager = LoRAManager(
                 model,
                 model.config,

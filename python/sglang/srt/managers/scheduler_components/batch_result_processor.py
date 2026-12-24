@@ -1985,12 +1985,13 @@ class SchedulerBatchResultProcessor:
         if req.grammar is not None:
             try:
                 req.grammar.accept_token(token_id)
-            except ValueError as e:
+            except ValueError:
                 # The PREBUILT result handles completion and KV release together.
                 req.request_finish(
                     FINISH_ABORT(
-                        f"Grammar accept_token failed for req {req.rid} with token {token_id}: {e}",
+                        "Grammar accept_token failed",
                         HTTPStatus.INTERNAL_SERVER_ERROR,
+                        "InternalServerError",
                     )
                 )
         if req.return_logprob:

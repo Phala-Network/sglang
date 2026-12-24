@@ -10,6 +10,7 @@ from sglang.srt.constrained import xgrammar_backend as xgrammar
 from sglang.srt.constrained.base_grammar_backend import InvalidGrammarObject
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.environ import envs
+from sglang.srt.function_call.hunyuan_detector import _resolve_ref_type
 from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
 from sglang.srt.function_call.zyphra_xml_detector import ZyphraXmlDetector
 from sglang.srt.managers.req import Req
@@ -118,6 +119,28 @@ def test_token_rejection_hides_schema_token_history_and_rid(caplog, prefill):
         assert "private-compiler-diagnostic" not in caplog.text
         for private in (SENTINEL, "private-rid", "private-prompt", "78901", "78902"):
             assert private not in output + caplog.text
+
+
+def test_handoff_token_rejection_hides_token_and_rid():
+    grammar = Mock()
+    grammar.accept_token.side_effect = ValueError(SENTINEL)
+    params = SamplingParams(max_new_tokens=8)
+    params.normalize(None)
+    with published_topology():
+        req = Req("private-rid", "private-prompt", array("q", [12345]), params)
+        req.grammar = grammar
+        SchedulerBatchResultProcessor.commit_handoff_token(Mock(), req, 78902)
+        error = req.to_finish.to_json()
+    assert error["message"] == "Grammar accept_token failed"
+    assert error["err_type"] == "InternalServerError"
+
+
+def test_unresolved_hunyuan_ref(caplog):
+    for ref in ("#/$defs/" + SENTINEL, "https://example.invalid/" + SENTINEL):
+        assert _resolve_ref_type({"$ref": ref}, {}) == {}
+    assert _resolve_ref_type({"$ref": SENTINEL}, {}, frozenset({SENTINEL})) == {}
+    assert len(caplog.records) == 3
+    assert SENTINEL not in caplog.text
 
 
 def test_slow_mask_warning_excludes_grammar(caplog):

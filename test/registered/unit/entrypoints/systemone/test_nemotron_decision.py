@@ -541,7 +541,8 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             ) = None
             handler.default_chat_template_kwargs = {}
             handler.tokenizer_manager = SimpleNamespace(
-                score_prompts=AsyncMock(return_value="separate")
+                served_model_name="decision-test",
+                score_prompts=AsyncMock(return_value="separate"),
             )
             options = [
                 None,
@@ -903,7 +904,8 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         handler._validate_server = lambda model: None
         handler._validate_images = lambda images: None
         handler.tokenizer_manager = SimpleNamespace(
-            score_prompts=AsyncMock(return_value=result)
+            served_model_name="decision-test",
+            score_prompts=AsyncMock(return_value=result),
         )
         self.assertIsNone(handler._validate_request(request))
         encoded, processed = handler._convert_to_internal_request(request)

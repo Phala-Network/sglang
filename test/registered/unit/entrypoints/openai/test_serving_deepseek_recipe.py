@@ -76,6 +76,75 @@ def _serving(
 
 
 class TestHandlerRequestSemantics(CustomTestCase):
+    def test_reasoning_budget_forces_thinking_end(self):
+        from sglang.srt.constrained.grammar_manager import GrammarManager
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+        from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        chat = _serving(
+            self,
+            self.tokenizer,
+            default_chat_template_kwargs={"thinking": True},
+            enable_strict_thinking=True,
+            grammar_backend="xgrammar",
+        )
+        request = ChatCompletionRequest(
+            model=MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            reasoning={"max_tokens": 2, "exclude": True},
+        )
+        self.assertIsNone(chat._validate_request(request))
+        generated, _ = chat._convert_to_internal_request(request)
+        self.assertTrue(generated.require_reasoning)
+        self.assertEqual(generated.max_thinking_tokens, 2)
+        generated.normalize_batch_and_arguments()
+        manager = chat.tokenizer_manager
+        manager.preferred_sampling_params = None
+        manager.sampling_params_class = SamplingParams
+        manager.tokenized_generate_req_type = (
+            TokenizerManager.tokenized_generate_req_type
+        )
+        manager.model_config.token_id_vocab_size = len(self.tokenizer)
+        manager.rid_to_state = {
+            generated.rid: SimpleNamespace(time_stats=APIServerReqTimeStats())
+        }
+        tokenized = TokenizerManager._create_tokenized_object(
+            manager, generated, "", generated.input_ids
+        )
+        self.assertEqual(tokenized.sampling_params.custom_params["thinking_budget"], 2)
+
+        reset_context()
+        publish(manager.server_args, role="scheduler", ranks=SpawnRanks(world_rank=0))
+        end = self._token("</think>")
+        manager.model_config.think_end_ids = [end]
+        manager.model_config.hf_eos_token_id = {self._token("<｜end▁of▁sentence｜>")}
+        scheduler = SimpleNamespace(
+            server_args=manager.server_args,
+            tokenizer=self.tokenizer,
+            model_config=manager.model_config,
+            dp_tp_cpu_group=None,
+            pp_group=None,
+            dp_tp_group=SimpleNamespace(world_size=1, first_rank=0, is_first_rank=True),
+        )
+        req = SimpleNamespace(
+            sampling_params=tokenized.sampling_params,
+            require_reasoning=tokenized.require_reasoning,
+        )
+        GrammarManager(scheduler).process_req_with_grammar(req)
+        self.assertEqual(req.grammar.max_think_tokens, 2)
+        mask = req.grammar.allocate_vocab_mask(len(self.tokenizer), 1, "cpu")
+        word = self.tokenizer.encode("plan", add_special_tokens=False)[0]
+        for _ in range(2):
+            req.grammar.fill_vocab_mask(mask, 0)
+            self.assertTrue(int(mask[0, word // 32]) & (1 << (word % 32)))
+            req.grammar.accept_token(word)
+        req.grammar.fill_vocab_mask(mask, 0)
+        self.assertEqual(int(mask.count_nonzero()), 1)
+        self.assertEqual(int(mask[0, end // 32]) & 0xFFFFFFFF, 1 << (end % 32))
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()

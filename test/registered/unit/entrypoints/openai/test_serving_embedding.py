@@ -70,6 +70,7 @@ class _MockTokenizerManager:
         self.server_args = Mock()
         self.server_args.enable_cache_report = False
         self.model_path = "test-model"
+        self.served_model_name = "test-model"
 
         # Mock tokenizer
         self.tokenizer = Mock()

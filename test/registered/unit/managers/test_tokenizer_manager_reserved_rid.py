@@ -66,6 +66,7 @@ class _ProbeManager:
         self.server_status = ServerStatus.Up
         self.is_generation = True
         self.last_receive_tstamp = 0.0
+        self.rid_to_state = {}
         self.minted = []
         self.admitted = []
         self.finished = []

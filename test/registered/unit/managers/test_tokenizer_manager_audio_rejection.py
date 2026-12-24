@@ -65,6 +65,7 @@ def _make_tm(
     tm.model_config = MagicMock()
     tm.model_config.hf_config = hf_config
     tm.served_model_name = "test-model"
+    tm.allow_auto_truncate = True
     tm.mm_processor = _make_mm_processor(declares_audio)
     return tm
 

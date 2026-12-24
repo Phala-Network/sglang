@@ -177,7 +177,7 @@ class HarmonyContext(ConversationContext):
         logger.warning(
             "Not dispatching %s: the request did not declare the tool, or spent "
             "its max_tool_calls budget",
-            messages[index].recipient,
+            tool_name,
         )
         self.unexecuted_tool_calls.add(index)
 

@@ -234,15 +234,14 @@ class TestEpochalOverHttp(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_broken_url_does_not_drop_the_pages_beside_it(self):
         """A batch keeps every sibling page, even next to a URL urlsplit cannot
-        parse, and the log keeps the origin without the credentials or query."""
+        parse, and the log keeps no part of any URL."""
         with self.assertLogs(
             "sglang.srt.entrypoints.search.epochal_client", "WARNING"
         ) as logs:
             pages = await self.client.contents([*BOOM_URLS, MISSING_URL, TARGET_URL])
         logged = "\n".join(logs.output)
-        self.assertIn("https://example.com", logged)
-        self.assertIn("https://example.org", logged)
-        self.assertIn("<invalid-url>", logged)
+        self.assertNotIn("example.com", logged)
+        self.assertNotIn("example.org", logged)
         for secret in ("secret-token", "dummy-token", "demo:", "/boom"):
             self.assertNotIn(secret, logged)
 

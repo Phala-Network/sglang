@@ -37,7 +37,7 @@ for name, expected in {
     assert version(name) == expected, (name, version(name))
     print(name, expected)
 PYTHON
-"${run[@]}" --entrypoint sglang "$image" serve --help >/dev/null
+"${run[@]}" --entrypoint python "$image" -c "import sglang.srt.entrypoints.http_server" >/dev/null
 # Capture both file descriptors of the isolated interpreter, including C++ warnings.
 if ! "${run[@]}" -i --entrypoint python "$image" - >"$tmp/native.log" 2>&1 <<'PYTHON'
 import json

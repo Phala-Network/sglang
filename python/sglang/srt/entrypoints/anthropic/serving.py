@@ -65,8 +65,8 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.entrypoints.openai.serving_base import GenerationStreamingResponse
 from sglang.srt.entrypoints.openai.serving_chat import (
-    GenerationStreamingResponse,
     OpenAIServingChat,
     _WebTokenBudget,
 )

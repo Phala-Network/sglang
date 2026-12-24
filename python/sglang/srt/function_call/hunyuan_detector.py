@@ -155,13 +155,11 @@ def _resolve_ref_type(
     if not isinstance(ref, str):
         return {}
     if ref in seen_refs or ref_hops >= _MAX_REF_HOPS:
-        logger.warning(
-            "Could not resolve JSON Schema $ref %r; leaving it untyped.", ref
-        )
+        logger.warning("Could not resolve a JSON Schema $ref; leaving it untyped.")
         return {}
     target = _resolve_local_schema_ref(root_schema, ref)
     if target is None:
-        logger.warning("Unknown local JSON Schema $ref %r; leaving it untyped.", ref)
+        logger.warning("Unknown local JSON Schema $ref; leaving it untyped.")
         return {}
     type_schema = {
         key: copy.deepcopy(target[key]) for key in _SCHEMA_TYPE_KEYS if target.get(key)

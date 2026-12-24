@@ -29,6 +29,7 @@ class ScoringManager(TokenizerManagerScoreMixin):
         self.server_args = ServerArgs(model_path="dummy", enable_mis=enable_mis)
         publish(self.server_args, role="test")
         self.is_generation = generation
+        self.served_model_name = "dummy"
         self.tokenizer = SimpleNamespace(vocab_size=8)
         self.logits = torch.tensor([-1000.0, -999.0, -997.0, -996.0, 0, 1, 2, 3])
         self.model_config = SimpleNamespace(

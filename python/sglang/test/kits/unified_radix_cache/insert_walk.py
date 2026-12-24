@@ -239,7 +239,8 @@ class StreamingSessionLockLifecycleFixtures:
         return SimpleNamespace(
             session_id=session_id,
             streaming=True,
-            history_namespace=None,
+            finish_req=lambda req: None,
+            abort_req=lambda req=None: None,
         )
 
     def _turn(self, tokens, session):

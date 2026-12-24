@@ -168,12 +168,9 @@ def is_layer_skipped(
 
 
 def per_tensor_dequantize(
-    tensor: torch.Tensor,
-    inv_scale: Union[float, torch.Tensor],
-    *,
-    dtype: torch.dtype = torch.float16,
+    tensor: torch.Tensor, inv_scale: Union[float, torch.Tensor]
 ) -> torch.Tensor:
-    fake_qweight = tensor.to(dtype)
+    fake_qweight = tensor.to(torch.float16)
     dq_weight = fake_qweight * inv_scale
     return dq_weight
 
@@ -228,13 +225,10 @@ def requantize_with_max_scale(
 
     # If unfused checkpoint, need requanize with the single scale.
     if unfused_module_in_checkpoint:
-        dequant_dtype = torch.float32 if weight.is_cpu else torch.float16
         start = 0
         for idx, logical_width in enumerate(logical_widths):
             end = start + logical_width
-            weight_dq = per_tensor_dequantize(
-                weight[start:end, :], weight_scale[idx], dtype=dequant_dtype
-            )
+            weight_dq = per_tensor_dequantize(weight[start:end, :], weight_scale[idx])
             weight[start:end, :], _ = scaled_fp8_quant(weight_dq, max_w_scale)
             start = end
 

@@ -9,64 +9,55 @@
 namespace sglang {
 
 #if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12080
-// CUDA 13.0 removed failIdx from cudaMemcpyBatchAsync. Dispatch by the runtime
-// version of the libcudart that exports the dlsym'd symbol, not compile-time CUDA_VERSION.
-using CudaMemcpyBatchAsyncFnV13 = cudaError_t (*)(
-    void* const*, const void* const*, const size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, cudaStream_t);
-using CudaMemcpyBatchAsyncFnV12 =
-    cudaError_t (*)(void**, void**, size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, size_t*, cudaStream_t);
+#if CUDA_VERSION >= 13000
+using CudaMemcpyBatchPtr = const void*;
+using CudaMemcpyBatchAsyncFn = cudaError_t (*)(
+    CudaMemcpyBatchPtr*,
+    CudaMemcpyBatchPtr*,
+    const size_t*,
+    size_t,
+    cudaMemcpyAttributes*,
+    size_t*,
+    size_t,
+    cudaStream_t);
+#else
+using CudaMemcpyBatchPtr = void*;
+using CudaMemcpyBatchAsyncFn = cudaError_t (*)(
+    CudaMemcpyBatchPtr*,
+    CudaMemcpyBatchPtr*,
+    size_t*,
+    size_t,
+    cudaMemcpyAttributes*,
+    size_t*,
+    size_t,
+    size_t*,
+    cudaStream_t);
+#endif
 
-struct CudaMemcpyBatchAsyncEntry {
-  void* symbol = nullptr;
-  int runtime_version = 0;
-};
-
-inline auto get_cuda_memcpy_batch_async() -> CudaMemcpyBatchAsyncEntry {
-  static const auto entry = []() -> CudaMemcpyBatchAsyncEntry {
+inline auto get_cuda_memcpy_batch_async() -> CudaMemcpyBatchAsyncFn {
+  static CudaMemcpyBatchAsyncFn cuda_memcpy_batch_async = []() {
     void* symbol = dlsym(RTLD_DEFAULT, "cudaMemcpyBatchAsync");
-    Dl_info info{};
-    if (symbol == nullptr || dladdr(symbol, &info) == 0 || info.dli_fname == nullptr) {
-      return {};
-    }
-
-    // The JIT module may link a different libcudart. Query the DSO that owns the copy symbol.
-    void* handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
-    if (handle == nullptr) {
-      return {};
-    }
-    void* version_symbol = dlsym(handle, "cudaRuntimeGetVersion");
-    Dl_info version_info{};
-    CudaMemcpyBatchAsyncEntry result;
-    if (version_symbol != nullptr && dladdr(version_symbol, &version_info) != 0 &&
-        version_info.dli_fbase == info.dli_fbase) {
-      auto get_version = reinterpret_cast<decltype(&cudaRuntimeGetVersion)>(version_symbol);
-      if (get_version(&result.runtime_version) == cudaSuccess) {
-        result.symbol = symbol;
-      }
-    }
-    dlclose(handle);
-    return result;
+    return reinterpret_cast<CudaMemcpyBatchAsyncFn>(symbol);
   }();
-  return entry;
+  return cuda_memcpy_batch_async;
 }
 
 inline auto call_cuda_memcpy_batch_async(
-    const CudaMemcpyBatchAsyncEntry& entry,
-    void** dsts,
-    void** srcs,
+    CudaMemcpyBatchAsyncFn copy_fn,
+    CudaMemcpyBatchPtr* dsts,
+    CudaMemcpyBatchPtr* srcs,
     size_t* sizes,
     size_t count,
     cudaMemcpyAttributes* attrs,
     size_t* attrs_idxs,
     size_t num_attrs,
     cudaStream_t stream) -> cudaError_t {
-  if (entry.runtime_version >= 13000) {
-    auto fn = reinterpret_cast<CudaMemcpyBatchAsyncFnV13>(entry.symbol);
-    return fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, stream);
-  }
-  auto fn = reinterpret_cast<CudaMemcpyBatchAsyncFnV12>(entry.symbol);
+#if CUDA_VERSION >= 13000
+  return copy_fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, stream);
+#else
   size_t fail_idx = std::numeric_limits<size_t>::max();
-  return fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, &fail_idx, stream);
+  return copy_fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, &fail_idx, stream);
+#endif
 }
 #endif
 
@@ -194,13 +185,9 @@ inline bool try_copy_page_first_pages_batch(
   return false;
 #else
   host::RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
-  // cudaMemcpyBatchAsync forbids the legacy default stream. Use cudaMemcpyAsync on the same stream instead.
-  if (stream == nullptr || stream == cudaStreamLegacy) {
-    return false;
-  }
   constexpr size_t kLargeCopyThresholdBytes = 128 * 1024;
-  thread_local std::vector<void*> batch_srcs;
-  thread_local std::vector<void*> batch_dsts;
+  thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
+  thread_local std::vector<CudaMemcpyBatchPtr> batch_dsts;
   thread_local std::vector<size_t> batch_sizes;
 
   int driver_version = 0;
@@ -209,8 +196,8 @@ inline bool try_copy_page_first_pages_batch(
     return false;
   }
 
-  const auto copy_fn = get_cuda_memcpy_batch_async();
-  if (copy_fn.symbol == nullptr || copy_fn.runtime_version < 12080) {
+  auto copy_fn = get_cuda_memcpy_batch_async();
+  if (copy_fn == nullptr) {
     return false;
   }
 
@@ -250,7 +237,7 @@ inline bool try_copy_page_first_pages_batch(
     return false;
   }
 
-  size_t attrs_idx = 0;
+  std::vector<size_t> attrs_idxs(1, 0);
   cudaMemcpyAttributes attrs{};
   attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
   attrs.srcLocHint.type = cudaMemLocationTypeDevice;
@@ -266,7 +253,7 @@ inline bool try_copy_page_first_pages_batch(
       batch_sizes.data(),
       batch_sizes.size(),
       &attrs,
-      &attrs_idx,
+      attrs_idxs.data(),
       1,
       stream);
   if (err == cudaErrorNotSupported || err == cudaErrorCallRequiresNewerDriver || err == cudaErrorInvalidValue) {

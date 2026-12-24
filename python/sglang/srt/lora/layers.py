@@ -63,6 +63,9 @@ class BaseLayerWithLoRA(nn.Module):
         # LoRA-wrapped.
         if hasattr(self.base_layer, "reduce_results"):
             self.reduce_results = self.base_layer.reduce_results
+        # DeepseekV2MLP.forward reads this before it picks the quantized SiLU path.
+        if hasattr(self.base_layer, "input_is_parallel"):
+            self.input_is_parallel = self.base_layer.input_is_parallel
 
     def forward(self, x: torch.Tensor):
         return self.base_layer.forward(x)

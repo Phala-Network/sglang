@@ -518,9 +518,7 @@ def monitor_pod_logs(
         streamed_metrics = {}
     if streamed_labels is None:
         streamed_labels = {}
-    metric_pattern = re.compile(
-        r"^\[METRIC\] (\S+)=(\S+)(?: test=\S+)?(?: labels=(.*))?$"
-    )
+    metric_pattern = re.compile(r"^\[METRIC\] (\S+)=(\S+)(?: labels=(.*))?$")
 
     process = None
     try:

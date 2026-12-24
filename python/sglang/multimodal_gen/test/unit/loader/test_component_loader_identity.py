@@ -227,7 +227,7 @@ class TestComponentLoaderIdentity(unittest.TestCase):
                 return_value="/resolved/decoder",
             ) as prepare_path,
             patch(
-                "sglang.multimodal_gen.runtime.loader.weights.hub."
+                "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils."
                 "get_diffusers_component_config",
                 return_value={"sample_size": 32},
             ) as get_config,

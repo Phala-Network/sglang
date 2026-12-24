@@ -43,7 +43,6 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
-#include <utility>
 
 // Kept out of sgl_kernel/utils.cuh: every JIT build's cache key covers that
 // header's contents, so an edit there rebuilds every CUDA kernel.
@@ -449,12 +448,7 @@ struct AllReduceKernel {
       const bool use_multicast) {
     using namespace host;
     const auto& comm = *comm_ref.get();
-    // 2shot_push over gfx1250 partition pairs; the caller checked that ranks 2g, 2g + 1 share an accelerator
-    const auto pairs = algo == "2shot_push_pairs";
-    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push" || pairs)
-        << algo;
-    CHECK_HOST(!pairs || kWorldSize == 4 || kWorldSize == 6 || kWorldSize == 8 || kWorldSize == 12 || kWorldSize == 16)
-        << algo;
+    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
     const auto num_elems_int64 = in.numel();
@@ -466,10 +460,10 @@ struct AllReduceKernel {
     const auto stream = LaunchKernel::resolve_device(in.device());
     const auto use_graph = graph_params_opt.has_value();
 
-    if (algo == "1shot_push" || algo == "2shot_push" || pairs) {
+    if (algo == "1shot_push" || algo == "2shot_push") {
       CHECK_HOST(!use_graph && !use_multicast);
       const auto& push = comm.get_push_obj();
-      const auto two_shot = algo == "2shot_push" || pairs;
+      const auto two_shot = algo == "2shot_push";
       const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
       Tensor out = ffi::empty_like(in);
       const auto params = PushParams{
@@ -486,23 +480,17 @@ struct AllReduceKernel {
       // MI350X: from 128 KB a full block per CU beats the narrower pick for
       // 1shot_push (TP4/6 -4..-8%, TP8 up to -22%); 2shot_push does not gain
       if (!two_shot && num_vecs >= 8192) block_size = 1024u;
-      if (pairs) block_size = kWorldSize <= 8 ? 256u : 512u;
       if constexpr (kWorldSize <= 16) {
         // the unrolled kernel gives every peer a warp; smaller grids take the per-vector kernel
         const bool enough_warps = push.default_blocks * (kTwoShotPushThreads / device::kWarpThreads) >= kWorldSize - 1;
-        const auto unrolled_min =
-            pairs ? kTwoShotPushPairsUnrolledMinBytes<kWorldSize> : kTwoShotPushUnrolledMinBytes<kWorldSize>;
-        if (two_shot && is_gfx1250() && enough_warps && nbytes >= unrolled_min) {
+        if (two_shot && is_gfx1250() && enough_warps && nbytes >= kTwoShotPushUnrolledMinBytes<kWorldSize>) {
           // single node: one block per CU for the large two-shot push: fewer blocks leave a late rank exposed, and
           // more than one co-resident block per CU is not guaranteed (the Lamport polls would hang)
           const auto num_blocks = kWorldSize <= 8
                                       ? std::max(push.default_blocks, runtime::get_sm_count(in.device().device_id))
                                       : push.default_blocks;
-          const auto unrolled = pairs && nbytes >= kTwoShotPushPairsGatherMinBytes<kWorldSize>
-                                    ? all_reduce_2shot_push_unrolled_kernel<T, kWorldSize, kUsePDL, PushParams, true>
-                                    : all_reduce_2shot_push_unrolled_kernel<T, kWorldSize, kUsePDL, PushParams, false>;
           LaunchKernel(num_blocks, kTwoShotPushThreads, stream)  //
-              .enable_pdl(kUsePDL)(unrolled, params);
+              .enable_pdl(kUsePDL)(all_reduce_2shot_push_unrolled_kernel<T, kWorldSize, kUsePDL, PushParams>, params);
           return out;
         }
       }
@@ -616,7 +604,7 @@ struct AllReduceKernel {
       CHECK_HOST(num_vecs <= slot && slot % kInboxWave == 0) << num_vecs << " packs exceed a gather slot of " << slot;
       CHECK_HOST(rounds.numel() * kInboxWave >= slot && is_type<int32_t>(rounds.dtype()));
       if (num_vecs == 0) return;
-      uint8_t* w[kInboxPtrs<kWorldSize>] = {};
+      uint8_t* w[8] = {};
       for (uint32_t i = 0; i < kWorldSize; ++i) {
         w[i] = reinterpret_cast<uint8_t*>(inbox[i]);
       }
@@ -626,23 +614,35 @@ struct AllReduceKernel {
       const auto r = static_cast<uint32_t>(rank);
       const auto s = static_cast<uint32_t>(slot);
       const auto rounds_ptr = static_cast<uint32_t*>(rounds.data_ptr());
-      const auto launch = [&]<uint32_t kBlock, std::size_t... I>(std::index_sequence<I...>) {
-        const auto kernel = num_vecs <= kGatherBatchMaskPacks
-                                ? all_gather_inbox_kernel<kWorldSize, kBlock, true, inbox_ptr_t<I>...>
-                                : all_gather_inbox_kernel<kWorldSize, kBlock, false, inbox_ptr_t<I>...>;
+      const auto launch = [&]<uint32_t kBlock>() {
+        const auto kernel = num_vecs <= kGatherBatchMaskPacks ? all_gather_inbox_kernel<kWorldSize, kBlock, true>
+                                                              : all_gather_inbox_kernel<kWorldSize, kBlock, false>;
         LaunchKernel(blocks, kBlock, stream)(
-            kernel, in.data_ptr(), out.data_ptr(), num_vecs, rounds_ptr, s, r, w[I]...);
+            kernel,
+            in.data_ptr(),
+            out.data_ptr(),
+            num_vecs,
+            rounds_ptr,
+            s,
+            r,
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            w[4],
+            w[5],
+            w[6],
+            w[7]);
       };
-      constexpr auto ptrs = std::make_index_sequence<kInboxPtrs<kWorldSize>>{};
       switch (threads) {
         case 64:
-          launch.template operator()<64>(ptrs);
+          launch.template operator()<64>();
           break;
         case 256:
-          launch.template operator()<256>(ptrs);
+          launch.template operator()<256>();
           break;
         case 512:
-          launch.template operator()<512>(ptrs);
+          launch.template operator()<512>();
           break;
         default:
           CHECK_HOST(false) << "no gather kernel for " << threads << " threads";
@@ -660,8 +660,8 @@ struct AllReduceKernel {
       int64_t rank,
       bool two_shot) {
     using namespace host;
-    if constexpr (kWorldSize > 16) {
-      CHECK_HOST(false) << "the inbox all-reduce takes at most 16 ranks, got " << kWorldSize;
+    if constexpr (kWorldSize > 8) {
+      CHECK_HOST(false) << "the inbox all-reduce takes at most 8 ranks, got " << kWorldSize;
       return in;
     } else {
       CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
@@ -674,7 +674,7 @@ struct AllReduceKernel {
       CHECK_HOST(rounds.numel() * kInboxWave >= slot && is_type<int32_t>(rounds.dtype()));
       Tensor out = ffi::empty_like(in);
       if (num_vecs == 0) return out;
-      uint8_t* w[kInboxPtrs<kWorldSize>] = {};
+      uint8_t* w[8] = {};
       for (uint32_t i = 0; i < kWorldSize; ++i) {
         w[i] = reinterpret_cast<uint8_t*>(inbox[i]);
       }
@@ -684,10 +684,10 @@ struct AllReduceKernel {
       const auto r = static_cast<uint32_t>(rank);
       const auto s = static_cast<uint32_t>(slot);
       const auto rounds_ptr = static_cast<uint32_t*>(rounds.data_ptr());
-      const auto launch = [&]<uint32_t kBlock, std::size_t... I>(std::index_sequence<I...>) {
+      const auto launch = [&]<uint32_t kBlock>() {
         if (two_shot) {
           LaunchKernel(blocks, kBlock, stream)(
-              all_reduce_2shot_inbox_kernel<T, kWorldSize, kBlock, inbox_ptr_t<I>...>,
+              all_reduce_2shot_inbox_kernel<T, kWorldSize, kBlock>,
               in.data_ptr(),
               out.data_ptr(),
               num_vecs,
@@ -695,29 +695,42 @@ struct AllReduceKernel {
               rounds_ptr,
               s,
               r,
-              w[I]...);
+              w[0],
+              w[1],
+              w[2],
+              w[3],
+              w[4],
+              w[5],
+              w[6],
+              w[7]);
         } else {
           LaunchKernel(blocks, kBlock, stream)(
-              all_reduce_1shot_inbox_kernel<T, kWorldSize, kBlock, inbox_ptr_t<I>...>,
+              all_reduce_1shot_inbox_kernel<T, kWorldSize, kBlock>,
               in.data_ptr(),
               out.data_ptr(),
               num_vecs,
               rounds_ptr,
               s,
               r,
-              w[I]...);
+              w[0],
+              w[1],
+              w[2],
+              w[3],
+              w[4],
+              w[5],
+              w[6],
+              w[7]);
         }
       };
-      constexpr auto ptrs = std::make_index_sequence<kInboxPtrs<kWorldSize>>{};
       switch (threads) {
         case 64:
-          launch.template operator()<64>(ptrs);
+          launch.template operator()<64>();
           break;
         case 256:
-          launch.template operator()<256>(ptrs);
+          launch.template operator()<256>();
           break;
         case 512:
-          launch.template operator()<512>(ptrs);
+          launch.template operator()<512>();
           break;
         default:
           CHECK_HOST(false) << "no inbox kernel for " << threads << " threads";

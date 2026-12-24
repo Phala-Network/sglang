@@ -94,12 +94,6 @@ class MatchPrefixParams:
     req: Optional[Req] = None
     # Whether a match with a req also probes the external KV store (linker).
     probe_external: bool = True
-    # Ranking and prefetch probes must leave a parked row available for admission.
-    is_probe: bool = False
-    # The scan owns a provisional loan. Direct decode preallocation has no scan.
-    match_scope: MatchScope | None = dataclasses.field(
-        default=None, repr=False, compare=False
-    )
 
 
 @dataclasses.dataclass
@@ -586,9 +580,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         if group is not None:
             group.alloc_group_begin(num_candidates)
         try:
-            yield PrefillScan(
-                cache=self, mode=mode, track_state=slots is not None, budget=budget
-            )
+            yield PrefillScan(cache=self, mode=mode, track_state=slots is not None)
         finally:
             if group is not None:
                 group.alloc_group_end()
@@ -598,7 +590,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         kv = req.kv
         if kv is not scope.previous_kv:
             return
-        # A borrowed record and its state belong to the session.
+        # A retry can already hold the session's record at entry.
         if self.is_session_owned(req):
             return
         kv.mamba_cow_src_index = None

@@ -1879,18 +1879,8 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
     const __grid_constant__ CUtensorMap tmap_act,
     const Params p) {
   moe_kernel_impl<
-      Sh,
-      kFc1Prefetch,
-      kFc2Prefetch,
-      kAct,
-      kDomains,
-      kTileDomains,
-      kBudget,
-      kEP,
-      kMx,
-      kCkpt,
-      false,
-      kFlashInferEpilogue>(tmap_w13, tmap_w2, tmap_x, tmap_act, nullptr, nullptr, p);
+      Sh, kFc1Prefetch, kFc2Prefetch, kAct, kDomains, kTileDomains, kBudget, kEP, kMx, kCkpt, false, kFlashInferEpilogue>(
+      tmap_w13, tmap_w2, tmap_x, tmap_act, nullptr, nullptr, p);
 }
 
 template <class Sh, uint32_t kFc1Prefetch, uint32_t kFc2Prefetch, auto kAct, uint32_t kBudget, bool kMx>
@@ -2526,7 +2516,15 @@ struct FP8BlockDecodeMoEFusedShared {
         .sh_w13_sf = static_cast<const uint8_t*>(sh_w13_scale.data_ptr()),
         .sh_w2_sf = static_cast<const uint8_t*>(sh_w2_scale.data_ptr()),
     };
-    launch_moe(dev, w13.data_ptr(), w2.data_ptr(), sh_w13.data_ptr(), sh_w2.data_ptr(), ws, num_tokens, params);
+    launch_moe(
+        dev,
+        w13.data_ptr(),
+        w2.data_ptr(),
+        sh_w13.data_ptr(),
+        sh_w2.data_ptr(),
+        ws,
+        num_tokens,
+        params);
   }
 
   static void run_fused_router_shared(
@@ -2659,7 +2657,15 @@ struct FP8BlockDecodeMoEFusedShared {
           .sh_w13_sf = static_cast<const uint8_t*>(sh_w13_scale.data_ptr()),
           .sh_w2_sf = static_cast<const uint8_t*>(sh_w2_scale.data_ptr()),
       };
-      launch_moe(dev, w13.data_ptr(), w2.data_ptr(), sh_w13.data_ptr(), sh_w2.data_ptr(), ws, num_tokens, params);
+      launch_moe(
+          dev,
+          w13.data_ptr(),
+          w2.data_ptr(),
+          sh_w13.data_ptr(),
+          sh_w2.data_ptr(),
+          ws,
+          num_tokens,
+          params);
     }
   }
 
@@ -2786,7 +2792,15 @@ struct FP8BlockDecodeMoEFusedShared {
           .sh_w13_sf = static_cast<const uint8_t*>(sh_w13_scale.data_ptr()),
           .sh_w2_sf = static_cast<const uint8_t*>(sh_w2_scale.data_ptr()),
       };
-      launch_moe(dev, w13.data_ptr(), w2.data_ptr(), sh_w13.data_ptr(), sh_w2.data_ptr(), ws, num_tokens, params);
+      launch_moe(
+          dev,
+          w13.data_ptr(),
+          w2.data_ptr(),
+          sh_w13.data_ptr(),
+          sh_w2.data_ptr(),
+          ws,
+          num_tokens,
+          params);
     }
   }
 };

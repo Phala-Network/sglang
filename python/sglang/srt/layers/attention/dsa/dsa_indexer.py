@@ -38,7 +38,6 @@ from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
     fused_store_index_k_cache,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.environ import envs
@@ -957,10 +956,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ):
         if self.bf16_head_gate:
             return self._bf16_head_gate(x)
-        if is_batch_invariant_mode_enabled():
-            # Eager: avoid torch.compile lowering aten::mm.dtype past the
-            # batch-invariant dispatcher back to batch-variant cuBLAS.
-            return self._project_head_gates(x) * (self.n_heads**-0.5)
         return self._project_and_scale_head_gates_fp32(x)
 
     def _get_logits_head_gate(
@@ -970,11 +965,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return self._apply_q_scale_and_softmax_scale(
                 self._bf16_head_gate(x), q_scale
             )
-        if is_batch_invariant_mode_enabled():
-            # Eager: avoid torch.compile lowering aten::mm.dtype past the
-            # batch-invariant dispatcher back to batch-variant cuBLAS.
-            weights = self._project_head_gates(x) * (self.n_heads**-0.5)
-            return weights.unsqueeze(-1) * q_scale * self.softmax_scale
         return self._get_logits_head_gate_fp32(x, q_scale)
 
     def _bf16_head_gate(self, x: torch.Tensor) -> torch.Tensor:
@@ -1148,10 +1138,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 
-            if (
-                not is_batch_invariant_mode_enabled()
-                and x.shape[0] <= _MERGED_K_GATE_MAX_M
-            ):
+            if x.shape[0] <= _MERGED_K_GATE_MAX_M:
                 kw = tiny_gemm_bf16(x, self._wk_gate_weight)
             else:
                 kw = torch.mm(x, self._wk_gate_weight.t())
@@ -3218,6 +3205,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             forward_batch.forward_mode.is_extend_without_speculative()
             or forward_batch.forward_mode.is_decode_or_idle()
         )
+        x_meta = x[0] if isinstance(x, tuple) else x
 
         # Fast path: only compute and store k cache, skip all q and weights ops.
         # num_tokens (graph contract) slices to the unpadded count.
@@ -3276,8 +3264,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if not return_indices:
             return None
 
-        # MLA: every row fits index_topk, so every key is selected.
-        raw_topk_result = metadata.trivial_topk(self.index_topk)
+        # MLA: use dummy logits with topk kernel's fast path to generate indices
+        # When length <= 2048, naive_topk_cuda directly generates [0,1,...,length-1,-1,...]
+        seq_lens_expanded = metadata.get_seqlens_expanded()
+        # TODO(dark): replace the stupid transform with 1 kernel launch here
+        dummy_logits = torch.zeros(
+            seq_lens_expanded.shape[0],
+            self.index_topk,
+            dtype=torch.float32,
+            device=x_meta.device,
+        )
+        raw_topk_result = metadata.topk_transform(dummy_logits, self.index_topk)
         if topk_result is not None:
             # PCG/BCG: fill the valid prefix of the padded static buffer and
             # leave padded rows at the -1 sentinel.

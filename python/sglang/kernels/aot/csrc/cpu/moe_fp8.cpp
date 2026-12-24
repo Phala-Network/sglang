@@ -270,9 +270,7 @@ void shared_expert_fp8_kernel_impl(
     float routed_scaling_factor,
     int64_t M,
     int64_t N,
-    int64_t K,
-    bool has_limit,
-    float limit) {
+    int64_t K) {
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
 
@@ -343,17 +341,7 @@ void shared_expert_fp8_kernel_impl(
           /*   block_size_K */ block_size_K,
           /*   do_unpack    */ do_unpack);
 
-      apply_moe_activation_tile(
-          ic + mb * BLOCK_M * N,
-          C0,
-          C1,
-          m_size,
-          N,
-          nb,
-          BLOCK_N,
-          has_limit ? CPUActMethod::silu_and_mul_clamp : CPUActMethod::silu_and_mul,
-          0.f,
-          limit);
+      apply_moe_activation_tile(ic + mb * BLOCK_M * N, C0, C1, m_size, N, nb, BLOCK_N, CPUActMethod::silu_and_mul);
     });
 
     if (use_brgemm) {
@@ -432,9 +420,7 @@ void shared_expert_fp8_kernel_impl(
       float routed_scaling_factor,                     \
       int64_t M,                                       \
       int64_t N,                                       \
-      int64_t K,                                       \
-      bool has_limit,                                  \
-      float limit)
+      int64_t K)
 
 INSTANTIATE_SHARED_EXPERT_FP8_TEMPLATE(at::BFloat16);
 INSTANTIATE_SHARED_EXPERT_FP8_TEMPLATE(at::Half);

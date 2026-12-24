@@ -96,8 +96,6 @@ def grouped_matmul(
     K: tl.constexpr,
     GROUPS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
-    W_SCALE_N: tl.constexpr,
-    W_SCALE_G: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -110,13 +108,6 @@ def grouped_matmul(
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
     for group in range(GROUPS):
         k = group * GROUP_SIZE + lanes
-        # Overlap scale latency with the tile loads and dot.
-        act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
-        weight_scale = tl.load(
-            WEIGHT_SCALES + columns * W_SCALE_N + group * W_SCALE_G,
-            columns < N,
-            other=0,
-        )
         if USE_TMA:
             a = QUANTIZED.load([tl.program_id(0) * BLOCK_M, group * GROUP_SIZE])
             b = tl.trans(WEIGHT.load([tl.program_id(1) * BLOCK_N, group * GROUP_SIZE]))
@@ -138,6 +129,10 @@ def grouped_matmul(
             dot = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16), out_dtype=tl.float32)
         else:
             dot = tl.dot(a, b, out_dtype=tl.int32)
+        act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
+        weight_scale = tl.load(
+            WEIGHT_SCALES + columns * GROUPS + group, columns < N, other=0
+        )
         # Each K group has its own scale. Match addcmul(dot, a_scale * w_scale)
         # in the original group order, rather than scaling one full-K dot.
         scale = act_scale[:, None] * weight_scale[None, :]
@@ -278,14 +273,13 @@ def swiglu_fc1_quantize(
     weight_rows = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for group in tl.range(0, GROUPS, num_stages=STAGES):
-        # Overlap scale latency with TMA loads and dot.
+        a = a_desc.load([pid_m * BLOCK_M, group * GROUP_SIZE])
+        b = w_desc.load([pid_n * BLOCK_N, group * GROUP_SIZE])
+        dot = tl.dot(a, b.T, out_dtype=tl.int32)
         act_scale = tl.load(ACT_SCALES + group * M + rows, rows < M, other=0)
         weight_scale = tl.load(
             WEIGHT_SCALES + weight_rows * W_SCALE_N + group * W_SCALE_G
         )
-        a = a_desc.load([pid_m * BLOCK_M, group * GROUP_SIZE])
-        b = w_desc.load([pid_n * BLOCK_N, group * GROUP_SIZE])
-        dot = tl.dot(a, b.T, out_dtype=tl.int32)
         scale = act_scale[:, None] * weight_scale[None, :]
         accumulator = tl.fma(dot.to(tl.float32), scale, accumulator)
     gate, up = tl.split(
@@ -298,13 +292,7 @@ def swiglu_fc1_quantize(
     values = (silu * up).to(tl.bfloat16).to(tl.float32)
     amax = tl.reduce(tl.abs(values), axis=1, combine_fn=maximum_with_nan)
     scale = tl.maximum(amax, 1.0e-6, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
-    # One rcp_rn per row plus FMA refinement matches div_rn over every BF16 pair.
-    inv_scale = libdevice.rcp_rn(scale)[:, None]
-    q = values * inv_scale
-    q = tl.where(
-        inv_scale > 0.0, tl.fma(tl.fma(-q, scale[:, None], values), inv_scale, q), q
-    )
-    quantized = libdevice.nearbyint(q)
+    quantized = libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
     quantized = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
     columns = pid_n * OUT_GROUP + tl.arange(0, OUT_GROUP)
     tl.store(
@@ -390,7 +378,6 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
     n, groups = weight_scale.shape
     group_size = k // groups
     block_k = max(32, triton.next_power_of_2(group_size))
-    w_scale_n, w_scale_g = weight_scale.stride()
     block_m, block_n, warps = 16, 64, 4
     stages = 2
     exact_bf16_dot = False
@@ -432,10 +419,6 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
                     quantized, [block_m, group_size]
                 )
                 weight = TensorDescriptor.from_tensor(weight, [block_n, group_size])
-    elif block_k <= 128 and groups > 1 and w_scale_n == 1 and w_scale_g > 1:
-        # Pipeline group-major fallback loads without calling by_group() (.T view);
-        # keep row-major and single-group [N, 1] (which may have stride (1, N)) at 2.
-        stages = 3
     grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         scales,
@@ -447,8 +430,6 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
         k,
         groups,
         group_size,
-        w_scale_n,
-        w_scale_g,
         block_m,
         block_n,
         block_k,
@@ -464,8 +445,6 @@ def bf16_integer_matmul(quantized, scales, weight, weight_scale, output):
     """int8_matmul for INT8 values held in BF16 activations and weights."""
     from triton.tools.tensor_descriptor import TensorDescriptor
 
-    # grouped_matmul_bf16 assumes row-major scales, unlike the strided INT8 kernels.
-    weight_scale = weight_scale.contiguous()
     m, k = quantized.shape
     n, groups = weight_scale.shape
     group_size = k // groups
@@ -497,14 +476,10 @@ def by_group_matmul(quantized, scales, weight, weight_scale, output):
     m, k = quantized.shape
     n, groups = weight_scale.shape
     group_size = k // groups
-    if m < 128:
-        # Deeper pipelining hides per-group latency on small-M projections (e.g. audio).
-        block_m = min(64, max(16, triton.next_power_of_2(m)))
-        block_n, warps, group_m, stages = 64, 4, 4, 4
-    elif group_size == 128:
-        block_m, block_n, warps, group_m, stages = 128, 128, 8, 16, 3
+    if group_size == 128:
+        block_m, block_n, warps, group_m = 128, 128, 8, 16
     else:
-        block_m, block_n, warps, group_m, stages = 128, 64, 4, 4, 3
+        block_m, block_n, warps, group_m = 128, 64, 4, 4
     a_desc = TensorDescriptor.from_tensor(quantized, [block_m, group_size])
     w_desc = TensorDescriptor.from_tensor(weight, [block_n, group_size])
     grouped_matmul_by_group[(triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)](
@@ -522,19 +497,20 @@ def by_group_matmul(quantized, scales, weight, weight_scale, output):
         block_m,
         block_n,
         group_m,
-        stages,
+        3,
         num_warps=warps,
         enable_fp_fusion=False,
     )
 
 
 def use_by_group(flat: Tensor, weight: Tensor, group_size: int) -> bool:
+    m, k = flat.shape
     return (
         weight.dtype == torch.int8
         and scales_by_group_supported(flat.device)
-        and weight.shape[0] >= 128
+        and min(m, weight.shape[0]) >= 128
         and group_size in (64, 128)
-        and flat.shape[1] % 16 == 0
+        and k % 16 == 0
         and weight.data_ptr() % 16 == 0
         and not torch.compiler.is_compiling()
     )
@@ -565,7 +541,7 @@ def int8_swiglu_quantize(
     scales = torch.empty((ffn // 64, m), device=x.device, dtype=torch.float32).T
     with torch.cuda.device(x.device):
         act, act_scales = quantize_rows(flat, group_size, scales_by_group=True)
-        block_m, warps = (32, 4) if m <= 64 else (128, 8)
+        block_m = 128
         a_desc = TensorDescriptor.from_tensor(act, [block_m, group_size])
         w_desc = TensorDescriptor.from_tensor(weight, [128, group_size])
         swiglu_fc1_quantize[(triton.cdiv(m, block_m) * (ffn // 64),)](
@@ -584,7 +560,7 @@ def int8_swiglu_quantize(
             block_m,
             8,
             3,
-            num_warps=warps,
+            num_warps=8,
             enable_fp_fusion=False,
         )
     return quantized, scales
@@ -718,6 +694,8 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
                 )
                 by_group_matmul(quantized, scales, weight, weight_scale, output)
                 return output.reshape(*x.shape[:-1], n)
+            # The kernels below read row-major weight scales.
+            weight_scale = weight_scale.contiguous()
             if weight.dtype == torch.bfloat16:
                 quantized, scales = quantize_rows(flat, k // groups, torch.bfloat16)
                 bf16_integer_matmul(quantized, scales, weight, weight_scale, output)

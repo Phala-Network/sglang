@@ -386,7 +386,7 @@ class SchedulerDllmMixin:
             )
             return
 
-        # Only ordinary requests are eligible for stall recovery by replay.
+        # Retraction parks a session row with its KV still live.
         for victim in reversed(holders):
             if not self.tree_cache.is_session_owned(victim):
                 break
@@ -510,11 +510,10 @@ class SchedulerDllmMixin:
                         break
 
                     outcome = admission.add_incoming(
-                        req,
-                        truncation_align_size=self.truncation_align_size,
-                        match=scope,
+                        req, truncation_align_size=self.truncation_align_size
                     )
                     if outcome.admitted:
+                        scope.keep()
                         req.determine_dllm_phase()
                     elif outcome.scan_verdict == AddReqResult.UNSCHEDULABLE or (
                         outcome.scan_verdict == AddReqResult.NO_TOKEN

@@ -19,7 +19,6 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 if TYPE_CHECKING:
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.managers.req import Req
-    from sglang.srt.mem_cache.prefill_match import MatchScope
 
 
 def block_quota(config: DllmConfig, *, input_tokens: int) -> int:
@@ -60,18 +59,13 @@ class DllmAdmission:
         )
 
     def add_incoming(
-        self,
-        req: Req,
-        *,
-        truncation_align_size: int | None,
-        match: MatchScope | None = None,
+        self, req: Req, *, truncation_align_size: int | None
     ) -> PrefillOutcome:
         return self.adder.add_one_req(
             req,
             has_chunked_req=True,
             truncation_align_size=truncation_align_size,
             block=self._incoming_block(req),
-            match=match,
         )
 
     def add_staged_reqs(self, reqs: list[Req]) -> AddReqResult:

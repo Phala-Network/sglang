@@ -35,12 +35,7 @@ class VerifyProgress(msgspec.Struct, frozen=True):
 
     start: int
     end: int
-    # Grammar termination can shorten the host output after device writes.
-    device_end: int
-
-    @property
-    def fully_committed(self) -> bool:
-        return self.end == self.device_end
+    fully_committed: bool
 
     @classmethod
     def from_result(
@@ -56,5 +51,5 @@ class VerifyProgress(msgspec.Struct, frozen=True):
         verify_len = max(retained - (num_non_draft - 1), 0)
         end = req.seqlen - 1
         return cls(
-            start=end - verify_len, end=end, device_end=end + num_accept - retained
+            start=end - verify_len, end=end, fully_committed=retained == num_accept
         )

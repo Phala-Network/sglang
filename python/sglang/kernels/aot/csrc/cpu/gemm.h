@@ -72,25 +72,18 @@ enum class CPUActMethod : int {
   silu_and_mul = 0,
   swiglu = 1,
   gelu_and_mul = 2,
-  silu_and_mul_clamp = 3,
-  relu2 = 4,
 };
 
 // swiglu is selected by its (alpha, limit) parameters rather than by name and
-// takes precedence; limit alone selects clamped silu_and_mul.
-inline CPUActMethod
-act_method_from_string(const std::optional<std::string>& activation, bool has_alpha, bool has_limit) {
+// takes precedence; the name is still validated, so it cannot pass silently.
+inline CPUActMethod act_method_from_string(const std::optional<std::string>& activation, bool has_swiglu_params) {
   const bool unnamed_or_silu = !activation.has_value() || activation.value() == "silu";
-  if (has_alpha && has_limit) {
+  if (has_swiglu_params) {
     TORCH_CHECK(
         unnamed_or_silu || activation.value() == "swiglu",
         "Unsupported activation with clamped swiglu parameters: ",
         activation.value());
     return CPUActMethod::swiglu;
-  }
-  if (!has_alpha && has_limit) {
-    TORCH_CHECK(unnamed_or_silu, "Unsupported activation with clamp limit: ", activation.value());
-    return CPUActMethod::silu_and_mul_clamp;
   }
   if (unnamed_or_silu) {
     return CPUActMethod::silu_and_mul;
@@ -98,10 +91,7 @@ act_method_from_string(const std::optional<std::string>& activation, bool has_al
   if (activation.value() == "gelu") {
     return CPUActMethod::gelu_and_mul;
   }
-  if (activation.value() == "relu2") {
-    return CPUActMethod::relu2;
-  }
-  TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu, relu2");
+  TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu");
 }
 
 enum class CPUQuantMethod : int64_t {
@@ -606,9 +596,7 @@ void shared_expert_fp8_kernel_impl(
     float routed_scaling_factor,
     int64_t M,
     int64_t N,
-    int64_t K,
-    bool has_limit,
-    float limit);
+    int64_t K);
 
 // tinygemm interface
 template <typename scalar_t>

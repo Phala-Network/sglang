@@ -93,9 +93,6 @@ _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
 
-if _is_npu:
-    from sglang.srt.hardware_backend.npu.collectives import reduce_scatter_as_all_reduce
-
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
 # use int value instead of ReduceOp.SUM to support torch compile
@@ -625,8 +622,6 @@ class GroupCoordinator:
 
         self.ca_comm: Optional[Any] = None
         self.qr_comm: Optional[QuickAllReduce] = None
-        self.tlx_ar_comm: Optional[Any] = None
-        self._on_destroy: List[Callable[[], None]] = []
 
         self.pcie_ipc_comm: Optional[Any] = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
@@ -664,14 +659,6 @@ class GroupCoordinator:
                 logger.warning(
                     f"Setup Custom allreduce failed with {e}. To silence this "
                     "warning, specify --disable-custom-all-reduce explicitly."
-                )
-            if is_hip():
-                from sglang.srt.distributed.device_communicators.tlx_all_reduce import (
-                    maybe_create_tlx_all_reduce,
-                )
-
-                self.tlx_ar_comm = maybe_create_tlx_all_reduce(
-                    group=self.cpu_group, device=self.device, world_size=self.world_size
                 )
 
             if self.use_quick_allreduce and is_hip():
@@ -904,7 +891,6 @@ class GroupCoordinator:
             # outplace custom op.
             if (
                 self.ca_comm is None
-                and self.tlx_ar_comm is None
                 and self.qr_comm is None
                 and self.pymscclpp_comm is None
                 and self.torch_symm_mem_comm is None
@@ -926,8 +912,6 @@ class GroupCoordinator:
             self.ca_comm is not None
             and not self.ca_comm.disabled
             and self.ca_comm.should_custom_ar(input_)
-        ) or (
-            self.tlx_ar_comm is not None and self.tlx_ar_comm.should_all_reduce(input_)
         )
         if (
             pynccl_comm is not None
@@ -1131,13 +1115,6 @@ class GroupCoordinator:
                 self.pymscclpp_comm is not None
                 and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
             )
-        # Ahead of ``ca``: SGLANG_USE_TLX_ALLREDUCE replaces aiter's kernels for the messages it accepts.
-        if (
-            self.tlx_ar_comm is not None
-            and not should_use_pymscclpp_allreduce
-            and self.tlx_ar_comm.should_all_reduce(input_)
-        ):
-            return "tlx"
         if (
             self.ca_comm is not None
             and not self.ca_comm.disabled
@@ -1226,8 +1203,6 @@ class GroupCoordinator:
         qr_comm = self.qr_comm
         pymscclpp_comm = self.pymscclpp_comm
         torch_symm_mem_comm = self.torch_symm_mem_comm
-        if outplace_all_reduce_method == "tlx":
-            return self.tlx_ar_comm.all_reduce(input_)
         assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
         if outplace_all_reduce_method == "ca":
             assert not ca_comm.disabled
@@ -1308,9 +1283,6 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
-        if _is_npu and reduce_scatter_as_all_reduce(self, output, input):
-            return output
-
         # PyTorch assumes contiguous tensors: ProcessGroupNCCL2 fails on non-contiguous
         # ones, ProcessGroupNCCL returns wrong results; pynccl ignores strides too.
         # See https://github.com/pytorch/pytorch/issues/209788
@@ -1477,8 +1449,6 @@ class GroupCoordinator:
         group = self.device_group
         if self.world_size == 1:
             output.copy_(input)
-        elif _is_npu and reduce_scatter_as_all_reduce(self, output, input, sizes):
-            return
         elif sizes is not None:
             input_list = []
             offset = 0
@@ -1529,8 +1499,7 @@ class GroupCoordinator:
         return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
-        # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4
-        # and partition-pair TP4/TP6/TP8.
+        # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4.
         # Set SGLANG_USE_AITER_AG=0 to disable both.
         # The communicator's should_custom_ag owns shape/layout validation
         # (for AITER: 16B alignment, weak-contiguous, supported topology, and
@@ -2404,16 +2373,7 @@ class GroupCoordinator:
             torch.distributed.recv(tensor, self.ranks[src], self.device_group)
         return tensor
 
-    def on_destroy(self, close: Callable[[], None]) -> None:
-        """Run ``close`` at the start of ``destroy()``, while both process groups exist, latest first: for resources
-        bound to this group that its owner keeps outside it. ``close`` may be collective, so every rank registers the
-        same callbacks in the same order."""
-        self._on_destroy.append(close)
-
     def destroy(self):
-        callbacks, self._on_destroy = self._on_destroy, []
-        for close in reversed(callbacks):
-            close()
         if getattr(self, "_dp_collective_key", None) is not None:
             from sglang.kernels.ops.communication.sp_collective import unregister_comm
 
@@ -2427,10 +2387,6 @@ class GroupCoordinator:
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
-        # Also before destroy_process_group(): its raw HIP buffers are freed collectively on cpu_group.
-        if self.tlx_ar_comm is not None:
-            self.tlx_ar_comm.close()
-            self.tlx_ar_comm = None
         if getattr(self, "_cp_mnnvl_comm", None) is not None:
             from sglang.srt.layers.cp.cp_mnnvl_comm import destroy_cp_mnnvl_comm
 

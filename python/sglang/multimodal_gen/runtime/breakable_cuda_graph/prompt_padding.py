@@ -204,13 +204,6 @@ def bucket_text_seq_lens(obj: Any, *, target: int) -> Any:
     return obj
 
 
-def keep_prompt_shape(
-    call_kwargs: dict, _current_model: Any, _buckets: tuple[int, ...]
-) -> dict:
-    """Use the exact graph signature even when a prompt mask is present."""
-    return call_kwargs
-
-
 def pad_masked_prompt_kwargs(call_kwargs: dict, buckets: tuple[int, ...]) -> dict:
     """Generic, model-agnostic prompt padding for models that pass a prompt
     attention mask alongside their text embeddings."""
@@ -316,8 +309,10 @@ def _ensure_model_padders_registered() -> None:
         return
     _model_padders_registered = True
     from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders import (  # noqa: F401
-        exact_shape,
+        hunyuanvideo15,
         ideogram,
+        longcat_image,
+        ming_image,
         minimax_h3,
         qwen_image,
         qwen_image21,

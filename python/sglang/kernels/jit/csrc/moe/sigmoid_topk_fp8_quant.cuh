@@ -106,16 +106,8 @@ struct SigmoidTopkFp8QuantKernel {
         .with_strides({-1, 1})
         .verify(scores);
     TensorMatcher({dev::kNumExperts}).with_dtype<fp32_t>().with_strides({1}).with_device(device).verify(bias);
-    TensorMatcher({M_, dev::kTopK})
-        .with_dtype<fp32_t>()
-        .with_strides({dev::kTopK, 1})
-        .with_device(device)
-        .verify(out_w);
-    TensorMatcher({M_, dev::kTopK})
-        .with_dtype<int32_t>()
-        .with_strides({dev::kTopK, 1})
-        .with_device(device)
-        .verify(out_i);
+    TensorMatcher({M_, dev::kTopK}).with_dtype<fp32_t>().with_strides({dev::kTopK, 1}).with_device(device).verify(out_w);
+    TensorMatcher({M_, dev::kTopK}).with_dtype<int32_t>().with_strides({dev::kTopK, 1}).with_device(device).verify(out_i);
 
     const auto quant = build_quant_context<dev::QTrait, /*kMasked=*/false>(x, out_q, out_s).params;
     const auto M = static_cast<uint32_t>(M_.unwrap());

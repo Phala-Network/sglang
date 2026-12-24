@@ -64,6 +64,7 @@ def _lora_manager(slots):
     pool.load_lora_weight_to_buffer = lambda *_args: None
 
     manager = LoRAManager.__new__(LoRAManager)
+    manager.lora_backend = mock.Mock()
     manager.max_device_loras = slots
     manager.memory_pool = pool
     manager.num_pinned_loras = 0

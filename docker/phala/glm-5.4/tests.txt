@@ -12,6 +12,9 @@ entrypoints/openai/test_serving_tokenize.py
 entrypoints/test_ready.py
 function_call/test_glm_streaming_undefined_tools.py
 function_call/test_normalize_json_schema_types.py
+lora/test_lora_inactive_batch_skip.py
+lora/test_triton_v2_decode_metadata_reuse.py
+lora/test_triton_v2_decode_routing.py
 managers/test_deferred_output.py
 managers/test_finish_length_speculative.py
 managers/test_incremental_detokenize.py

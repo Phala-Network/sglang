@@ -205,6 +205,14 @@ class TestCliGuide(CustomTestCase):
             recipe["env"]["SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK"],
         )
 
+    def test_terminal_hides_seed_but_launches_with_it(self):
+        seed = "3949281735"
+        execvpe, stdout, stderr, _ = self._guide(
+            QWEN, device=H200, gpus=4, answers=[f"--random-seed {seed}", ""]
+        )
+        self.assertIn(seed, execvpe.call_args.args[1])
+        self.assertNotIn(seed, stdout + stderr)
+
     def test_no_command_for_this_machine_falls_back(self):
         for name, device, gpus, message in (
             ("unknown GPU", "NVIDIA A100-SXM4-80GB", 4, "4x NVIDIA A100"),

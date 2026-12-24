@@ -103,6 +103,7 @@ class ServingCompletionTestCase(unittest.TestCase):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
         # build the mock TokenizerManager once for every test
         tm = Mock(spec=TokenizerManager)
+        tm.served_model_name = "x"
 
         tm.tokenizer = Mock()
         tm.tokenizer.encode.return_value = [1, 2, 3, 4]

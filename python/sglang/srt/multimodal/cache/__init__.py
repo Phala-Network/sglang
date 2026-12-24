@@ -17,6 +17,7 @@ from sglang.srt.multimodal.cache.preprocess_cache import (
     CacheSizeProvider,
     MissAbandoned,
     MultimodalPreprocessCache,
+    copy_to_private_mapping,
     estimate_cache_size_bytes,
 )
 
@@ -31,6 +32,7 @@ __all__ = [
     "PreprocessFingerprintProvider",
     "build_artifact_key",
     "build_processor_fingerprint",
+    "copy_to_private_mapping",
     "estimate_cache_size_bytes",
     "media_preprocess_kwargs",
     "parse_content_hash",

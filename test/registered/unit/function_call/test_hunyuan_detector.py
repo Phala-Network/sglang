@@ -409,7 +409,7 @@ class TestHunyuanToolContracts(CustomTestCase):
         search.function.parameters["properties"]["query"] = {
             "type": ["string", "array"]
         }
-        with self.assertRaisesRegex(ValueError, "Unsupported strict Hunyuan schema"):
+        with self.assertRaisesRegex(ValueError, "Invalid tool schema or tool choice"):
             self._grammar("auto")
 
     def test_bare_tool_call_non_streaming(self):

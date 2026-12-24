@@ -511,7 +511,10 @@ class TestServerInfoExistingFieldsPreserved(CustomTestCase):
 
         info = _call_server_info_with(args)
 
+        self.assertNotIn("random_seed", info)
         for field in msgspec.structs.fields(ServerArgs):
+            if field.name == "random_seed":
+                continue
             self.assertIn(
                 field.name,
                 info,

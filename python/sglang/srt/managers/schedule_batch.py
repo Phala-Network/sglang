@@ -251,7 +251,7 @@ def retract_victim(
         )
         status_code = HTTPStatus.SERVICE_UNAVAILABLE
     req.request_finish(FINISH_ABORT(message, status_code=status_code))
-    logger.warning("retract_victim: aborted request %s: %s", req.rid, message)
+    logger.warning("retract_victim: aborted a request: %s", message)
     return False
 
 
@@ -339,9 +339,7 @@ def retract_decode(
             evict_for_req_count=0,
         )
         reqs_to_abort.append(last_req)
-        logger.warning(
-            "retract_decode: aborted last request %s due to OOM", last_req.rid
-        )
+        logger.warning("retract_decode: aborted last request due to OOM")
 
     batch.filter_batch(keep_indices=sorted_indices)
 

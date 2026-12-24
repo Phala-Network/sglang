@@ -72,6 +72,9 @@ class _FakeTokenizerManager(TokenizerControlMixin):
 
         return TokenizerManager._counted_send(self, obj)
 
+    def _engine_request(self, obj):
+        return obj
+
     async def async_dispatch(self, obj):
         from sglang.srt.managers.tokenizer_manager import TokenizerManager
 

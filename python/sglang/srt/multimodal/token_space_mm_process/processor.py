@@ -15,6 +15,7 @@ from sglang.srt.multimodal.processors.processor_config import MultimodalProcesso
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
     expand_token_placeholders,
 )
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
@@ -190,8 +191,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 # One failed close must not leak the rest or hide the request's error.
                 try:
                     item.close()
-                except Exception:
-                    logger.warning("Failed to close a video decoder", exc_info=True)
+                except Exception as e:
+                    logger.warning(
+                        "Failed to close a video decoder (%s)", safe_exception_type(e)
+                    )
         failures = [f for f in item_features if isinstance(f, BaseException)]
         for failure in failures:
             # A failed item's GPU tensors can sit in a reference cycle through its
@@ -200,7 +203,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             traceback.clear_frames(failure.__traceback__)
         if failures:
             for failure in failures[1:]:
-                logger.warning("Another media item also failed", exc_info=failure)
+                logger.warning(
+                    "Another media item also failed (%s)", safe_exception_type(failure)
+                )
             raise failures[0]
         return item_features
 

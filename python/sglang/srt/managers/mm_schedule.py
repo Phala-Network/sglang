@@ -251,8 +251,7 @@ def _discard_mismatched_cached_embedding(
     """Log and remove a cache entry that cannot serve the current item."""
     logger.warning(
         "Discarding cached multimodal embedding due to a token-count mismatch: "
-        "cache_key=%s, expected_tokens=%d, cached_tokens=%d. Recomputing embedding.",
-        cache_key,
+        "expected_tokens=%d, cached_tokens=%d. Recomputing embedding.",
         expected_token_count,
         cached_token_count,
     )
@@ -365,7 +364,7 @@ def _rows_key(
     return owner, (
         kind,
         items[0].modality,
-        tuple(item.cache_key for item in items),
+        tuple(item.embedding_cache_key for item in items),
         tuple(tuple(run) for run in offsets),
     )
 
@@ -432,7 +431,7 @@ def _item_rows_key(
     if item.offsets[0][0] >= chunk_start and item.offsets[-1][1] < chunk_end:
         return None
     # Another request's prefetched page can disappear between chunks.
-    if prefetched is not None and prefetched.holds_for(owner, item.cache_key):
+    if prefetched is not None and prefetched.holds_for(owner, item.embedding_cache_key):
         return None
     return _rows_key(owner=owner, kind="item", items=[item], offsets=item.offsets)
 
@@ -468,7 +467,7 @@ def _item_prefill_chunk(
         end_row=end_row,
         chunk_end=chunk_end,
         last_token=last_token,
-        cache_hash=item.cache_key,
+        cache_hash=item.embedding_cache_key,
     )
     return chunk
 
@@ -488,7 +487,7 @@ def _get_chunked_embedding_full(
     Fallback: encode all items at once, cache combined result, extract chunk.
     Used for non-bundled items or EVS results.
     """
-    item_hashes = [item.cache_key for item in embedding_items_per_req]
+    item_hashes = [item.embedding_cache_key for item in embedding_items_per_req]
     embedding_items_hash = MultiModalStaticCache.combine_hashes(item_hashes)
     rows_key = _rows_key(
         owner=owner, kind="full", items=embedding_items_per_req, offsets=items_offset
@@ -595,7 +594,7 @@ def _batch_encode_per_image_misses(
     expected token count, encode in a single ViT call, and populate the cache.
 
     Returns:
-        hash_to_embedding: mapping from (item.cache_key, token_count) to its full
+        hash_to_embedding: mapping from (item.embedding_cache_key, token_count) to its full
             embedding tensor.  Including the token count prevents two
             colliding hashes with different placeholder spans from being
             deduplicated within the same batch.
@@ -627,15 +626,17 @@ def _batch_encode_per_image_misses(
         for item, expected_token_count, _key, kept in overlapping:
             if kept is not None:
                 continue
-            cache_key = (item.cache_key, expected_token_count)
+            cache_key = (item.embedding_cache_key, expected_token_count)
             if cache_key in hash_to_embedding:
                 continue
             if prefetched is not None:
-                early = prefetched.prefetched(item.cache_key, expected_token_count)
+                early = prefetched.prefetched(
+                    item.embedding_cache_key, expected_token_count
+                )
                 if early is not None:
                     hash_to_embedding[cache_key] = early
                     continue
-            cached = embedding_cache.get_single(item.cache_key)
+            cached = embedding_cache.get_single(item.embedding_cache_key)
             if cached is not None:
                 cached_embedding = cached.embedding
                 cached_token_count = _embedding_token_count(cached_embedding)
@@ -643,7 +644,9 @@ def _batch_encode_per_image_misses(
                     hash_to_embedding[cache_key] = cached_embedding
                 else:
                     _discard_mismatched_cached_embedding(
-                        item.cache_key, expected_token_count, cached_token_count
+                        item.embedding_cache_key,
+                        expected_token_count,
+                        cached_token_count,
                     )
                     unique_misses[cache_key] = (item, expected_token_count)
             elif cache_key not in unique_misses:
@@ -736,14 +739,16 @@ def _get_chunked_embedding_by_item(
         if kept is not None:
             continue
         if prefetched is not None:
-            early = prefetched.prefetched(item.cache_key, expected_token_count)
+            early = prefetched.prefetched(
+                item.embedding_cache_key, expected_token_count
+            )
             if early is not None:
                 cached_embeddings[idx] = early
                 continue
         if not cache_fresh_rows and not embedding_cache.current_size:
             miss_items.append((idx, item, expected_token_count))
             continue
-        cached = embedding_cache.get_single(item.cache_key)
+        cached = embedding_cache.get_single(item.embedding_cache_key)
         if cached is not None:
             cached_embedding = cached.embedding
             cached_token_count = _embedding_token_count(cached_embedding)
@@ -751,7 +756,7 @@ def _get_chunked_embedding_by_item(
                 cached_embeddings[idx] = cached_embedding
             else:
                 _discard_mismatched_cached_embedding(
-                    item.cache_key, expected_token_count, cached_token_count
+                    item.embedding_cache_key, expected_token_count, cached_token_count
                 )
                 miss_items.append((idx, item, expected_token_count))
         else:
@@ -783,9 +788,9 @@ def _get_chunked_embedding_by_item(
 
         for (idx, item, expected_token_count), emb in zip(miss_items, split_embeddings):
             if cache_fresh_rows and embedding_cache.set(
-                item.cache_key, EmbeddingResult(embedding=emb)
+                item.embedding_cache_key, EmbeddingResult(embedding=emb)
             ):
-                cached = embedding_cache.get_single(item.cache_key)
+                cached = embedding_cache.get_single(item.embedding_cache_key)
                 if _embedding_token_count(cached.embedding) == expected_token_count:
                     emb = cached.embedding
             cached_embeddings[idx] = emb
@@ -813,7 +818,7 @@ def _assemble_per_image_chunk(
             item=item,
             key=key,
             kept=kept,
-            emb=hash_to_embedding.get((item.cache_key, token_count)),
+            emb=hash_to_embedding.get((item.embedding_cache_key, token_count)),
             chunk_start=req_info.extend_prefix_len,
             chunk_len=req_info.extend_seq_len,
         )
@@ -1087,7 +1092,7 @@ def _frame_group_item(
     )
     group.set_identity(
         structured_digest(
-            ("video_frame_group", item.cache_key, first_patch, num_patches)
+            ("video_frame_group", item.embedding_cache_key, first_patch, num_patches)
         )
     )
     return group
@@ -1179,7 +1184,7 @@ def _encode_frame_groups(
 
 
 def _cached_single_patch(item: MultimodalDataItem) -> Optional[torch.Tensor]:
-    cached = embedding_cache.get_single(item.cache_key)
+    cached = embedding_cache.get_single(item.embedding_cache_key)
     lo, hi = item.offsets[0]
     if cached is not None and _embedding_token_count(cached.embedding) == hi - lo + 1:
         return cached.embedding.reshape(-1, cached.embedding.shape[-1])
@@ -1219,7 +1224,7 @@ def _video_chunk_by_frame_group(
     held = None
     if spans[touched[0] * per_group][0] < chunk_start:
         held = _take_held_video_tail(
-            request.owner_rid, item.cache_key, touched[0], chunk_start
+            request.owner_rid, item.embedding_cache_key, touched[0], chunk_start
         )
     encoded = _encode_frame_groups(
         data_embedding_func,
@@ -1238,7 +1243,9 @@ def _video_chunk_by_frame_group(
         rest = held[hi - lo :] if group not in encoded else encoded[group][hi:]
         slices.append(rows)
         if rest.shape[0] > 0:
-            _hold_video_tail(request.owner_rid, item.cache_key, group, chunk_end, rest)
+            _hold_video_tail(
+                request.owner_rid, item.embedding_cache_key, group, chunk_end, rest
+            )
     return slices
 
 

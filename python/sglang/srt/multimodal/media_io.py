@@ -55,6 +55,7 @@ from sglang.srt.multimodal.media_budget import (
     check_decoded_bytes,
 )
 from sglang.srt.utils.device import is_cuda, is_npu
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
@@ -875,7 +876,8 @@ def load_audio(
             # torchcodec's bytes-buffer IO can fail on WAV files that carry
             # large trailing metadata chunks. Fall back to soundfile, which reads the PCM payload directly.
             logger.warning(
-                f"torchcodec AudioDecoder failed ({e}); falling back to soundfile + torchaudio."
+                "torchcodec AudioDecoder failed (%s); falling back to soundfile + torchaudio.",
+                safe_exception_type(e),
             )
 
     # Fallback: soundfile + torchaudio (ARM / no FFmpeg / torchcodec failure)
@@ -1055,11 +1057,11 @@ def _load_image(
                 from torchcodec.decoders import decode_jpeg
 
                 return decode_jpeg(image_bytes, mode="RGB", device="cuda")
-        except Exception as e:
+        except Exception:
             if gpu_image_decode == "nvjpeg_fancy":
-                _warn_fancy_jpeg_fallback(f"{type(e).__name__}: {e}")
+                _warn_fancy_jpeg_fallback("JPEG decode failed")
             else:
-                _warn_gpu_jpeg_fallback(f"{type(e).__name__}: {e}")
+                _warn_gpu_jpeg_fallback("JPEG decode failed")
     elif is_npu() and gpu_image_decode is True:
         # DVPP supports ordinary decoding; models requesting "nvjpeg_fancy" use PIL.
         from sglang.srt.hardware_backend.npu.jpeg import (
@@ -1072,6 +1074,8 @@ def _load_image(
     try:
         image = Image.open(BytesIO(image_bytes))
     except (OSError, SyntaxError) as e:
+        if isinstance(e, OSError) and e.errno is not None:
+            raise
         raise ImageDecodeError(f"Could not decode image: {e}") from e
     image = _fully_load_pil_image(image)
     return _apply_exif_orientation(image) if apply_exif_orientation else image
@@ -1086,6 +1090,8 @@ def _fully_load_pil_image(image: Image.Image) -> Image.Image:
     try:
         image.load()
     except (OSError, SyntaxError) as e:
+        if isinstance(e, OSError) and e.errno is not None:
+            raise
         raise ImageDecodeError(f"Could not decode image: {e}") from e
     return image
 

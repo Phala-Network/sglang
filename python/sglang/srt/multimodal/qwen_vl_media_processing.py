@@ -15,6 +15,7 @@ from sglang.srt.multimodal.serving_preprocessing import (
 from sglang.srt.multimodal.serving_preprocessing import (
     retry_on_cpu_after_gpu_oom as retry_preprocess_on_cpu,
 )
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
@@ -200,7 +201,7 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
             raise
         logger.warning(
             "CUDA video decoding failed, falling back to CPU. error=%s, frames=%d",
-            e,
+            safe_exception_type(e),
             len(indices),
         )
         # The traceback pins the failed worker's decoder and the successful

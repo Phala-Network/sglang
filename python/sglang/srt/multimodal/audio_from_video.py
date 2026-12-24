@@ -24,6 +24,7 @@ from sglang.srt.multimodal.media_budget import (
     ByteBudget,
     MediaBudgetExceeded,
 )
+from sglang.srt.utils.framework_log_privacy import safe_exception_trace
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +169,8 @@ def extract_audio_from_video_bytes(
         )
     except MediaBudgetExceeded:
         raise
-    except Exception:
-        logger.warning("Error extracting audio from video", exc_info=True)
+    except Exception as e:
+        logger.warning(
+            "Error extracting audio from video (%s)", safe_exception_trace(e)
+        )
         return None

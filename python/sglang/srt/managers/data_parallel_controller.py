@@ -19,7 +19,6 @@ import multiprocessing as mp
 import signal
 import threading
 import time
-import traceback
 from collections.abc import Callable
 from enum import Enum, auto
 from multiprocessing.connection import Connection, wait
@@ -82,6 +81,7 @@ from sglang.srt.server_args import (
 from sglang.srt.utils import numa_utils
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import local_worker_gpu_id, maybe_reindex_device_id
+from sglang.srt.utils.framework_log_privacy import safe_exception_trace
 from sglang.srt.utils.log_utils import configure_logger
 from sglang.srt.utils.network import (
     NetworkAddress,
@@ -1017,8 +1017,11 @@ class DataParallelController:
             return
         try:
             sock_send(self.send_to_tokenizer, AbortReq(rid=rid, abort_message=message))
-        except Exception:
-            logger.exception("[DPC] could not report rid=%s back to the tokenizer", rid)
+        except Exception as e:
+            logger.error(
+                "[DPC] could not report an abort back to the tokenizer (%s)",
+                safe_exception_trace(e),
+            )
 
     def event_loop(self):
         poller = zmq.Poller()
@@ -1122,8 +1125,8 @@ def run_data_parallel_controller_process(
             logger.error(
                 f"Scheduler or DataParallelController {proc.pid} terminated with {proc.exitcode}"
             )
-    except Exception:
+    except Exception as e:
         logger.error(
-            f"DataParallelController hit an exception: {traceback.format_exc()}"
+            "DataParallelController hit an exception (%s)", safe_exception_trace(e)
         )
         parent_process.send_signal(signal.SIGQUIT)

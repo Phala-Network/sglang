@@ -75,6 +75,7 @@ class TestPDDecodeMMFeatures(CustomTestCase):
         mgr.preferred_sampling_params = mgr.tokenizer = mgr.tokenizer_ipc_name = None
         mgr.sampling_params_class, mgr.send_to_scheduler = SamplingParams, tx
         mgr._validate_one_request = mgr._validate_mm_limits = Mock()
+        mgr.allow_auto_truncate, mgr._engine_owners = True, {}
         mgr.encoder_dispatch_ready, am = {}, AsyncMock(return_value=[])
         mgr.cuda_vmm_feature_transport = NS(prepare_for_dispatch_async=am)
         mgr.positional_embeds_transport = NS(prepare_for_dispatch=Mock(return_value=[]))
@@ -96,7 +97,9 @@ class TestPDDecodeMMFeatures(CustomTestCase):
         mc.hf_config = mc.hf_text_config = NS(architectures=[cfg.pop("arch", _TARGET)])
         mc.model_impl, mgr.fake_bootstrap_room_counter = cfg.pop("impl", _MI.SGLANG), 0
         room, host = cfg.pop("room", 23), cfg.pop("host", "prefill")
-        mgr.rid_to_state = {r: NS(time_stats=s(), abort_sent=False) for r in "vu"}
+        mgr.rid_to_state = {
+            r: NS(time_stats=s(), abort_sent=False, engine_rid=r) for r in "vu"
+        }
         outs = (out, second) if second is not None else (out,)
         mgr.mm_processor._outputs, base = iter(outs), _REQ | (req_kw or {})
         self._a.reset_mock()

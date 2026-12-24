@@ -132,17 +132,12 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
         self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
 
     def test_cuda_coredump_only_runs_on_cuda(self):
-        for is_cuda, enable_pyspy, expected_waits in (
-            (False, False, []),
-            (False, True, [5]),
-            (True, False, [5, 60]),
-        ):
+        for is_cuda, expected_waits in ((False, []), (True, [5, 60])):
             tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
             with (
-                self.subTest(is_cuda=is_cuda, enable_pyspy=enable_pyspy),
+                self.subTest(is_cuda=is_cuda),
                 envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(True),
                 envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.override(60),
-                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(enable_pyspy),
                 patch.object(
                     tokenizer_module.current_platform, "is_cuda", return_value=is_cuda
                 ),
@@ -152,12 +147,10 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
                 patch.object(
                     tokenizer_module, "trigger_cuda_user_coredump"
                 ) as coredump,
-                patch.object(tokenizer_module, "pyspy_dump_schedulers") as pyspy,
                 patch.object(tokenizer_module.time, "sleep") as sleep,
             ):
                 TokenizerManager.dump_requests_before_crash(tm)
                 self.assertEqual(coredump.call_count, int(is_cuda))
-                self.assertEqual(pyspy.call_count, int(enable_pyspy))
                 self.assertEqual(
                     [call.args[0] for call in sleep.call_args_list], expected_waits
                 )
@@ -191,7 +184,6 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
                 tempfile.TemporaryDirectory() as folder,
                 use_context(context),
                 patch.object(sys, "argv", list(_SECRET_ARGV)),
-                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(False),
                 envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(False),
             ):
                 tm.crash_dump_folder = folder
@@ -495,7 +487,6 @@ class TestCrashDumpTriggers(CustomTestCase):
         )
         active = [True]
         with (
-            patch("sglang.srt.utils.watchdog.pyspy_dump_schedulers"),
             patch("sglang.srt.utils.watchdog.psutil.Process") as process,
             patch("sglang.srt.utils.watchdog.time.sleep", lambda s: real_sleep(0.001)),
         ):

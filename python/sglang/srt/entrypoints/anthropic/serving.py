@@ -65,9 +65,9 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.entrypoints.openai.serving_base import GenerationStreamingResponse
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
-    _ClosingStreamingResponse,
     _WebTokenBudget,
 )
 from sglang.srt.entrypoints.search.web_tools import (
@@ -83,6 +83,10 @@ from sglang.srt.entrypoints.search.web_tools import (
     split_web_tool_calls,
 )
 from sglang.srt.observability.req_time_stats import monotonic_time
+from sglang.srt.utils.framework_log_privacy import (
+    safe_exception_trace,
+    safe_exception_type,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -551,10 +555,7 @@ def _tool_input(
         return parsed
     # arguments stay out of the log: a signed web_fetch URL carries its token
     logger.warning(
-        "Tool %r emitted arguments that are not a JSON object, rid=%s - "
-        "defaulting to empty input",
-        name,
-        rid,
+        "A tool call's arguments are not a JSON object; defaulting to empty input"
     )
     return {}
 
@@ -630,13 +631,14 @@ def _web_tool_failure(
     elif isinstance(exc, ValueError):
         status_code, detail = 400, str(exc)
     else:
-        logger.exception("Anthropic web tool request failed, rid=%s", rid)
+        logger.error(
+            "Anthropic web tool request failed (%s)", safe_exception_trace(exc)
+        )
         return 500, AnthropicError(type="api_error", message="Internal server error")
     logger.warning(
-        "Anthropic web tool request rejected, rid=%s: %s %s",
-        rid,
+        "Anthropic web tool request rejected: %s %s",
         status_code,
-        type(exc).__name__,
+        safe_exception_type(exc),
     )
     return status_code, AnthropicError(
         type=ERROR_TYPE_MAP.get(status_code, "api_error"),
@@ -773,7 +775,9 @@ class AnthropicServing:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.exception("Error converting Anthropic request: %s", e)
+            logger.error(
+                "Error converting Anthropic request (%s)", safe_exception_type(e)
+            )
             return self._error_response(
                 status_code=400,
                 error_type="invalid_request_error",
@@ -984,7 +988,7 @@ class AnthropicServing:
                 logger.warning(
                     "Dropping prior-turn thinking history (%d blocks): %s",
                     len(thinking_parts),
-                    e,
+                    safe_exception_type(e),
                 )
                 return None, None
 
@@ -1223,6 +1227,11 @@ class AnthropicServing:
                 continuous_usage_stats=True,
             )
 
+        if (
+            anthropic_request.thinking
+            and anthropic_request.thinking.display == "omitted"
+        ):
+            request_data["include_reasoning"] = False
         chat_request = ChatCompletionRequest(**request_data)
         chat_request._is_anthropic_messages = True
         if joined_fn is not None:
@@ -1250,7 +1259,7 @@ class AnthropicServing:
             # The backend has no adaptive throttle, so ``adaptive`` runs as ``enabled``.
             enabled = anthropic_request.thinking.type != "disabled"
             display = anthropic_request.thinking.display
-            if display in ("omitted", "updates"):
+            if display == "updates":
                 logger.warning(
                     "Anthropic thinking.display=%r is accepted for "
                     "SDK compatibility but reasoning text will still be "
@@ -1295,8 +1304,8 @@ class AnthropicServing:
         # equivalent beta system; accept-and-log so requests don't 400.
         if anthropic_request.betas:
             logger.info(
-                "Anthropic request opted into betas %s — no-op locally",
-                anthropic_request.betas,
+                "Anthropic request opted into %d betas",
+                len(anthropic_request.betas),
             )
 
         # Convert tools. Deferred tools stay in the list with defer_loading=True;
@@ -1323,12 +1332,7 @@ class AnthropicServing:
                     # because Anthropic provides the implementation. We can't
                     # forward them to the OpenAI tools array (which requires a
                     # schema), so skip with a visible log.
-                    logger.info(
-                        "Skipping built-in Anthropic server tool %r (type=%r): "
-                        "no native support in the OpenAI-compatible backend",
-                        tool.name,
-                        tool.type,
-                    )
+                    logger.info("Skipping unsupported built-in Anthropic server tool")
                     continue
 
                 # Custom tools always have a validated input_schema
@@ -1505,21 +1509,21 @@ class AnthropicServing:
                 message=str(e),
             )
         except HTTPException as e:
-            logger.warning(
-                "Non-streaming request rejected: %s %s", e.status_code, e.detail
-            )
+            logger.warning("Non-streaming request rejected: %s", e.status_code)
             return self._error_response(
                 status_code=e.status_code,
                 error_type=ERROR_TYPE_MAP.get(e.status_code, "api_error"),
                 message=_scrub_error_message(str(e.detail), e.status_code),
             )
         except Exception as e:
-            logger.exception("Error processing Anthropic request: %s", e)
+            logger.error(
+                "Error processing Anthropic request (%s)", safe_exception_type(e)
+            )
             return self._error_response(
                 status_code=500,
                 error_type="api_error",
                 message="Internal server error",
-                exception_name=type(e).__name__,
+                exception_name=safe_exception_type(e),
             )
 
         # Check for error responses from OpenAI handler
@@ -1724,7 +1728,7 @@ class AnthropicServing:
             finally:
                 await frames.aclose()
 
-        return _ClosingStreamingResponse(stream(), media_type="text/event-stream")
+        return GenerationStreamingResponse(stream(), media_type="text/event-stream")
 
     def _web_tool_error_response(
         self, exc: Exception, *, rid: Optional[str]
@@ -1768,12 +1772,14 @@ class AnthropicServing:
                 message=str(e),
             )
         except Exception as e:
-            logger.exception("Error converting streaming request: %s", e)
+            logger.error(
+                "Error converting streaming request (%s)", safe_exception_type(e)
+            )
             return self._error_response(
                 status_code=500,
                 error_type="api_error",
                 message="Internal server error",
-                exception_name=type(e).__name__,
+                exception_name=safe_exception_type(e),
             )
 
         return StreamingResponse(
@@ -1924,16 +1930,8 @@ class AnthropicServing:
             frames.append(_emit(MessageStopEvent()))
             return frames
 
-        def _parse_upstream_error(data_str: str) -> Optional[tuple[str, str]]:
-            """Detect an OpenAI handler streaming-error envelope.
-
-            ``OpenAIServingChat.create_streaming_error_response`` emits
-            ``data: {"error": {"object":"error","message":"...",
-            "type":"BadRequestError","code":400}}``; the regular
-            ChatCompletionStreamResponse validator rejects it. Pull the
-            type/message out so the Anthropic client sees the real
-            failure instead of a generic 'Stream processing error'.
-            """
+        def _upstream_error_type(data_str: str) -> Optional[str]:
+            """Map an OpenAI error code without forwarding upstream diagnostics."""
             try:
                 payload = json.loads(data_str)
             except (json.JSONDecodeError, ValueError):
@@ -1943,14 +1941,12 @@ class AnthropicServing:
             err = payload.get("error")
             if not isinstance(err, dict):
                 return None
-            upstream_message = err.get("message") or "Upstream error"
             code = err.get("code")
-            error_type = (
+            return (
                 ERROR_TYPE_MAP.get(code, "api_error")
                 if isinstance(code, int)
                 else "api_error"
             )
-            return error_type, str(upstream_message)
 
         # Pre-first-chunk errors from the OpenAI generator (e.g. tokenization
         # failure that raises ValueError before any chunk is yielded) would
@@ -1960,7 +1956,7 @@ class AnthropicServing:
         try:
             stream_iter = openai_stream.__aiter__()
         except Exception as e:
-            logger.exception("Failed to open OpenAI stream: %s", e)
+            logger.error("Failed to open OpenAI stream (%s)", safe_exception_type(e))
             for frame in _flush_on_error("api_error", "Internal server error"):
                 yield frame
             return
@@ -1977,14 +1973,19 @@ class AnthropicServing:
                 # ``stream_started`` flag is still False — surface as a
                 # proper Anthropic error event rather than aborting the
                 # StreamingResponse generator.
-                logger.warning("OpenAI stream raised before first chunk: %s", e)
+                logger.error(
+                    "OpenAI stream raised before first chunk (%s)",
+                    safe_exception_type(e),
+                )
                 for frame in _flush_on_error(
-                    "invalid_request_error", str(e) or "Request failed"
+                    "invalid_request_error", "Invalid request"
                 ):
                     yield frame
                 return
             except Exception as e:
-                logger.exception("OpenAI stream raised mid-flight: %s", e)
+                logger.error(
+                    "OpenAI stream raised mid-flight (%s)", safe_exception_type(e)
+                )
                 for frame in _flush_on_error("api_error", "Internal server error"):
                     yield frame
                 return
@@ -2044,28 +2045,17 @@ class AnthropicServing:
             try:
                 chunk = ChatCompletionStreamResponse.model_validate_json(data_str)
             except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as e:
-                # First check whether this is the OpenAI handler's
-                # streaming error envelope (validator rejects it because
-                # it lacks id/choices/created/model). Forwarding the real
-                # type/message keeps the failure debuggable instead of
-                # collapsing every backend error into "Stream processing
-                # error".
-                upstream = _parse_upstream_error(data_str)
-                if upstream is not None:
-                    error_type, error_message = upstream
-                    logger.warning(
-                        "Forwarding upstream stream error (%s): %s",
-                        error_type,
-                        error_message,
-                    )
-                    for frame in _flush_on_error(error_type, error_message):
+                error_type = _upstream_error_type(data_str)
+                if error_type is not None:
+                    logger.warning("Forwarding upstream stream error")
+                    for frame in _flush_on_error(error_type, "Stream processing error"):
                         yield frame
                     return
 
                 logger.warning(
-                    "Failed to parse Anthropic stream chunk (%s): %s",
-                    type(e).__name__,
-                    data_str[:200],
+                    "Failed to parse Anthropic stream chunk (%s, length=%d)",
+                    safe_exception_type(e),
+                    len(data_str),
                 )
                 for frame in _flush_on_error("api_error", "Stream processing error"):
                     yield frame
@@ -2182,8 +2172,8 @@ class AnthropicServing:
                         if content_block_type != "tool_use":
                             logger.warning(
                                 "Dropping tool_call argument delta with no "
-                                "open tool_use block: %r",
-                                (tc_func.arguments or "")[:100],
+                                "open tool_use block (length=%d)",
+                                len(tc_func.arguments),
                             )
                             continue
                         yield _emit(
@@ -2330,10 +2320,9 @@ class AnthropicServing:
         """
         if exception_name:
             logger.warning(
-                "Anthropic error response %s (exception=%s): %s",
-                error_type,
+                "Anthropic error response (status=%d, exception=%s)",
+                status_code,
                 exception_name,
-                message,
             )
         error_resp = AnthropicErrorResponse(
             error=AnthropicError(type=error_type, message=message)
@@ -2369,7 +2358,9 @@ class AnthropicServing:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.exception("Error converting count_tokens request: %s", e)
+            logger.error(
+                "Error converting count_tokens request (%s)", safe_exception_type(e)
+            )
             return self._error_response(
                 status_code=400,
                 error_type="invalid_request_error",
@@ -2405,10 +2396,10 @@ class AnthropicServing:
                 message=str(e),
             )
         except Exception as e:
-            logger.exception("Error counting tokens: %s", e)
+            logger.error("Error counting tokens (%s)", safe_exception_type(e))
             return self._error_response(
                 status_code=500,
                 error_type="api_error",
                 message="Internal server error",
-                exception_name=type(e).__name__,
+                exception_name=safe_exception_type(e),
             )

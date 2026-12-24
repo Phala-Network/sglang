@@ -21,7 +21,7 @@ import uuid
 from http import HTTPStatus
 from itertools import product
 from typing import Optional
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import HTTPException, Request
 from tokenizers import Tokenizer as BackendTokenizer
@@ -596,6 +596,7 @@ class ServingChatTestCase(CustomTestCase):
         self.stream_req = _user_request(temperature=0.7, max_tokens=100, stream=True)
 
         self.fastapi_request = Mock(spec=Request)
+        self.fastapi_request.receive = AsyncMock(side_effect=asyncio.Event().wait)
         self.fastapi_request.headers = {}
 
     def test_root_message_tools_are_effective_tools(self):
@@ -3624,7 +3625,8 @@ class ServingChatTestCase(CustomTestCase):
                 error_chunk_data = json.loads(c[len("data: ") :])
                 break
         self.assertIsNotNone(error_chunk_data, "Error chunk not found in stream")
-        self.assertEqual(error_chunk_data["error"]["message"], err_msg)
+        self.assertEqual(error_chunk_data["error"]["message"], "Generation aborted.")
+        self.assertNotIn(err_msg, "".join(chunks))
         self.assertEqual(error_chunk_data["error"]["code"], err_code.value)
 
         # Ensure the stream stops after the abort error
@@ -5357,6 +5359,7 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         self.chat = OpenAIServingChat(self.tm, self.template_manager)
         _use_chat_encoding(self.chat, "kimi_k3")
         self.fastapi_request = Mock(spec=Request)
+        self.fastapi_request.receive = AsyncMock(side_effect=asyncio.Event().wait)
         self.fastapi_request.headers = {}
 
     # ------------- helpers -------------
@@ -5582,6 +5585,118 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         self.assertEqual(end[0]["choices"][0]["finish_reason"], "server_interrupted")
         self.assertIsInstance(end[0]["choices"][0]["usage"], dict)
 
+    def test_validation_and_unmatched_metrics_exclude_request_data(self):
+        from fastapi import FastAPI
+        from fastapi.exceptions import RequestValidationError
+        from fastapi.testclient import TestClient
+
+        from sglang.srt.entrypoints.http_server import validation_exception_handler
+        from sglang.srt.observability import http_request_metrics as metrics
+
+        app = FastAPI()
+        app.state.openai_serving_chat = self.chat
+        app.add_exception_handler(RequestValidationError, validation_exception_handler)
+        metrics.add_http_request_metrics_middleware(app)
+        sentinel = "private-path-and-prompt-sentinel"
+
+        async def invalid():
+            raise RequestValidationError(
+                [
+                    {
+                        "loc": ("body", "messages", sentinel),
+                        "type": "value_error",
+                        "input": sentinel,
+                        "msg": sentinel,
+                        "ctx": {"error": sentinel},
+                    }
+                ]
+            )
+
+        paths = (
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/systemone",
+            "/generate",
+        )
+        for path in paths:
+            app.add_api_route(path, invalid, methods=["POST"])
+        with (
+            patch.object(metrics, "_http_request_metrics") as counters,
+            TestClient(app) as client,
+        ):
+            self.assertEqual(client.get("/" + sentinel).status_code, 404)
+            counters.requests_total.labels.assert_called_once_with(
+                endpoint="unmatched", method="GET"
+            )
+            for path in paths:
+                response = client.post(path, json={"messages": sentinel})
+                self.assertEqual(
+                    response.status_code, 422 if path == "/v1/systemone" else 400
+                )
+                self.assertNotIn(sentinel, response.text)
+            self.assertNotIn(sentinel, repr(counters.mock_calls))
+
+    def test_openai_sse_redacts_failure(self):
+        from sglang.srt.function_call.core_types import ToolCallParseError
+
+        _use_chat_encoding(self.chat, None)
+        sentinel = "private-openai-stream-sentinel"
+        safe = "Malformed Qwen4 tool call: missing function name"
+        for failure, code, kind, message in (
+            (ValueError(sentinel), 400, "BadRequestError", "Invalid request"),
+            (
+                ToolCallParseError(safe, error_type="malformed_tool_call"),
+                500,
+                "malformed_tool_call",
+                safe,
+            ),
+        ):
+            self._engine([self._event(text="partial"), failure])
+
+            async def run():
+                return [
+                    chunk
+                    async for chunk in self.chat._generate_chat_stream(
+                        Mock(), self._req(), self.fastapi_request
+                    )
+                ]
+
+            chunks = get_or_create_event_loop().run_until_complete(run())
+            self.assertNotIn(sentinel, "".join(chunks))
+            self.assertEqual(chunks[-1], "data: [DONE]\n\n")
+            error = self._frames(chunks)[-1]["error"]
+            self.assertEqual(
+                (error["code"], error["type"], error["message"]), (code, kind, message)
+            )
+
+    def test_native_tool_debug_excludes_output(self):
+        self.chat.tool_call_parser = "qwen3_coder"
+        tools = [Tool(type="function", function={"name": "lookup"})]
+        sentinel = "private-native-tool-sentinel"
+        for text, choice, diagnostic in (
+            ("<tool_call>" + sentinel, "auto", "Unparsed tool call output"),
+            (sentinel, "required", "Unparsed required tool call output"),
+        ):
+            with self.assertLogs(
+                "sglang.srt.entrypoints.openai.serving_chat", "DEBUG"
+            ) as logs:
+                self.chat._process_tool_calls(text, tools, {"type": "length"}, choice)
+            output = "\n".join(logs.output)
+            self.assertIn(diagnostic, output)
+            self.assertNotIn(sentinel, output)
+
+    def test_tool_debug_excludes_output(self):
+        sentinel = "private-tool-args-sentinel"
+        self.chat.tool_call_parser = None
+        with self.assertLogs(
+            "sglang.srt.entrypoints.openai.serving_chat", "DEBUG"
+        ) as logs:
+            self.chat._process_tool_calls(sentinel, [], {"type": "stop"}, "required")
+        output = "\n".join(logs.output)
+        self.assertIn("Unparsed required tool call output", output)
+        self.assertNotIn(sentinel, output)
+
     def test_mid_stream_failure_ends_every_open_choice(self):
         abort = self._event(
             index=0,
@@ -5592,7 +5707,8 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                 "message": "oom",
             },
         )
-        for name, failure in (("abort", abort), ("exception", RuntimeError("died"))):
+        sentinel = "private-stream-failure-sentinel"
+        for name, failure in (("abort", abort), ("exception", RuntimeError(sentinel))):
             with self.subTest(failure=name):
                 req = self._req(n=2)
                 self._engine(
@@ -5612,9 +5728,17 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                         )
                     ]
 
-                frames = self._frames(
-                    get_or_create_event_loop().run_until_complete(_run())
-                )
+                if name == "exception":
+                    with self.assertLogs(
+                        "sglang.srt.entrypoints.openai.serving_chat", level="WARNING"
+                    ) as logs:
+                        chunks = get_or_create_event_loop().run_until_complete(_run())
+                    self.assertIn("RuntimeError", "\n".join(logs.output))
+                    self.assertNotIn(sentinel, "\n".join(logs.output))
+                    self.assertTrue(all(r.exc_info is None for r in logs.records))
+                else:
+                    chunks = get_or_create_event_loop().run_until_complete(_run())
+                frames = self._frames(chunks)
                 ends = {
                     f["choices"][0]["index"]: f["choices"][0]["finish_reason"]
                     for f in frames
@@ -5820,6 +5944,34 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         self.assertEqual(increments[0]["internal_content"], [{"token_ids": [0]}])
         self.assertEqual(increments[1]["internal_content"], [{"token_ids": [3]}])
 
+    def test_excluded_reasoning_hides_overlapping_internal_ids(self):
+        """A visible prefix of a private token must never identify that token."""
+        self.chat.reasoning_parser = "kimi_k3"
+        self.template_manager.force_reasoning = True
+        pieces = [
+            "Answer-private-c381",
+            "<|close|>think<|sep|>",
+            "<|open|>response<|sep|>",
+            "A",
+        ]
+        self.tm.tokenizer.model.decode_single_token_bytes.side_effect = lambda i: (
+            pieces[i].encode()
+        )
+        event = self._event(
+            text="".join(pieces), finish={"type": "stop"}, completion_tokens=4
+        )
+        event["output_ids"] = list(range(4))
+        req = self._req(
+            stream_options={"include_internal_content": True},
+            reasoning={"exclude": True},
+        )
+        frames = self._frames(self._stream([event], req))
+        choices = [choice for frame in frames for choice in frame["choices"]]
+        self.assertEqual("".join(c["delta"].get("content") or "" for c in choices), "A")
+        self.assertNotIn(pieces[0], json.dumps(frames))
+        for choice in choices:
+            self.assertIsNone(choice.get("internal_content"))
+
     def test_reclassified_reasoning_keeps_original_token_ids(self):
         self.chat.reasoning_parser = "kimi_k3"
         self.template_manager.force_reasoning = True
@@ -5987,6 +6139,161 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
         request = ChatCompletionRequest(model="x", messages=self.MESSAGES, **kwargs)
         self.chat._process_messages(request, is_multimodal=False)
         return self.tm.tokenizer.apply_chat_template.call_args.kwargs
+
+    def test_media_errors_are_private_before_first_chunk(self):
+        import errno
+        import threading
+        import traceback
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from sglang.srt.entrypoints.http_server import openai_v1_chat_completions
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+        from sglang.srt.multimodal.modality import Modality
+        from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
+
+        class Processor(KimiK3ImageProcessor):
+            def __init__(self, executor):
+                self.io_executor = executor
+                self.mm_tokens = SimpleNamespace(image_token_id=1)
+                self.mm_preprocess_cache = SimpleNamespace(enabled=True)
+
+            async def prepare_media_artifacts(self, image_data, **kwargs):
+                snapshot = self.snapshot_media_source(image_data[0], Modality.IMAGE)
+                self.decode_media_snapshot(snapshot, Modality.IMAGE)
+                raise AssertionError("expected decode failure")
+
+        failures = []
+
+        video_loaded = threading.Event()
+
+        def load_video(*args, **kwargs):
+            video_loaded.set()
+            return object()
+
+        async def generate(obj, raw_request):
+            # The template stub emits one image marker. Exercise real media dispatch.
+            obj.input_ids = [1, 2]
+            obj.normalize_batch_and_arguments()
+            try:
+                yield await TokenizerManager._tokenize_one_request(self.tm, obj)
+            except Exception:
+                failures.append(traceback.format_exc())
+                raise
+
+        self.tm.model_config.is_multimodal = True
+        self.tm.generate_request = generate
+        self.tm.allow_auto_truncate = True
+        self.tm._validate_mm_limits = TokenizerManager._validate_mm_limits.__get__(
+            self.tm
+        )
+        self.tm._normalize_mm_content_hashes = (
+            TokenizerManager._normalize_mm_content_hashes
+        )
+        app = FastAPI()
+        app.state.openai_serving_chat = self.chat
+        path = "/v1/chat/completions"
+        app.add_api_route(path, openai_v1_chat_completions, methods=["POST"])
+        url = "https://example.invalid/image?signature=CANARY_URL"
+        local = "file:///CANARY_PATH/CANARY_FILE.png"
+        with ThreadPoolExecutor(max_workers=2) as executor, TestClient(app) as client:
+            self.tm.mm_processor = Processor(executor)
+            for stream in (False, True):
+                for code in (None, errno.EMFILE, errno.EACCES):
+                    video_loaded.clear()
+                    content = [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": local if code else url},
+                        }
+                    ]
+                    if code:
+                        content.append(
+                            {
+                                "type": "video_url",
+                                "video_url": {"url": "data:video/mp4;base64,AA=="},
+                            }
+                        )
+                    with (
+                        self.subTest(stream=stream, code=code),
+                        patch(
+                            "sglang.srt.multimodal.media_io.get_image_bytes",
+                            return_value=b"fetched",
+                        ),
+                        patch(
+                            "sglang.srt.multimodal.media_artifacts.base.load_image",
+                            side_effect=ValueError("CANARY_DECODER"),
+                        ) as decode,
+                        patch(
+                            "sglang.srt.multimodal.media_io.read_local_media_file",
+                            side_effect=OSError(
+                                code or 0, "CANARY_OS", "/CANARY_PATH/CANARY_FILE.png"
+                            ),
+                        ) as read,
+                        patch(
+                            "sglang.srt.multimodal.multimodal_processor_mixin.load_video",
+                            side_effect=load_video,
+                        ) as video,
+                        self.assertLogs(level="INFO") as logs,
+                    ):
+                        response = client.post(
+                            path,
+                            json={
+                                "model": "x",
+                                "stream": stream,
+                                "messages": [{"role": "user", "content": content}],
+                            },
+                        )
+                        self.assertEqual(
+                            response.status_code, 500 if code else 400, response.text
+                        )
+                        if code:
+                            read.assert_called_once_with("/CANARY_PATH/CANARY_FILE.png")
+                            self.assertTrue(video_loaded.wait(timeout=5))
+                            video.assert_called_once()
+                        else:
+                            decode.assert_called_once()
+                        self.assertNotIn(
+                            "CANARY_",
+                            response.text + "".join(logs.output) + failures.pop(),
+                        )
+
+    def test_reasoning_budget_errors(self):
+        from fastapi import FastAPI
+        from fastapi.exceptions import RequestValidationError
+        from fastapi.testclient import TestClient
+
+        from sglang.srt.entrypoints.http_server import (
+            openai_v1_chat_completions,
+            validation_exception_handler,
+        )
+
+        app = FastAPI()
+        app.state.openai_serving_chat = self.chat
+        app.add_exception_handler(RequestValidationError, validation_exception_handler)
+        path = "/v1/chat/completions"
+        app.add_api_route(path, openai_v1_chat_completions, methods=["POST"])
+        with TestClient(app) as client:
+            for value in (None, False, True, 0, -1, 1.5, "3", 3):
+                with self.subTest(value=value):
+                    response = client.post(
+                        path,
+                        json={
+                            "model": "x",
+                            "messages": self.MESSAGES,
+                            "reasoning": {"max_tokens": value},
+                        },
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    expected = (
+                        "reasoning.max_tokens requires --enable-strict-thinking."
+                        if value == 3
+                        else "Invalid request"
+                    )
+                    self.assertIn(expected, response.text)
 
     def test_keep_is_accepted(self):
         request = ChatCompletionRequest(

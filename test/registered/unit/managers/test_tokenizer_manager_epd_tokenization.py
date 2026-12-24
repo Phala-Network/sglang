@@ -34,6 +34,7 @@ class _TokenizerManagerStub:
             architectures=["Glm5NextForConditionalGeneration"]
         )
         self.served_model_name = "test-glm5-next"
+        self.allow_auto_truncate = True
         self.tokenizer = object()
         self.mm_needs_remote_encoder = False
         self.mm_processor = SimpleNamespace(

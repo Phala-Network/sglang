@@ -25,7 +25,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
-_FAILED = "Multimodal feature reconstruction failed (rank 1: RuntimeError: copy failed)"
+_FAILED = "Multimodal feature reconstruction failed (rank 1: RuntimeError)"
 
 
 class _Request:

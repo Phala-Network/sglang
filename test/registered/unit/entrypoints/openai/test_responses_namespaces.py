@@ -99,7 +99,7 @@ def test_replayed_call_requires_name(name):
         )
     )
     assert response.status_code == 400
-    assert "require a name" in json.loads(response.body)["error"]["message"]
+    assert json.loads(response.body)["error"]["message"] == "Invalid prompt inputs"
 
 
 def test_namespace_mapping_preserves_extra_tool_options():

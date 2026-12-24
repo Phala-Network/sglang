@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 from sglang.srt.entrypoints.search.backend import create_web_search_backend
 from sglang.srt.entrypoints.search.base import SearchClient
 from sglang.srt.utils import print_info_once, print_warning_once
+from sglang.srt.utils.framework_log_privacy import safe_exception_trace
 from sglang.srt.utils.json_response import loads_json
 
 if TYPE_CHECKING:
@@ -46,7 +47,7 @@ class HarmonyBrowserTool(Tool):
             args = loads_json(last_msg.content[0].text)
             result_text = await self._dispatch_browser_call(context, recipient, args)
         except Exception as exc:
-            logger.exception("Browser tool call failed")
+            logger.error("Browser tool call failed (%s)", safe_exception_trace(exc))
             result_text = f"Browser tool call failed: {exc}"
 
         content = TextContent(text=result_text)

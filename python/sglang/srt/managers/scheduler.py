@@ -81,7 +81,6 @@ try:
     )
 except ImportError:
     initialize_mamba_selective_state_update_backend = None
-import traceback
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -503,6 +502,10 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
+from sglang.srt.utils.framework_log_privacy import (
+    safe_exception_trace,
+    safe_exception_type,
+)
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
@@ -3012,7 +3015,7 @@ class Scheduler(
                         requires_mm_token_modalities=self.model_config.requires_mm_token_modalities,
                     )
             except Exception as error:
-                local_error = f"{type(error).__name__}: {error}"
+                local_error = safe_exception_type(error)
 
             rank_errors = self._gather_vmm_materialization_errors(local_error)
             failed_ranks = [
@@ -3651,7 +3654,7 @@ class Scheduler(
         if self.max_new_tokens_limit is not None and self.max_new_tokens_limit > 0:
             if max_new_tokens > self.max_new_tokens_limit:
                 logger.warning(
-                    f"Capping max_new_tokens of request {req.rid} to "
+                    "Capping max_new_tokens to "
                     f"SGLANG_MAX_NEW_TOKENS_LIMIT={self.max_new_tokens_limit} "
                     f"(requested: {req.sampling_params.max_new_tokens})."
                 )
@@ -4076,7 +4079,7 @@ class Scheduler(
             if is_beam:
                 error_msg = self.beam_coordinator.validate_and_init(req, recv_req)
                 if error_msg:
-                    logger.error(error_msg)
+                    logger.error("Request validation failed")
                     prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
                     self.request_retirer.retire_unadmitted(req)
                     return
@@ -4089,8 +4092,7 @@ class Scheduler(
                     and not self._lacks_decode_peer(req)
                 ):
                     error_msg = (
-                        f"Invalid request: Disaggregated request received without "
-                        f"bootstrap room id. {req.rid=}"
+                        "Disaggregated request received without bootstrap room id."
                     )
                     logger.error(error_msg)
                     prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
@@ -4728,15 +4730,13 @@ class Scheduler(
         max_attempts = get_memory().hicache_storage_prefetch_retry_max_attempts
         if req.storage_prefetch_retry_attempts >= max_attempts:
             logger.warning(
-                "HiCache storage prefetch reissue cap reached req=%s attempts=%d; "
+                "HiCache storage prefetch reissue cap reached attempts=%d; "
                 "the request is admitted without further L3 lookups",
-                req.rid,
                 req.storage_prefetch_retry_attempts,
             )
         else:
             logger.debug(
-                "HiCache storage prefetch re-issue req=%s attempt=%d",
-                req.rid,
+                "HiCache storage prefetch re-issue attempt=%d",
                 req.storage_prefetch_retry_attempts,
             )
         self._prefetch_kvcache(req, storage_hit_end)
@@ -4772,9 +4772,8 @@ class Scheduler(
             req.storage_prefetch_last_match_len = current_match_len
             return False
         logger.warning(
-            "HiCache device prefix shrank before admission req=%s "
+            "HiCache device prefix shrank before admission "
             "lookup_match=%d current_match=%d; reissuing storage lookup",
-            req.rid,
             previous_match_len,
             current_match_len,
         )
@@ -4844,7 +4843,7 @@ class Scheduler(
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""
         self._flush_linker_ingress_batch()
-        logger.error(f"{error_msg}, {req.rid=}")
+        logger.error("Request rejected during validation")
         prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
         self.request_retirer.retire_unadmitted(req)
 
@@ -5160,7 +5159,7 @@ class Scheduler(
         )
 
         self._pending_chunked_abort_req = None
-        logger.debug(f"Abort chunked prefill request. {req.rid=}")
+        logger.debug("Abort chunked prefill request.")
 
     def _build_hisparse_decode_batch(self, reqs):
         """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
@@ -7821,7 +7820,7 @@ class Scheduler(
             self.request_retirer.abort(
                 req, finished_reason=recv_req.finished_reason, checkpoint=is_decode
             )
-            logger.debug(f"Abort queued request. {req.rid=}")
+            logger.debug("Abort queued request.")
 
     def _abort_chunked(self, recv_req: AbortReq) -> None:
         """Mark the chunked request; `process_pending_chunked_abort` aborts it at
@@ -7852,7 +7851,7 @@ class Scheduler(
                 # A running request is finished through `request_finish` and
                 # still runs one decode forward pass.
                 # Then we reuse all existing code to clean up the KV cache allocation.
-                logger.debug(f"Abort running request. {req.rid=}")
+                logger.debug("Abort running request.")
                 if recv_req.abort_message:
                     # Timeout aborts carry an SLA message + 503 for the client.
                     req.request_finish(
@@ -8594,8 +8593,8 @@ def run_scheduler_process(
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
-    except Exception:
-        logger.error(f"Scheduler hit an exception: {traceback.format_exc()}")
+    except Exception as e:
+        logger.error("Scheduler hit an exception (%s)", safe_exception_trace(e))
         hit_exception = True
         if scheduler is not None:
             scheduler.dump_requests_before_crash()

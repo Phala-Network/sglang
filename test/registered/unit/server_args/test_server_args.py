@@ -6308,6 +6308,32 @@ class TestAccessKeyRedaction(CustomTestCase):
         self.assertIsNone(unset["admin_api_key"])
         self.assertIsNone(unset["ssl_keyfile_password"])
 
+    def test_sampling_seed_is_private(self):
+        from sglang.srt.entrypoints.engine import _server_args_for_logging
+        from sglang.srt.entrypoints.server_utils import build_server_info
+
+        sentinel = 3949281735
+        for argv in (
+            [],
+            [f"--random-seed={sentinel}"],
+            ["--random-see", str(sentinel)],
+        ):
+            args = prepare_server_args(
+                ["--model-path", "/tmp/x", "--device", "cuda", *argv]
+            )
+            with patch.object(
+                serving_hook.secrets, "randbits", return_value=0 if argv else sentinel
+            ):
+                serving_hook.handle_missing_default_values(args)
+            self.assertEqual(resolution_result(args, "random_seed"), sentinel)
+            for surface in (
+                build_server_info(args, {}),
+                _server_args_for_logging(args),
+            ):
+                self.assertNotIn("random_seed", surface)
+                self.assertNotIn(str(sentinel), json.dumps(surface, default=str))
+            self.assertNotIn(str(sentinel), repr(args))
+
     def test_startup_log_and_repr(self):
         from sglang.srt.entrypoints.engine import _server_args_for_logging
 

@@ -87,9 +87,12 @@ class SamplingFacts(msgspec.Struct, frozen=True):
     @property
     def edits_logits(self) -> bool:
         """Whether some stage edits the logits the sampler or accept reads."""
+        return self.grammar or self.edits_logits_without_grammar
+
+    @property
+    def edits_logits_without_grammar(self) -> bool:
         return (
-            self.grammar
-            or self.watermark
+            self.watermark
             or self.penalties
             or self.logit_bias
             or self.custom_logit_processor

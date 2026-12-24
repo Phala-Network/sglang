@@ -12,11 +12,7 @@ from typing import Callable, List, Optional
 
 import psutil
 
-from sglang.srt.environ import envs
-from sglang.srt.utils.cudacore_pyspy_dump_utils import (
-    allow_pyspy_attach,
-    pyspy_dump_schedulers,
-)
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 logger = logging.getLogger(__name__)
 
@@ -127,9 +123,6 @@ class WatchdogRaw:
         self.before_crash = before_crash
 
         self.parent_process = psutil.Process().parent()
-        # CI containers lack CAP_SYS_PTRACE, so py-spy cannot attach without this.
-        if envs.SGLANG_IS_IN_CI.get():
-            allow_pyspy_attach()
         t = threading.Thread(target=self._watchdog_thread, daemon=True)
         t.start()
 
@@ -138,9 +131,7 @@ class WatchdogRaw:
             while True:
                 self._watchdog_once()
         except Exception as e:
-            logger.error(
-                f"{self.debug_name} watchdog thread crashed: {e}", exc_info=True
-            )
+            logger.error("Watchdog thread crashed (%s)", safe_exception_type(e))
 
     def _watchdog_once(self):
         watchdog_last_counter = 0
@@ -161,7 +152,6 @@ class WatchdogRaw:
         if self.dump_info is not None and (info_msg := self.dump_info()):
             logger.error(f"{self.debug_name} debug info:\n{info_msg}")
 
-        pyspy_dump_schedulers()
         logger.error(
             f"{self.debug_name} watchdog timeout "
             f"({self.watchdog_timeout=}, {self.soft=})"
@@ -174,7 +164,7 @@ class WatchdogRaw:
                 try:
                     self.before_crash()
                 except BaseException:  # e.g. a Rust panic; SIGQUIT must still go
-                    logger.exception(f"{self.debug_name} watchdog: before_crash failed")
+                    logger.error("Watchdog before_crash failed")
             # Wait for some time so that the parent process can print the error.
             time.sleep(5)
             self.parent_process.send_signal(signal.SIGQUIT)
@@ -226,7 +216,9 @@ class SubprocessWatchdog:
                 if self._check_processes():
                     return
         except Exception as e:
-            logger.error(f"SubprocessWatchdog thread crashed: {e}", exc_info=True)
+            logger.error(
+                "SubprocessWatchdog thread crashed (%s)", safe_exception_type(e)
+            )
 
     def _check_processes(self) -> bool:
         for proc, name in zip(self._processes, self._names):

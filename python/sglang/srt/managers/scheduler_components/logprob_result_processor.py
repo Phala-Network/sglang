@@ -18,6 +18,7 @@ from sglang.srt.managers.io_struct import build_flat_top_logprobs_arrays
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.forward_batch_info import extend_scoring_positions
 from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.framework_log_privacy import safe_exception_type
 
 logger = logging.getLogger(__name__)
 
@@ -172,9 +173,8 @@ class SchedulerLogprobResultProcessor:
             # Unrepresentable rows (e.g. multi-item scoring): keep the nested
             # format, mirroring the tokenizer manager fallback.
             logger.warning(
-                "Falling back to nested input top logprobs for rid=%s: %s",
-                req.rid,
-                e,
+                "Falling back to nested input top logprobs (%s)",
+                safe_exception_type(e),
             )
             return
         req.logprob.input_top_logprobs_val = []

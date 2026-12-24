@@ -80,8 +80,8 @@ class KVReleaseGate:
                 if not self._held:
                     logger.warning(
                         "Holding a request received while the KV cache is "
-                        "released until it is resumed: rid=%s",
-                        [r.rid for r in reqs],
+                        "released until it is resumed (count=%d)",
+                        len(reqs),
                     )
                 self._held.append(req)
             elif isinstance(req, (PauseGenerationReqInput, ContinueGenerationReqInput)):

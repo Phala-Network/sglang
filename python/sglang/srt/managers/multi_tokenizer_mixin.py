@@ -27,7 +27,6 @@ import pickle
 import signal
 import sys
 import threading
-import traceback
 import zlib
 from functools import lru_cache
 from multiprocessing import shared_memory
@@ -48,11 +47,14 @@ from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
     BatchStrOutput,
     BatchTokenIDOutput,
+    ClearPreprocessCacheBroadcastReq,
+    ClearPreprocessCacheReq,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     FreezeGCReq,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
+    ReleaseAbortAliasReq,
     TokenizerWorkerRegistrationReq,
     async_sock_recv,
     async_sock_send,
@@ -74,6 +76,7 @@ from sglang.srt.managers.load_snapshot import (
 )
 from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
+from sglang.srt.managers.preprocess_cache_broadcast import PreprocessCacheBroadcaster
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
 from sglang.srt.runtime_context import (
@@ -412,7 +415,8 @@ class MultiTokenizerRouter:
 
     Forward: tokenizer managers → router → scheduler.
     Backward: detokenizer manager → router → tokenizer managers.
-    Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state.
+    Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state,
+    and preprocess cache clears, which it confirms once every worker has cleared.
     """
 
     def __init__(
@@ -456,7 +460,13 @@ class MultiTokenizerRouter:
             get_parallel().num_dp_ranks,
             num_rows=2 * get_serving().tokenizer_worker_num,
         )
+        from sglang.srt.utils.framework_log_privacy import log_async_exception
+
+        # Detokenizers reply directly to workers. Workers retire these aliases
+        # after the terminal response, with a generation check for reused IDs.
+        self.abort_aliases: dict[str, dict[str, str]] = {}
         self._loop = asyncio.new_event_loop()
+        self._loop.set_exception_handler(log_async_exception)
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
         self._task = asyncio.run_coroutine_threadsafe(
@@ -485,6 +495,10 @@ class MultiTokenizerRouter:
         self.pending_aborts = PendingAbortTable()
         # Shared socket mapping (both coroutines run on self._loop, so safe)
         self.socket_mapping = SocketMapping()
+        self.preprocess_cache_broadcaster = PreprocessCacheBroadcaster(
+            send=self.socket_mapping.send_output,
+            expected_workers=get_serving().tokenizer_worker_num,
+        )
 
     def set_startup_time(self, startup_time: Dict[str, Any]) -> None:
         self.startup_time = startup_time
@@ -523,6 +537,9 @@ class MultiTokenizerRouter:
             if isinstance(recv_obj, TokenizerWorkerRegistrationReq):
                 if recv_obj.worker_ipc_name not in self.all_worker_ipcs:
                     self.all_worker_ipcs.add(recv_obj.worker_ipc_name)
+                    self.preprocess_cache_broadcaster.register(
+                        ipc_name=recv_obj.worker_ipc_name, pid=recv_obj.pid
+                    )
                     logger.info(
                         f"Router registered worker IPC: {recv_obj.worker_ipc_name} "
                         f"(total: {len(self.all_worker_ipcs)})"
@@ -549,10 +566,43 @@ class MultiTokenizerRouter:
                     await async_sock_send(self.send_to_scheduler, recv_obj)
                 continue
 
+            if isinstance(recv_obj, ClearPreprocessCacheReq):
+                self.preprocess_cache_broadcaster.start(recv_obj)
+                continue
+            if isinstance(recv_obj, ClearPreprocessCacheBroadcastReq):
+                self.preprocess_cache_broadcaster.acknowledge(recv_obj)
+                continue
+
+            if isinstance(recv_obj, ReleaseAbortAliasReq):
+                owners = self.abort_aliases.get(recv_obj.client_rid)
+                if owners and owners.get(recv_obj.http_worker_ipc) == recv_obj.rid:
+                    del owners[recv_obj.http_worker_ipc]
+                    if not owners:
+                        del self.abort_aliases[recv_obj.client_rid]
+                continue
             if isinstance(recv_obj, AbortReq) and recv_obj.from_non_owner:
-                # The scheduler drops an abort for a rid it has not received yet.
-                self.pending_aborts.record(recv_obj.rid)
-            replay_rids = self._take_pending_aborts(recv_obj)
+                # A caller alias is never a scheduler ID. A third worker cannot
+                # choose between two owners of the same public ID.
+                targets = [
+                    (worker, engine_id)
+                    for alias, owners in self.abort_aliases.items()
+                    if recv_obj.matches(alias)
+                    for worker, engine_id in owners.items()
+                ]
+                if not targets:
+                    self.pending_aborts.record(recv_obj.rid)
+                elif len({worker for worker, _ in targets}) == 1:
+                    for _, engine_id in targets:
+                        await async_sock_send(
+                            self.send_to_scheduler, AbortReq(rid=engine_id)
+                        )
+                continue
+            aliases = []
+            for req in tokenized_requests(recv_obj):
+                if req.client_rid is not None:
+                    aliases.append((req.client_rid, req.http_worker_ipc, req.rid))
+                    if not getattr(req, "session_params", None):
+                        req.client_rid = None
             forwarded = False
 
             def mark_forwarded():
@@ -567,19 +617,13 @@ class MultiTokenizerRouter:
                 finally:
                     if not forwarded:
                         discard_shm_features(recv_obj)
-            for rid in replay_rids:
+            for alias, worker, rid in aliases:
+                self.abort_aliases.setdefault(alias, {})[worker] = rid
+                if not self.pending_aborts.consume(alias):
+                    continue
                 # Same socket as the generate, so the scheduler sees it after.
-                logger.debug(f"Replaying an abort that preceded its generate. {rid=}")
+                logger.debug("Replaying an abort that preceded its generate.")
                 await async_sock_send(self.send_to_scheduler, AbortReq(rid=rid))
-
-    def _take_pending_aborts(self, recv_obj) -> List[str]:
-        if not self.pending_aborts:
-            return []
-        return [
-            req.rid
-            for req in tokenized_requests(recv_obj)
-            if self.pending_aborts.consume(req.rid)
-        ]
 
     async def handle_loop(self):
         """Backward path: detokenizer → route results to correct worker."""
@@ -589,13 +633,8 @@ class MultiTokenizerRouter:
 
     async def _distribute_result_to_workers(self, recv_obj):
         if isinstance(recv_obj, BaseReq):
-            # Any output shows the scheduler held the rid: the abort took effect.
-            self.pending_aborts.discard(recv_obj.rid)
             ipc_names = [recv_obj.http_worker_ipc]
         elif isinstance(recv_obj, BaseBatchReq):
-            if self.pending_aborts:
-                for rid in recv_obj.rids or []:
-                    self.pending_aborts.discard(rid)
             ipc_names = recv_obj.http_worker_ipcs
         else:
             raise ValueError(f"Unknown recv_obj type: {type(recv_obj)}")
@@ -700,9 +739,7 @@ def run_multi_detokenizer_router_process(
         router = MultiDetokenizerRouter(ipc_name_list, port_args)
         router.event_loop()
     except Exception:
-        logger.error(
-            f"MultiDetokenizerRouter hit an exception: {traceback.format_exc()}"
-        )
+        logger.error("MultiDetokenizerRouter hit an exception")
         if router is not None:
             router.socket_mapping.clear_all_sockets()
         parent_process.send_signal(signal.SIGQUIT)
@@ -716,7 +753,7 @@ async def print_exception_wrapper(func):
     try:
         await func()
     except Exception:
-        logger.error(f"MultiTokenizerRouter hit an exception: {traceback.format_exc()}")
+        logger.error("MultiTokenizerRouter hit an exception")
         kill_process_tree(os.getpid(), include_parent=True)
         sys.exit(1)
 

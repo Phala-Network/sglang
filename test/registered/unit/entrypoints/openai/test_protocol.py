@@ -83,6 +83,38 @@ class TestChatCompletionRequest(CustomTestCase):
             self._chat_request(**params)
         self.assertEqual([error["loc"] for error in ctx.exception.errors()], [(field,)])
 
+    def test_allowed_tools_restricts_choices(self):
+        def tool(name):
+            return {"type": "function", "function": {"name": name}}
+
+        def request(names, mode="auto"):
+            return ChatCompletionRequest(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "policy",
+                        "tools": [tool("local"), tool("other")],
+                    },
+                    {"role": "user", "content": "hi"},
+                ],
+                tools=[tool("first"), tool("second")],
+                tool_choice={
+                    "type": "allowed_tools",
+                    "allowed_tools": {"mode": mode, "tools": [tool(n) for n in names]},
+                },
+            )
+
+        for mode in ("auto", "required"):
+            req = request(["second", "local"], mode)
+            self.assertEqual(req.tool_choice, mode)
+            self.assertEqual([x.function.name for x in req.tools], ["second"])
+            self.assertEqual(
+                [x.function.name for x in req.messages[0].tools], ["local"]
+            )
+        for invalid in ([], ["unknown"], ["first", "first"]):
+            with self.assertRaises(ValidationError):
+                request(invalid)
+
     def test_full_assistant_ebnf_preserves_explicit_output_constraints(self):
         constraint = ("full_assistant_ebnf", 'root ::= "generated"')
         for explicit in (
@@ -222,6 +254,54 @@ class TestChatCompletionRequest(CustomTestCase):
             request.chat_template_kwargs,
             {"thinking": True, "enable_thinking": True},
         )
+
+    def test_openrouter_reasoning_visibility_precedence(self):
+        messages = [{"role": "user", "content": "Hello"}]
+        cases = (
+            ({"include_reasoning": False}, True, None),
+            ({"include_reasoning": True}, False, True),
+            ({"reasoning": {"exclude": True}}, True, None),
+            (
+                {"include_reasoning": False, "reasoning": {"exclude": False}},
+                True,
+                None,
+            ),
+            (
+                {"include_reasoning": True, "reasoning": {"enabled": False}},
+                False,
+                False,
+            ),
+            ({"include_reasoning": True, "reasoning_effort": "none"}, False, False),
+        )
+        for fields, hidden, thinking in cases:
+            with self.subTest(fields=fields):
+                request = ChatCompletionRequest(messages=messages, **fields)
+                self.assertIs(request.reasoning_exclude, hidden)
+                self.assertIs(
+                    (request.chat_template_kwargs or {}).get("thinking"), thinking
+                )
+                self.assertNotIn("reasoning_exclude", request.model_dump())
+        for fields in (
+            {"include_reasoning": "false", "reasoning": {"exclude": True}},
+            {"reasoning": {"exclude": "true"}},
+            {"reasoning": {"exclude": None}},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                ChatCompletionRequest(messages=messages, **fields)
+
+    def test_openrouter_reasoning_toggle_preserves_explicit_false(self):
+        messages = [{"role": "user", "content": "Hello"}]
+        for field in ("enabled", "enable"):
+            with self.subTest(field=field):
+                request = ChatCompletionRequest(
+                    messages=messages, reasoning={field: False}
+                )
+                self.assertEqual(
+                    request.chat_template_kwargs,
+                    {"thinking": False, "enable_thinking": False},
+                )
+        unspecified = ChatCompletionRequest(messages=messages, reasoning={})
+        self.assertIsNone(unspecified.chat_template_kwargs)
 
     def test_chat_completion_reasoning_effort_none(self):
         """Test reasoning_effort='none' disables thinking"""

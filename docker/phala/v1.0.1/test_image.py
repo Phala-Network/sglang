@@ -4,11 +4,13 @@ import unittest
 
 from image import KIMI_GATE, TAG, check_qualification
 
+R6 = "sglang-v1.0.1-phala-r6"
+
 
 def r6_record():
     return {
         "canary_approval": {
-            "tag": TAG,
+            "tag": R6,
             "operator": "user",
             "approved_on": "2026-01-01",
             "gpu_qualification": "DeepSeek TP2 passed on a test CVM, Kimi pending",
@@ -33,10 +35,10 @@ class ReleaseApprovalTest(unittest.TestCase):
         }
         check_qualification("sglang-v1.0.0-phala-r13", record)
         with self.assertRaisesRegex(ValueError, "Invalid r6 canary approval"):
-            check_qualification(TAG, record)
+            check_qualification(R6, record)
 
     def test_r6_record_needs_approval_gate_and_cpu_evidence(self):
-        check_qualification(TAG, r6_record())
+        check_qualification(R6, r6_record())
 
         r5_plan = r6_record()
         r5_plan["canary_approval"]["deepseek"] = (
@@ -46,17 +48,36 @@ class ReleaseApprovalTest(unittest.TestCase):
         del undated["canary_approval"]["approved_on"]
         for record in (r5_plan, undated):
             with self.assertRaisesRegex(ValueError, "Invalid r6 canary approval"):
-                check_qualification(TAG, record)
+                check_qualification(R6, record)
 
         ungated = r6_record()
         ungated["pending_kimi_gate"].pop()
         with self.assertRaisesRegex(ValueError, "Missing Kimi GPU gate"):
-            check_qualification(TAG, ungated)
+            check_qualification(R6, ungated)
 
         untested = r6_record()
         untested["cpu"]["kimi"]["passed"] = 0
         with self.assertRaisesRegex(ValueError, "Missing CPU evidence for kimi"):
-            check_qualification(TAG, untested)
+            check_qualification(R6, untested)
+
+    def test_current_release_requires_both_gpu_routes_and_operator_approval(self):
+        gpu = {
+            "operator_passed": True,
+            "boots": 2,
+            "adapter_sha256": "a" * 64,
+            "base_ratio": 0.95,
+            "adapter_ratio": 0.95,
+        }
+        check_qualification(TAG, {"gpu": gpu})
+        for field, value in (
+            ("base_ratio", 0.94),
+            ("adapter_ratio", 0.94),
+            ("boots", 1),
+            ("operator_passed", False),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, "GPU qualification"):
+                    check_qualification(TAG, {"gpu": {**gpu, field: value}})
 
 
 if __name__ == "__main__":

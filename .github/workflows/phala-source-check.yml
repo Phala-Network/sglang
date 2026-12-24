@@ -1,4 +1,4 @@
-name: Phala DeepSeek V4.1 and Kimi K3.1 on SGLang v1.0.1
+name: Phala DeepSeek V4.1, Kimi K3.1 and Qwen4 on SGLang v1.0.1
 
 on:
   pull_request:
@@ -50,7 +50,7 @@ jobs:
   release:
     if: >-
       github.repository == 'Phala-Network/sglang' && github.repository_id == '1324822097' &&
-      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.1-phala-r6' &&
+      ((github.event_name == 'release' && github.ref == 'refs/tags/sglang-v1.0.1-phala-r7' &&
         !github.event.release.draft && !github.event.release.prerelease) ||
        (github.event_name == 'workflow_dispatch' && inputs.private_qualification &&
         github.ref == 'refs/heads/phala/base-v1.0.1'))

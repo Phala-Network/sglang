@@ -145,6 +145,7 @@ class TestLoRAOverlapLoader(CustomTestCase):
         manager.lora_refs = {"lora_A": lora_ref}
         manager.num_pinned_loras = 0
         manager.lora_modules = []
+        manager.lora_backend = MagicMock()
 
         order = []
         event = self._create_mock_event(False)

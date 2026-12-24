@@ -72,6 +72,8 @@ logger = logging.getLogger(__name__)
 
 
 class LoRAManager:
+    _skip_base_decode_metadata = False
+
     def __init__(
         self,
         base_model: torch.nn.Module,
@@ -154,10 +156,22 @@ class LoRAManager:
         )
 
     def init_decode_cuda_graph_batch_info(
-        self, max_bs_in_cuda_graph: int, num_tokens_per_req: int
+        self,
+        max_bs_in_cuda_graph: int,
+        num_tokens_per_req: int,
+        nolora_graph: bool = False,
     ):
         """Initialize decode-runner metadata after model memory-pool setup."""
         self.max_bs_in_decode_cuda_graph = max_bs_in_cuda_graph
+        # Routed MoE LoRA still reads batch metadata on the base graph.
+        self._skip_base_decode_metadata = (
+            nolora_graph
+            and self.lora_backend.skip_inactive_dense_lora
+            and not any(
+                isinstance(module, FusedMoEWithLoRA)
+                for module in self.base_model.modules()
+            )
+        )
         self.lora_backend.init_decode_cuda_graph_batch_info(
             max_bs_in_cuda_graph=max_bs_in_cuda_graph,
             num_tokens_per_req=num_tokens_per_req,
@@ -453,6 +467,8 @@ class LoRAManager:
             removed_slot = self.memory_pool.remove_lora(lora_ref.lora_id)
             if removed_slot is not None:
                 self._notify_lora_slots_updated({removed_slot})
+            else:
+                self.lora_backend.invalidate_decode_metadata()
             self.configs.pop(lora_ref.lora_id, None)
             self.loras.pop(lora_ref.lora_id, None)
             self.lora_refs.pop(lora_ref.lora_id, None)
@@ -522,6 +538,7 @@ class LoRAManager:
             self._notify_lora_slots_updated(changed_slots)
 
     def _notify_lora_slots_updated(self, slot_ids: set[int]) -> None:
+        self.lora_backend.invalidate_decode_metadata()
         for layer_modules in self.lora_modules:
             for module in layer_modules.values():
                 notify = getattr(module, "on_lora_slots_updated", None)
@@ -543,9 +560,10 @@ class LoRAManager:
         # routing for their adapted forwards and want all-base batches to run
         # through the plain model path.  Clear any routing retained by the
         # preceding adapted forward before inspecting CUDA-graph metadata.
-        if self.lora_backend.skip_inactive_lora_batches and not any(
-            uid is not None for uid in forward_batch.lora_ids
-        ):
+        if (
+            self.lora_backend.skip_inactive_lora_batches
+            or self._replays_nolora_decode_graph(forward_batch)
+        ) and not any(uid is not None for uid in forward_batch.lora_ids):
             self.reset_lora_batch()
             return
 
@@ -625,6 +643,15 @@ class LoRAManager:
                 # Idle ranks must join the global routing collectives, but
                 # their DP-local attention path has no tokens to adapt.
                 self.lora_backend.batch_info = None
+
+    def _replays_nolora_decode_graph(self, forward_batch: ForwardBatch) -> bool:
+        """Skip base-only routing while preserving adapter graph capture."""
+        return (
+            self._skip_base_decode_metadata
+            and not self.attn_dp_enabled
+            and not get_is_capture_mode()
+            and self._use_cuda_graph_batch(forward_batch)
+        )
 
     def _use_cuda_graph_batch(self, forward_batch: ForwardBatch) -> bool:
         return (
@@ -1063,6 +1090,7 @@ class LoRAManager:
             speculative_algorithm=self.speculative_algorithm,
         )
         self.loras[lora_ref.lora_id] = lora_adapter
+        self.lora_backend.invalidate_decode_metadata()
 
     def load_lora_adapter_from_tensors(
         self,

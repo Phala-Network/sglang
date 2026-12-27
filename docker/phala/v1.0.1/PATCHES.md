@@ -8,6 +8,23 @@ The switch column gives the previous path or rollback setting. Where the previou
 the designated drained canary B only. Production requires a passing GPU run
 and operator inspection of the off-to-on prompt-logprob shift.
 
+## H200 and full-window verification
+
+- `kernels/ops/layernorm/mhc.py`: adapt [upstream #59072](https://github.com/sgl-project/sglang/pull/59072)
+  to keep the BF16x3 square reduction independent of Hopper WGMMA. Compare
+  projections on both sides of the 512-row split and near 4096 rows.
+- `models/deepseek_v4.py`: adapt [upstream #53094](https://github.com/sgl-project/sglang/pull/53094)
+  to size RoPE for the allocator's decode lookahead. Admission is unchanged.
+  Regression: `test_deepseek_v4_rope_policy.py`. Drop these ports once the
+  rebased upstream contains the corresponding fixes and passes those checks.
+- `disaggregation/`: opt in to device metadata on **both** NIXL peers on
+  Protected PCIe. Host registration is unavailable in this mode. Keep the
+  layout check and both stream fences. Count KV state bytes by component,
+  not by a cross product of index counts and entry sizes. Cover placement and
+  accounting with `test_nixl_backend_basic.py`, `test_dsa_sharded_pd_transfer.py`
+  and `test_kv_transfer_replica_metric.py`. Reassess after upstream supports
+  the same placement, ordering and accounting.
+
 ## DeepSeek speed
 
 | Patch and reason | Main files | Switch and previous behavior | Regression guard | Origin | Drop when | Evidence |

@@ -187,7 +187,7 @@ def _buffer_devices(
     return dict(
         keys.pair(
             [-1 if kind == "DRAM" else gpu_id for kind in kv_mem_kinds],
-            [-1] * len(keys.aux),
+            [gpu_id if envs.SGLANG_NIXL_GPU_AUX.get() else -1] * len(keys.aux),
             [[gpu_id] * len(state) for state in keys.state],
         )
     )
@@ -466,6 +466,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         server_args: ServerArgs,
         is_mla_backend: Optional[bool] = False,
     ):
+        if envs.SGLANG_NIXL_GPU_AUX.get():
+            # The receiver must reject mixed CPU/CUDA metadata before importing
+            # peer addresses. DSV4 advertises its layout in both wire versions.
+            if not args.kv_layout or get_device().device != "cuda":
+                raise ValueError(
+                    "NIXL GPU metadata requires a declared KV layout and CUDA"
+                )
+            args.kv_layout += ":nixl-gpu-aux"
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.enable_unified_memory = get_memory().enable_unified_memory
         self.kv_args.kv_data_mem_kinds = normalize_kv_mem_kinds(
@@ -3499,6 +3507,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
+        if is_last_chunk and indices_event is None and envs.SGLANG_NIXL_GPU_AUX.get():
+            # The forward event predates the final metadata writes. Reuse the
+            # transfer worker's indices fence even when page ids are on CPU.
+            indices_event = torch.cuda.current_stream(
+                self.kv_args.gpu_id
+            ).record_event()
 
         if self.request_status.get(bootstrap_room, KVPoll.Failed) == KVPoll.Failed:
             # Failed or already cleared; nothing to enqueue.

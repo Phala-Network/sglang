@@ -148,6 +148,7 @@ from sglang.srt.managers.mm_utils import (
     pad_mm_tokens,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
+from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -232,6 +233,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_parallel,
     get_platform,
+    get_spec,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -1220,9 +1222,14 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        rope_seqlen = config.max_position_embeddings
+        if get_spec().speculative_algorithm == "DSPARK":
+            # The final verification and its overlapped successor both run at
+            # full width. Match the KV allocator, without widening admission.
+            rope_seqlen += get_decode_ahead()
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=rope_seqlen,
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),

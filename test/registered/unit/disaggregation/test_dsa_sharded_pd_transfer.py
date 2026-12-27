@@ -58,6 +58,7 @@ def _manager(rank, size, sources, destinations):
         state_layer_ids=[[]],
         prefill_start_layer=0,
     )
+    mgr.state_bytes_per_index = tuple(map(sum, mgr.kv_args.state_item_lens))
     mgr.blocks = []
 
     def copy_blocks(session, blocks):
@@ -179,7 +180,7 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
         sender._next_send_wait_event = None
         sender._transfer_metric = KVTransferMetric()
         sender._transfer_num_kv_indices = 0
-        sender._transfer_num_state_indices = 0
+        sender._transfer_state_bytes = 0
         full_pages = np.array([3, 6, 4, 9, 12], dtype=np.int32)
         with patch(
             "sglang.srt.disaggregation.common.conn.get_parallel",
@@ -196,7 +197,7 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
         self.assertTrue(calls[0].args[3])
         self.assertEqual(len(calls[0].args[1]), 0)
         self.assertEqual(sender._transfer_num_kv_indices, 0)
-        self.assertEqual(sender._transfer_num_state_indices, 1)
+        self.assertEqual(sender._transfer_state_bytes, _INDEX_PAGE_BYTES)
         np.testing.assert_array_equal(calls[0].kwargs["state_indices"][0], full_pages)
         self.assertEqual(_send_state(mgr, peer, full_pages, [7, 2, 4, 8, 11]), 0)
         expected = np.full_like(dst[0], 0xA5)

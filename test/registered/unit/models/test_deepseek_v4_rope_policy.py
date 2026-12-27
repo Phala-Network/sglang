@@ -11,7 +11,7 @@ import sglang.srt.models.deepseek_v4 as deepseek_v4
 from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
-from sglang.srt.runtime_context import reset_context
+from sglang.srt.runtime_context import get_spec, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import publish
@@ -45,6 +45,12 @@ class _RotaryEmbeddingStub(_ModuleStub):
 
 
 class TestDeepseekV4RoPEPolicy(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy", device="cpu", page_size=256), role="test")
+
     @staticmethod
     def _config(compress_ratio):
         return SimpleNamespace(
@@ -103,6 +109,32 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
                 config=self._config(compress_ratio),
                 layer_id=0,
             )
+
+    def test_dspark_overlapped_verify_at_context_boundary(self):
+        width = 6
+        for ratio in (0, 2):
+            config = self._config(ratio)
+            config.model_type = "deepseek_v41"
+            limit = config.max_position_embeddings
+            args = dict(
+                config=config,
+                layer_id=0,
+                quant_config=None,
+                prefix="",
+                fuse_wqa_wkv=False,
+                wo_a_fp8=False,
+            )
+            with self.subTest(ratio=ratio):
+                base = deepseek_v4.MqaAttentionBase(**args).freqs_cis
+                with get_spec().override(
+                    speculative_algorithm="DSPARK", speculative_num_draft_tokens=width
+                ):
+                    padded = deepseek_v4.MqaAttentionBase(**args).freqs_cis
+                positions = torch.arange(limit - 1, limit - 1 + 2 * width)
+                self.assertTrue(torch.isfinite(padded[positions]).all())
+                self.assertEqual(config.max_position_embeddings, limit)
+                self.assertEqual(base.shape[0], limit)
+                torch.testing.assert_close(padded[:limit], base, rtol=0, atol=0)
 
     def test_pure_swa_layer_uses_unscaled_main_rope(self):
         layer = self._make_layer(0)

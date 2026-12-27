@@ -901,6 +901,8 @@ class Envs:
     SGLANG_DISAGGREGATION_ENGINE_INIT_TIMEOUT = EnvInt(60)
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
     SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS = EnvStr("{}")
+    # Use device metadata on PPCIe, where UCX cannot register pageable CPU rows.
+    SGLANG_NIXL_GPU_AUX = EnvBool(False)
     SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX = EnvBool(True)
     # PP PD prefill (Mooncake): each stage sends a request's last KV chunk when its
     # forward ends; only the last stage, which samples the first token, sends the aux.

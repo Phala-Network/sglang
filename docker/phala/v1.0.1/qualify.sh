@@ -114,6 +114,10 @@ done
 unit=test/registered/unit
 engram_test=test/registered/kernels/ops/embeddings/test_engram_gather.py
 ds_tests=(
+    models/test_deepseek_v4_rope_policy.py
+    disaggregation/test_nixl_backend_basic.py::TestNixlAuxMemory
+    disaggregation/test_dsa_sharded_pd_transfer.py
+    disaggregation/test_kv_transfer_replica_metric.py
     managers/test_preprocess_cache_broadcast.py
     managers/test_mm_shm_error_consensus.py::TestShmPointerFailureCleanup
     managers/test_mm_shm_dispatch_cleanup.py

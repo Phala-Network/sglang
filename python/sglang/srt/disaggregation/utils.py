@@ -855,7 +855,12 @@ class MetadataBuffers:
             )
         bootstrap_room_dtype = torch.uint64
         device = "cpu"
-        if is_npu():
+        self.nixl_gpu_aux = envs.SGLANG_NIXL_GPU_AUX.get()
+        if self.nixl_gpu_aux:
+            if get_disagg().disaggregation_transfer_backend != "nixl" or custom_mem_pool is not None:
+                raise ValueError("SGLANG_NIXL_GPU_AUX requires NIXL without a custom memory pool")
+            device = "cuda"
+        elif is_npu():
             # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.
             device = "npu"
             # TODO: Fix me when npu backend supports torch.uint64
@@ -968,6 +973,9 @@ class MetadataBuffers:
         self.bootstrap_room[idx] = 0
         if self.kv_checksum is not None:
             self.kv_checksum[idx] = 0
+        if self.nixl_gpu_aux:
+            # A peer may write this slot as soon as decode advertises it.
+            torch.cuda.current_stream(self.bootstrap_room.device).synchronize()
 
     def get_buf_infos(self):
         bufs = [

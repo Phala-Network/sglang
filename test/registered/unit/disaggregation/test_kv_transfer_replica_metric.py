@@ -40,7 +40,8 @@ def _make_kv_mgr(is_mla_backend):
     mgr = CommonKVManager.__new__(CommonKVManager)
     mgr.is_mla_backend = is_mla_backend
     mgr.kv_item_lens_sum = KV_ITEM_LENS_SUM
-    mgr.state_item_lens_sum = STATE_ITEM_LENS_SUM
+    mgr.kv_shard_size = 1
+    mgr.state_bytes_per_index = (STATE_ITEM_LENS_SUM,)
     mgr._kv_replica_factor = None if is_mla_backend else 1
     return mgr
 
@@ -64,12 +65,24 @@ def _make_sender(kv_mgr):
     sender = _ConcreteKVSender.__new__(_ConcreteKVSender)
     sender._transfer_metric = KVTransferMetric()
     sender._transfer_num_kv_indices = 0
-    sender._transfer_num_state_indices = 0
+    sender._transfer_state_bytes = 0
     sender.kv_mgr = kv_mgr
     return sender
 
 
 class TestKVTransferReplicaMetric(CustomTestCase):
+    def test_window_pages_and_request_state_are_not_cross_multiplied(self):
+        mgr = _make_kv_mgr(is_mla_backend=True)
+        mgr.state_bytes_per_index = (8192, 512, 64)
+        mgr.resolve_kv_replica_factor(_room(2))
+        sender = _make_sender(mgr)
+        sender._record_transfer_indices(np.arange(5), None)
+        sender._record_transfer_indices(np.arange(3), [np.arange(2), None, [42]])
+        self.assertEqual(
+            sender.get_transfer_metric().transfer_total_bytes,
+            (8 * KV_ITEM_LENS_SUM + 2 * 8192 + 64) * 2,
+        )
+
     def test_mla_scales_kv_and_state_bytes_by_fan_out(self):
         # CP rank 0 replicates to 4 decode TP ranks; both kv and state scale.
         mgr = _make_kv_mgr(is_mla_backend=True)

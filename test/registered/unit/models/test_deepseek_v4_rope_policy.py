@@ -49,7 +49,9 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
         super().setUp()
         reset_context()
         self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy", device="cpu", page_size=256), role="test")
+        publish(
+            ServerArgs(model_path="dummy", device="cpu", page_size=256), role="test"
+        )
 
     @staticmethod
     def _config(compress_ratio):

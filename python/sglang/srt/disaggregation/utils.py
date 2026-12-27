@@ -857,8 +857,13 @@ class MetadataBuffers:
         device = "cpu"
         self.nixl_gpu_aux = envs.SGLANG_NIXL_GPU_AUX.get()
         if self.nixl_gpu_aux:
-            if get_disagg().disaggregation_transfer_backend != "nixl" or custom_mem_pool is not None:
-                raise ValueError("SGLANG_NIXL_GPU_AUX requires NIXL without a custom memory pool")
+            if (
+                get_disagg().disaggregation_transfer_backend != "nixl"
+                or custom_mem_pool is not None
+            ):
+                raise ValueError(
+                    "SGLANG_NIXL_GPU_AUX requires NIXL without a custom memory pool"
+                )
             device = "cuda"
         elif is_npu():
             # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.

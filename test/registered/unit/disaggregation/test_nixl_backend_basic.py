@@ -26,7 +26,11 @@ from sglang.srt.disaggregation.nixl.buffers import (
     BufferKind,
     NixlBufferKey,
 )
-from sglang.srt.disaggregation.nixl.conn import _STATE_LAYOUT, NixlKVManager, _buffer_devices
+from sglang.srt.disaggregation.nixl.conn import (
+    _STATE_LAYOUT,
+    NixlKVManager,
+    _buffer_devices,
+)
 from sglang.srt.disaggregation.nixl.peer_info import KVArgsRegisterInfo, TransferInfo
 from sglang.srt.disaggregation.nixl.transport import (
     NixlHandle,
@@ -93,14 +97,16 @@ class TestNixlAuxMemory(CustomTestCase):
     def test_aux_placement_preserves_mixed_kv_and_device_state(self):
         keys = BufferKeys.for_buffers([11, 12], [21, 22], [[31]])
         for enabled, aux_device in ((False, -1), (True, 3)):
-            with self.subTest(enabled=enabled), envs.SGLANG_NIXL_GPU_AUX.override(enabled):
+            with (
+                self.subTest(enabled=enabled),
+                envs.SGLANG_NIXL_GPU_AUX.override(enabled),
+            ):
                 mapping = _buffer_devices(
                     keys=keys, kv_mem_kinds=["DRAM", "VRAM"], gpu_id=3
                 )
                 self.assertEqual([mapping[k] for k in keys.aux], [aux_device] * 2)
                 self.assertEqual([mapping[k] for k in keys.kv], [-1, 3])
                 self.assertEqual(mapping[keys.state[0][0]], 3)
-
 
 
 class TestNixlEmptyStateTransfer(CustomTestCase):

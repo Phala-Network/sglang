@@ -1,10 +1,14 @@
-# Unified r7 qualification
+# Unified r8 qualification
 
-The image includes Qwen4 tool parsing, output adapters and isolated video processing.
-The CPU checks exercise the installed parser and adapter dimensions. They do not
-qualify a GPU deployment. Before tagging, record two boots, the adapter SHA-256,
-paired base and adapter throughput ratios of at least 0.95 and operator approval.
-The r6 canary record does not apply to r7.
+The candidate adds DeepSeek V4.1 full-context DSPARK verification and H200
+Protected PCIe support for same-host NIXL disaggregation. Set
+`SGLANG_NIXL_GPU_AUX=1` on both workers and share their PID and IPC namespaces.
+Keep the worker network addresses distinct. The default is host metadata.
+
+Before tagging, record two candidate boots, the adapter SHA-256, paired base and
+adapter throughput ratios of at least 0.95 and operator approval. Verify the
+full context, reject over-limit input, and confirm a follow-up request succeeds
+without a restart. The r7 Qwen4 qualification does not apply to r8.
 
 See the [patch inventory and next rebase procedure](PATCHES.md).
 

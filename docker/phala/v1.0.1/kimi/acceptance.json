@@ -1,0 +1,24 @@
+{
+  "source_commit": "7a38988842c51c2d7787f017bbfdc944a03f88e5",
+  "source_tree": "faa284e158c6150181b09771e7373fc02c1f3b55",
+  "manifest_sha256": "cab367194b7ff710675855aaf7e39a342fd0f50e302a169c9679db4207a17dfb",
+  "gpu": {
+    "operator_passed": true,
+    "boots": 2,
+    "adapter_sha256": "15775504c66d9f9759936953c2b9c8655af0222e6e7f7eb15fdc89cdd8a69638",
+    "base_ratio": 0.96241485,
+    "adapter_ratio": 0.98728504,
+    "scope": "DeepSeek V4.1 Flash 1214 base and unc on eight H200s in Protected PCIe mode only. One TP4 prefill worker and one TP4 decode worker, NIXL, 4096 prefill chunk, P64/D64 plus 32 transfer slots, DSPARK block 5 and cpu_private Engram. No Kimi, Qwen or other rollout approval.",
+    "candidate_digest": "sha256:239ee7c39633f8327245b69ca98cde9fc355c832c6be722ebe7ae62d30a60b11",
+    "candidate_run": "https://github.com/Phala-Network/sglang/actions/runs/52120812973",
+    "baseline_digest": "sha256:2022954dd3d578a0f52fbe086f28a05c2bc2dddc52891884233c2e0b10f7a2f5",
+    "baseline": "r6 with the tested H200 PD, mHC and full-context fixes mounted read-only; P32, D64 with identical graph sizes. Not stock r6. This compares the configurations, not the isolated effect of a kernel or image change.",
+    "method": "Two separate candidate engine starts on the same host. Each replay: 120 unscored primers and 128 scheduled arrivals at 2.37 requests/s split equally between the routes. Match payload, model, planned arrival, token counts, cached tokens and finish per row. Per-route output tokens divided by the time from first planned arrival to last completion for that route, including drain. Use the lower of both boots per route. Not an exact free-generation equivalence claim.",
+    "output_tokens_per_second": {
+      "baseline": {"base": 958.341186, "adapter": 958.328775},
+      "first": {"base": 922.321792, "adapter": 946.143671},
+      "second": {"base": 933.518957, "adapter": 972.986110}
+    },
+    "checks": "Both boots distinguished the adapter and isolated prefix reuse in both directions. 29/32 correctness with the same three arithmetic misses as the reference. The second boot rejected 1048571 input tokens, completed 1048570 + 6 tokens, then answered a follow-up without restart. Both private gather cases and TP2 private FP8 and MXFP4 eager/graph comparisons passed."
+  }
+}

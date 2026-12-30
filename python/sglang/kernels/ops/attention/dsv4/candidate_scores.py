@@ -15,6 +15,7 @@ def _candidate_matmul(
     B,
     L,
     S,
+    W,
     LC,
     N,
     QS0: tl.constexpr,
@@ -48,6 +49,10 @@ def _candidate_matmul(
         K + pos[:, None] * KS0 + d[None, :] * KS1, valid[:, None] & (d[None, :] < D), 0
     )
     score = tl.dot(q, tl.trans(k)).to(tl.bfloat16)
+    if W is not None:
+        # Keep both BF16 roundings and the original torch head reduction.
+        w = tl.load(W + row * H + h, h < H, 0).to(tl.float32)
+        score = (tl.maximum(score.to(tl.float32), 0.0) * w[:, None]).to(tl.bfloat16)
     tl.store(
         S + row * H * N + h[:, None] * N + n[None, :],
         score,
@@ -90,7 +95,9 @@ def can_use_candidate_scores(q, k, weights, candidate_width: int, lc: int) -> bo
     )
 
 
-def candidate_scores(q, k, weights, blocks, lens, block_size=CANDIDATE_BLOCK_SIZE):
+def candidate_scores(
+    q, k, weights, blocks, lens, block_size=CANDIDATE_BLOCK_SIZE, *, fuse_weight=False
+):
     rows, heads, dim = q.shape
     width = blocks.shape[1] * block_size
     assert q.dtype == k.dtype == weights.dtype == torch.bfloat16
@@ -103,6 +110,7 @@ def candidate_scores(q, k, weights, blocks, lens, block_size=CANDIDATE_BLOCK_SIZ
             blocks,
             lens,
             per_head,
+            weights.contiguous() if fuse_weight else None,
             k.shape[0],
             width,
             *q.stride(),
@@ -116,7 +124,9 @@ def candidate_scores(q, k, weights, blocks, lens, block_size=CANDIDATE_BLOCK_SIZ
             64,
             num_warps=4,
         )
-    scores = (per_head.relu() * weights.unsqueeze(-1)).sum(dim=1).float()
+    if not fuse_weight:
+        per_head = per_head.relu() * weights.unsqueeze(-1)
+    scores = per_head.sum(dim=1).float()
     if rows and width:
         _mask_scores[(rows, triton.cdiv(width, 256))](
             scores,

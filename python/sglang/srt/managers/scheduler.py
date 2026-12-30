@@ -39,6 +39,8 @@ from typing import (
     Union,
 )
 
+from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
+from sglang.srt.managers.turn_policy import ServicePolicy, holds_other_slot
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -274,7 +276,7 @@ from sglang.srt.managers.schedule_batch import (
     schedule_batch_field_values,
 )
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
-from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
+from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
 )
@@ -1631,7 +1633,11 @@ class Scheduler(
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
+        self.fair_owner_reqs = IndexedReqList(
+            ListKind.FAIR_OWNER, abort=self._abort_fair_owner
+        )
         self._pending_chunked_abort_req = None
+        self._fair_switch_pending = False
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -1724,6 +1730,33 @@ class Scheduler(
         )
 
     def init_schedule_planner(self):
+        # FAIR is an opt-in P-role admission mode. It deliberately leaves the
+        # normal scheduler untouched and never raises the physical prefill cap.
+        self._fair_prefill = (
+            envs.SGLANG_FAIR_PREFILL.get()
+            and get_disagg().disaggregation_mode == "prefill"
+        )
+        if self._fair_prefill:
+            if (
+                self.page_size != 256
+                or self.schedule_policy != "shortest-prefill-first"
+                or self.max_prefill_tokens != 8192
+                or self.chunked_prefill_size != 8192
+                or self.is_mixed_chunk
+                or self.dllm_config is not None
+                or get_parallel().pp_size != 1
+                or get_parallel().dp_size != 1
+                or get_schedule().launches_before_result
+            ):
+                raise ValueError(
+                    "FAIR requires page 256, unmixed chunk, no dLLM, PP1, DP1, "
+                    "and overlap disabled"
+                )
+            self._fair_chunk_floor = 4096
+            self._fair_chunk_cap = 8192
+            self._fair_cooldown = False
+            if get_parallel().tp_rank == 0:
+                logger.info("FAIR prefill enabled base=4096 cap=8192 page=256")
         self.schedule_planner = SchedulePlanner(
             self.schedule_policy,
             self.tree_cache,
@@ -5223,7 +5256,7 @@ class Scheduler(
         num_held_rows: int = 0,
         admitted_reqs: Sequence[Req] = (),
     ) -> int:
-        slot_budget = self.get_admission_cap() - running_bs
+        slot_budget = self.get_admission_cap() - running_bs - len(self.fair_owner_reqs)
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
         # minus the rows promised to beam members, both of running groups and of
@@ -5308,10 +5341,24 @@ class Scheduler(
         else:
             self._last_empty_schedule_decision = None
 
+        num_left, num_running, num_preempted, kv_free, kv_evictable = counters
+        if self._fair_prefill:
+            # FAIR traces are aggregate-only: never expose request identifiers.
+            logger.info(
+                "FAIR schedule picked=%d left=%d running=%d preempted=%d "
+                "kv_free=%d kv_evictable=%d unfinished=%d",
+                len(can_run_list),
+                num_left,
+                num_running,
+                num_preempted,
+                kv_free,
+                kv_evictable,
+                int(self._fair_batch_has_unfinished(can_run_list)),
+            )
+            return
         picked_rids = [req.rid for req in can_run_list[:_MAX_LOGGED_RIDS]]
         num_hidden = len(can_run_list) - len(picked_rids)
         more = f" (+{num_hidden} more)" if num_hidden > 0 else ""
-        num_left, num_running, num_preempted, kv_free, kv_evictable = counters
         logger.info(
             f"Schedule prefill: #picked={len(can_run_list)}, "
             f"#left-in-queue={num_left}, "
@@ -5355,11 +5402,119 @@ class Scheduler(
             pending += prefill_work(self.tree_cache, req)
         return min(pending, budget)
 
+    def _fair_chunk_budget(
+        self, resumed_req: Optional[Req], head: Optional[Req]
+    ) -> int:
+        # Exactly the previous policy for jobs that fit in a single pass.
+        if resumed_req is None or head is None or self._fair_cooldown:
+            return self._fair_chunk_floor
+        limit = self.schedule_planner.chunked_req_limit(
+            resumed_req,
+            [head],
+            self._fair_chunk_cap,
+            self.page_size,
+            processed_tokens=self.processed_tokens_counter,
+        )
+        if limit is None:
+            return self._fair_chunk_floor
+        return max(
+            self._fair_chunk_floor, self._fair_chunk_cap - limit + self.page_size
+        )
+
+    @staticmethod
+    def _fair_batch_has_unfinished(reqs: Sequence[Req]) -> bool:
+        """The safety predicate used before admitting another unfinished row."""
+        return any(not req.extend_is_final for req in reqs)
+
+    def _fair_stop_after_unfinished(self, adder: Any) -> bool:
+        """Never build a batch with two unfinished prefill owners."""
+        if not self._fair_prefill:
+            return False
+        return adder.new_chunked_req is not None or any(
+            req is not self.chunked_req and not req.extend_is_final
+            for req in adder.can_run_list
+        )
+
+    def _fair_yield_current(self, slots: int) -> None:
+        # Only after calc_priority refreshes matches. Never promote a waiting
+        # request: a second owner must pass normal admission and allocation.
+        current = self.chunked_req
+        if (
+            self.fair_owner_reqs
+            or not self._fair_switch_pending
+            or not current
+            or current.extend_is_final
+            or current.inflight_steps
+            or current.pending_bootstrap
+            or not current.kv.holds_kv
+            or current.finished()
+            or current.to_finish is not None
+            or slots < 1
+            or not self.waiting_queue
+            or self._fair_cooldown
+        ):
+            return
+        head = self.waiting_queue[0]
+        work = prefill_work(self.tree_cache, head)
+        if (
+            head.pending_bootstrap
+            or not 7936 < work <= 32768
+            or head.beam_group is not None
+            or head.finished()
+            or head.to_finish is not None
+            or head.pp_linker_verdict_pending
+        ):
+            return
+        remaining = len(current.full_untruncated_fill_ids) - current.prefix_len
+        rank = self.schedule_planner.ranker.prefill_rank
+        if rank(head, work, self.processed_tokens_counter) >= rank(
+            current, remaining, self.processed_tokens_counter
+        ):
+            return
+        # Warm trees keep almost all otherwise free pages. Count only unpinned,
+        # evictable rows, separately per pool. The native adder still matches,
+        # pins and checks the actual replay/window charges before allocating.
+        pool = self.token_to_kv_pool_allocator
+        reserve = 2 * self._fair_chunk_cap
+        if (
+            is_swa_req_ring(pool)
+            or pool.full_available_size() + self.tree_cache.full_evictable_size()
+            < remaining + work + reserve
+        ):
+            return
+        for name in pool.window_pool_names():
+            if (
+                pool.window_available_size(name)
+                + self.tree_cache.window_evictable_size(name)
+                < reserve
+            ):
+                return
+        if not ServicePolicy.reserve(current, head, work, self.page_size):
+            return
+        move([current], self.fair_owner_reqs)
+        self._fair_switch_pending = False
+
+    def _fair_switch_owner(self) -> None:
+        """Rotate two KV-owning requests only after the prior result is drained."""
+        if not self._fair_prefill or not self.fair_owner_reqs:
+            return
+        active = self.chunked_req
+        if active is not None and (
+            not self._fair_switch_pending or active.extend_is_final or active.finished()
+        ):
+            return
+        parked = next(iter(self.fair_owner_reqs))
+        if active is not None and active in self.chunked_reqs:
+            move([active], self.fair_owner_reqs)
+        move([parked], self.chunked_reqs)
+        self._fair_switch_pending = False
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
         running_batch: ScheduleBatch,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        self._fair_switch_owner()
         chunked_req = self.chunked_req
         if chunked_req is not None and chunked_req.pp_linker_verdict_pending:
             if not self._can_chunk_before_verdict(chunked_req):
@@ -5464,6 +5619,30 @@ class Scheduler(
                 chunked_prefill_size = dynamic_size
         max_prefill_tokens = self.max_prefill_tokens
         num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
+        if self._fair_prefill:
+            self._fair_yield_current(num_allocatable_reqs)
+            nominated = (
+                self.waiting_queue[0]
+                if chunked_req is not None and self.chunked_req is None
+                else None
+            )
+            chunked_req = self.chunked_req
+            head = self.waiting_queue[0] if self.waiting_queue else None
+            allowance = self._fair_chunk_budget(chunked_req, head)
+            # Only change a pass with no frontend lane to protect. In the
+            # cooldown pass, keep the original floor regardless of queue.
+            protect = self._fair_cooldown or (
+                head is not None and prefill_work(self.tree_cache, head) <= 7936
+            )
+            lane = allowance if protect else None
+            target = ServicePolicy.budget(
+                chunked_req,
+                next(iter(self.fair_owner_reqs), None),
+                lane,
+                self._fair_chunk_floor,
+            )
+            assert target <= self._fair_chunk_cap
+            max_prefill_tokens = chunked_prefill_size = target
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -5670,7 +5849,13 @@ class Scheduler(
             prev_can_run_len = len(adder.can_run_list)
             res = adder.add_one_req(
                 req,
-                has_chunked_req=(self.chunked_req is not None),
+                has_chunked_req=(
+                    holds_other_slot(
+                        self.chunked_req, self.fair_owner_reqs, nominated, req
+                    )
+                    if self._fair_prefill
+                    else self.chunked_req is not None
+                ),
                 truncation_align_size=self.truncation_align_size,
             )
             if len(adder.can_run_list) > prev_can_run_len:
@@ -5703,6 +5888,11 @@ class Scheduler(
                     continue
                 break
 
+            # A fair P pass has one unfinished owner at most. Stop after the
+            # first unfinished request; the next pass can admit another owner.
+            if self._fair_stop_after_unfinished(adder):
+                break
+
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
                 # As a queued abort: the sender goes before the KV it reads.
@@ -5726,6 +5916,11 @@ class Scheduler(
             # though the request they made room for was not admitted.
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
+            if self._fair_prefill:
+                # No admission after yielding: restore the pinned owner now.
+                # A blocked active owner also gives the other one a chance.
+                self._fair_switch_pending = True
+                self._fair_switch_owner()
             # Empty passes are the key signal for head-of-line blocking.
             self._maybe_log_schedule_decision(
                 can_run_list=can_run_list, running_batch=running_batch, adder=adder
@@ -5733,6 +5928,8 @@ class Scheduler(
             return None, running_batch
 
         can_run_set = set(can_run_list)
+        if self._fair_prefill:
+            self._fair_cooldown = allowance > 4096 and self.chunked_req is not None
         retries = self.tree_cache.storage_prefetch_retries
         if self.enable_hicache_storage and retries is not None:
             for req in can_run_list:
@@ -5893,6 +6090,7 @@ class Scheduler(
             ListKind.WAITING: self.waiting_queue,
             ListKind.GRAMMAR: self.grammar_manager.grammar_queue,
             ListKind.CHUNKED: self.chunked_reqs,
+            ListKind.FAIR_OWNER: self.fair_owner_reqs,
             ListKind.PREFILL_LAUNCHED: self.prefill_launched_reqs,
             ListKind.DECODING: self.running_reqs,
         }
@@ -6753,6 +6951,14 @@ class Scheduler(
             self.batch_result_processor.process_batch_result_idle(batch, result)
         self._on_step_processed(batch, result)
 
+        if self._fair_prefill and batch.chunked_req is not None:
+            active = batch.chunked_req
+            # Non-overlap FAIR switches only after this result path, including
+            # PD chunk send bookkeeping, has completed.
+            self._fair_switch_pending = bool(
+                active in self.chunked_reqs and not active.finished()
+            )
+
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()
 
@@ -7064,7 +7270,7 @@ class Scheduler(
 
         lists = self.request_lists()
         if for_health_check:
-            busy_lists = {ListKind.CHUNKED, ListKind.WAITING}
+            busy_lists = {ListKind.CHUNKED, ListKind.FAIR_OWNER, ListKind.WAITING}
             if not self.pause_state.paused:
                 busy_lists.add(ListKind.PD_RETRACTED)
         else:
@@ -7506,6 +7712,25 @@ class Scheduler(
                     message=reason.get("message"),
                     status_code=reason.get("status_code"),
                 )
+
+    def _abort_fair_owner(self, recv_req: AbortReq) -> None:
+        for req in list(self.fair_owner_reqs):
+            if not recv_req.matches(req.rid):
+                continue
+            assert not req.inflight_steps and req.kv.holds_kv
+            info = recv_req.finished_reason if recv_req.rid == req.rid else None
+            reason = (
+                FINISH_ABORT(
+                    message=info.get("message"), status_code=info.get("status_code")
+                )
+                if info
+                else FINISH_ABORT("Aborted")
+            )
+            prepare_abort(req, reason.message, reason.status_code)
+            req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+            req.clear_requested_finish()
+            self.release_prefill_sender(req, abort_sender=True)
+            self.request_retirer.abort(req, finished_reason=info, checkpoint=False)
 
     def abort_request(self, recv_req: AbortReq):
         # Encoder waiters were already aborted in arrival order by

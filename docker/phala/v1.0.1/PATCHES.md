@@ -8,6 +8,26 @@ The switch column gives the previous path or rollback setting. Where the previou
 the designated drained canary B only. Production requires a passing GPU run
 and operator inspection of the off-to-on prompt-logprob shift.
 
+## H200 disaggregated prefill
+
+- `managers/scheduler.py`, `managers/turn_policy.py` and
+  `managers/scheduler_components/{request_list,load_inquirer}.py`:
+  opt-in two-owner scheduling for synchronous prefill. A held prompt retains
+  its request row. A new partial must win a fresh admission and cannot take
+  over a finishing row's turn. The nominal debit is not a bound on wall time.
+  Disable `SGLANG_FAIR_PREFILL` to keep the single-owner scheduler. Revisit
+  on rebase when upstream supports moving multiple partial prompts through
+  the PD checkpoint, send and abort paths. CPU cases: `test_fair_prefill.py`.
+  The estimated service budget uses integer arithmetic shared by all ranks,
+  in addition to the 98,304-token cap. It does not sample runtime timings.
+- `layers/attention/dsv4/v41_indexer/{scoring,dense_blocks}.py` and
+  `kernels/ops/attention/dsv4/{hopper_candidates,fp4_indexer,candidate_scores}.py`:
+  `SGLANG_OPT_DSV41_SM90_CANDIDATES=1` enables Hopper causal tail masking,
+  BF16 weighting and per-row dense or direct reads for 2,048 blocks of 8.
+  Leave it off for the original path. Recheck `test_hopper_candidates.py`
+  when changing page layout, mask production, rounding or verification grouping.
+  The exact candidate digest still requires independent GPU qualification.
+
 ## H200 and full-window verification
 
 - `kernels/ops/layernorm/mhc.py`: adapt [upstream #59072](https://github.com/sgl-project/sglang/pull/59072)

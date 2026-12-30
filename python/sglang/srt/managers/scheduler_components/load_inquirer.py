@@ -92,7 +92,13 @@ class SchedulerLoadInquirer:
         if self.get_chunked_req() is not None:
             req = self.get_chunked_req()
             num_pending_tokens += req.seqlen - req.prefix_len - chunk_deduct
-        return num_pending_tokens
+        return num_pending_tokens + self._parked_tokens()
+
+    def _parked_tokens(self) -> int:
+        if current_disaggregation_mode() != DisaggregationMode.PREFILL:
+            return 0
+        parked = self.get_request_lists().get(ListKind.FAIR_OWNER, ())
+        return sum(max(0, r.seqlen - r.prefix_len) for r in parked)
 
     def get_num_waiting_uncached_tokens(self) -> int:
         """Estimate input tokens waiting for prefill compute."""
@@ -134,7 +140,7 @@ class SchedulerLoadInquirer:
         cr = self.get_chunked_req()
         if cr is not None:
             num_tokens += max(0, cr.seqlen - cr.prefix_len)
-        return num_tokens
+        return num_tokens + self._parked_tokens()
 
     def get_loads(self) -> LoadSnapshot:
         """Build the per-DP-rank load snapshot for DP balancing and /v1/loads."""
@@ -149,6 +155,7 @@ class SchedulerLoadInquirer:
         if mode == DisaggregationMode.PREFILL:
             prefill_bootstrap_queue = lists[ListKind.PD_BOOTSTRAP]
             waiting_queues.append(prefill_bootstrap_queue)
+            waiting_queues.append(lists.get(ListKind.FAIR_OWNER, ()))
             pending_token_queues.append(prefill_bootstrap_queue)
         elif mode == DisaggregationMode.DECODE:
             decode_prealloc_queue = lists[ListKind.PD_PREALLOC]
@@ -181,6 +188,10 @@ class SchedulerLoadInquirer:
         if chunked_req is not None:
             held = max(chunked_req.prefix_len, chunked_req.kv.kv_allocated_len)
             num_total_tokens += max(0, chunked_req.seqlen - held)
+        for req in lists.get(ListKind.FAIR_OWNER, ()):
+            num_total_tokens += max(
+                0, req.seqlen - max(req.prefix_len, req.kv.kv_allocated_len)
+            )
         num_active_tokens = max(0, num_total_tokens - awaiting_kv_tokens)
 
         memory = None

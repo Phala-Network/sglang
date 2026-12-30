@@ -605,6 +605,7 @@ def fp4_index_logits_paged(
     candidate_mask: torch.Tensor | None = None,
     *,
     rows_per_request: int = 1,
+    candidate_blocks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Score visible compressed positions directly from the request table.
 
@@ -612,6 +613,8 @@ def fp4_index_logits_paged(
     are initialized. Consumers must use the current device-side lengths.
     The FP4 decoding and BF16 rounding are shared with the dense-slot path.
     Groups wider than one must contain consecutive rows of the same request.
+    If supplied, candidate_blocks must be the 8-position IDs used to build
+    candidate_mask, not the indices of the top-k tokens.
     """
     assert q.dtype == torch.bfloat16 and q.shape[-1] == INDEX_HEAD_DIM
     assert table.dtype == torch.uint8 and table.ndim == 2
@@ -633,6 +636,30 @@ def fp4_index_logits_paged(
     )
     if not batch or not max_len:
         return out
+    if (
+        candidate_blocks is not None
+        and candidate_mask is not None
+        and candidate_blocks.shape == (batch, 2048)
+        and candidate_blocks.stride(1) == 1
+        and ratio == 1
+        and heads == 32
+        and current_arch().is_sm(9)
+    ):
+        from .hopper_candidates import score
+
+        return score(
+            q,
+            weights,
+            req,
+            req_table,
+            lens,
+            table,
+            candidate_blocks,
+            candidate_mask,
+            max_len,
+            rows_per_request,
+            out,
+        )
     if (
         1 < rows_per_request <= 16
         and batch % rows_per_request == 0

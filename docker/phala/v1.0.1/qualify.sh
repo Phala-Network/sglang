@@ -152,6 +152,9 @@ ds_tests=(
     managers/test_tokenizer_manager_rid_cleanup.py::TestPendingAbortReplay
     mem_cache/test_radix_cache_unit.py::TestRadixCache::test_cache_salt_isolation_is_independent_of_extra_key
     managers/scheduler_components/test_request_retirer.py::TestTakeOutWithoutRelease
+    managers/scheduler_components/test_fair_prefill.py
+    managers/test_load_inquirer.py
+    layers/test_dsv41_candidate_blocks.py
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_stream_upstream_error_envelope_is_forwarded
     entrypoints/anthropic/test_serving.py::TestAnthropicServing::test_stream_pre_first_chunk_value_error_emits_envelope
     entrypoints/openai/test_serving_chat.py::K3StreamSpecConformanceTestCase::test_native_tool_debug_excludes_output

@@ -1,6 +1,34 @@
-# Unified r8 qualification
+# Unified r9 qualification
 
-The candidate adds DeepSeek V4.1 full-context DSPARK verification and H200
+The opt-in H200 prefill scheduler allows two long prompts to take turns. It
+runs at most one partial row per batch. Use `SGLANG_FAIR_PREFILL=1`
+**only on the prefill worker**, with
+`--disable-overlap-schedule`, shortest-prefill-first, 256-token pages, PP1,
+DP1 and 8192 for the chunk, prefill token and prefill graph ceilings. Keep
+private CPU Engram and the existing decode configuration. Qualify with a
+prefill static memory fraction of 0.75. Do not enable decode radix caching.
+
+Enable `SGLANG_OPT_DSV41_SM90_CANDIDATES=1` on both H200 workers. Use
+`SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE=1` only on decode. Keep TP row
+sharding off. Check both workers with the candidate digest, including mixed
+short and long histories in one graph replay. Run the Hopper regression on
+one H200 using the installed modules (not a source checkout on PYTHONPATH):
+
+```bash
+python -m pytest -q test/manual/layers/test_hopper_candidates.py
+```
+
+Compare isolated and mixed continuations on both routes against two runs of
+an unchanged engine. Report output divergence, verification counts, time per
+step and drain separately. A faster kernel does not guarantee a faster tail.
+
+Check cold prompts and their neighbors separately: moving continuations
+forward can delay the largest prompt even if p95 falls. Verify that aborting
+either long request leaves the other able to finish. To roll back, restore
+the accepted r8 profile, including the 4096 ceilings, overlap and original
+memory fraction. No previous release's acceptance applies to these changes.
+
+The candidate retains DeepSeek V4.1 full-context DSPARK verification and H200
 Protected PCIe support for same-host NIXL disaggregation. Set
 `SGLANG_NIXL_GPU_AUX=1` on both workers and share their PID and IPC namespaces.
 Keep the worker network addresses distinct. The default is host metadata.
@@ -8,7 +36,7 @@ Keep the worker network addresses distinct. The default is host metadata.
 Before tagging, record two candidate boots, the adapter SHA-256, paired base and
 adapter throughput ratios of at least 0.95 and operator approval. Verify the
 full context, reject over-limit input, and confirm a follow-up request succeeds
-without a restart. The r7 Qwen4 qualification does not apply to r8.
+without a restart. The r8 qualification does not apply to r9.
 
 See the [patch inventory and next rebase procedure](PATCHES.md).
 

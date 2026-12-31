@@ -26,6 +26,7 @@ class ListKind(enum.Enum):
     # The running requests.
     DECODING = enum.auto()
     CHUNKED = enum.auto()
+    FAIR_OWNER = enum.auto()
     PD_BOOTSTRAP = enum.auto()
     # Retraction recomputes waiting for their bootstrap room's release.
     PD_ROOM_WAITERS = enum.auto()

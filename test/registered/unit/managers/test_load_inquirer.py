@@ -244,6 +244,20 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 0)
                 inquirer.get_waiting_storage_span.assert_not_called()
 
+    def test_parked_prefill_does_not_disappear_or_pay_for_the_active_chunk(self):
+        held = SimpleNamespace(seqlen=90, prefix_len=25)
+        inquirer = replace(
+            self.make_inquirer(disaggregation_mode=DisaggregationMode.PREFILL),
+            get_request_lists=lambda: {
+                ListKind.PD_BOOTSTRAP: [],
+                ListKind.FAIR_OWNER: [held],
+            },
+        )
+        # Waiting: 100 total, 80 uncached. Active: 40 left, 16 just scheduled.
+        # The paused owner has 65 left regardless of the scheduled deduction.
+        self.assertEqual(inquirer._get_num_pending_tokens(chunk_deduct=16), 189)
+        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 185)
+
     def test_pd_prefill_bootstrap_queue_uncached_token_estimation(self):
         matched_handle = CacheRequestHandle("boot_matched", 0)
         storage_handle = CacheRequestHandle("boot_storage", 0)

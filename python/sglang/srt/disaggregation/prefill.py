@@ -860,6 +860,9 @@ class SchedulerDisaggregationPrefillMixin:
     Mixin for Scheduler to handle disaggregation prefill
     """
 
+    # A second owner exists only after a synchronous P scheduler has
+    # validated its admission policy. Regular and overlapped loops have none.
+    _fair_prefill: bool = False
     # Rids whose last KV chunk this stage sent when its forward ended
     # (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND); the PP prefill loop sets a real set.
     disagg_prefill_early_sent_rids: frozenset = frozenset()

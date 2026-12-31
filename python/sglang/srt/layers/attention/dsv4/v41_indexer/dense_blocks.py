@@ -139,7 +139,7 @@ class DenseBlocksBackend:
             blocks = self.selector.amax_blocks(
                 d.scores, d.lens, (d.lens + 7) // 8, self.topk_blocks
             )
-            # Paged consumers read the blocks only through decode_mask, so order is free.
+            # Both dense masking and direct writes use the original positions.
             published = BlockIds(
                 blocks=blocks,
                 decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
@@ -166,6 +166,13 @@ class DenseBlocksBackend:
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             candidate_mask=published.decode_mask if published is not None else None,
+            candidate_blocks=(
+                published.blocks
+                if published is not None
+                and self.block_size == 8
+                and envs.SGLANG_OPT_DSV41_SM90_CANDIDATES.get()
+                else None
+            ),
             compute_topk_plan=self.selector.needs_topk_plan,
         )
         if d is None:
@@ -476,10 +483,23 @@ def _publish_tile_blocks(
     lens = data.compress_lens[tile]
     for rows, lc in _requests_in_tile(data, tile):
         scores = logits[rows, :lc]
-        scores.masked_fill_(
-            torch.arange(lc, device=logits.device)[None, :] >= lens[rows, None],
-            -torch.inf,
-        )
+        if (
+            lc >= 16384
+            and block_size == 8
+            and topk_blocks == 2048
+            and scores.dtype == torch.float32
+            and scores.stride(1) == 1
+            and envs.SGLANG_OPT_DSV41_SM90_CANDIDATES.get()
+            and get_platform().is_sm90
+        ):
+            from sglang.kernels.ops.attention.dsv4.hopper_candidates import mask_tail
+
+            mask_tail(scores, lens[rows])
+        else:
+            scores.masked_fill_(
+                torch.arange(lc, device=logits.device)[None, :] >= lens[rows, None],
+                -torch.inf,
+            )
         ids = select_candidate_block_ids(
             logits=scores,
             compress_lens=lens[rows, None],

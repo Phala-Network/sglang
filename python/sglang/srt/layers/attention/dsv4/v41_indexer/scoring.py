@@ -533,6 +533,13 @@ def _score_chunks(
                 candidate_blocks[tok_c],
                 lens_c,
                 candidate_block_size,
+                fuse_weight=(
+                    envs.SGLANG_OPT_DSV41_SM90_CANDIDATES.get()
+                    and get_platform().is_sm90
+                    and candidate_block_size == 8
+                    and candidate_width == 16384
+                    and q.shape[1] == 32
+                ),
             )
         else:
             s = indexer.scores(q[tok_c], index_k, weights[tok_c])[:, :lc]
@@ -599,6 +606,7 @@ def decode_scores(
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
     candidate_mask: Optional[torch.Tensor] = None,
+    candidate_blocks: Optional[torch.Tensor] = None,
     compute_topk_plan: bool = True,
 ) -> Optional[DecodeScores | PagedDecodeScores]:
     """None when there is no row, or nothing visible yet."""
@@ -640,6 +648,7 @@ def decode_scores(
             lmax,
             ratio,
             candidate_mask,
+            candidate_blocks=candidate_blocks,
             rows_per_request=(
                 metadata.rows_per_request
                 if inputs.is_verify

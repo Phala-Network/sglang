@@ -1633,11 +1633,7 @@ class Scheduler(
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
-        self.fair_owner_reqs = IndexedReqList(
-            ListKind.FAIR_OWNER, abort=self._abort_fair_owner
-        )
         self._pending_chunked_abort_req = None
-        self._fair_switch_pending = False
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -1752,6 +1748,10 @@ class Scheduler(
                     "FAIR requires page 256, unmixed chunk, no dLLM, PP1, DP1, "
                     "and overlap disabled"
                 )
+            self.fair_owner_reqs = IndexedReqList(
+                ListKind.FAIR_OWNER, abort=self._abort_fair_owner
+            )
+            self._fair_switch_pending = False
             self._fair_chunk_floor = 4096
             self._fair_chunk_cap = 8192
             self._fair_cooldown = False
@@ -5256,7 +5256,9 @@ class Scheduler(
         num_held_rows: int = 0,
         admitted_reqs: Sequence[Req] = (),
     ) -> int:
-        slot_budget = self.get_admission_cap() - running_bs - len(self.fair_owner_reqs)
+        slot_budget = self.get_admission_cap() - running_bs
+        if self._fair_prefill:
+            slot_budget -= len(self.fair_owner_reqs)
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
         # minus the rows promised to beam members, both of running groups and of
@@ -6082,10 +6084,11 @@ class Scheduler(
             ListKind.WAITING: self.waiting_queue,
             ListKind.GRAMMAR: self.grammar_manager.grammar_queue,
             ListKind.CHUNKED: self.chunked_reqs,
-            ListKind.FAIR_OWNER: self.fair_owner_reqs,
             ListKind.PREFILL_LAUNCHED: self.prefill_launched_reqs,
             ListKind.DECODING: self.running_reqs,
         }
+        if self._fair_prefill:
+            lists[ListKind.FAIR_OWNER] = self.fair_owner_reqs
         # Read at call time: a PD role switch rebuilds the PD queues.
         if self.disagg_prefill_bootstrap_queue is not None:
             lists[ListKind.PD_BOOTSTRAP] = self.disagg_prefill_bootstrap_queue.queue
@@ -6943,7 +6946,11 @@ class Scheduler(
             self.batch_result_processor.process_batch_result_idle(batch, result)
         self._on_step_processed(batch, result)
 
-        if self._fair_prefill and batch.chunked_req is not None:
+        if (
+            self._fair_prefill
+            and batch.forward_mode.is_extend()
+            and batch.chunked_req is not None
+        ):
             active = batch.chunked_req
             # Non-overlap FAIR switches only after this result path, including
             # PD chunk send bookkeeping, has completed.

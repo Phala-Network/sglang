@@ -1,0 +1,35 @@
+{
+  "source_commit": "b784b4ac1abeb7812673a7f50b8b9d1095ab09a5",
+  "source_tree": "f859fd16af4847e8635d14041c3b1701ea04b7f7",
+  "manifest_sha256": "87b44864891d1bb0f11866c803edd2f2f96f630f1fcd4d19590d18c1cf55cb92",
+  "gpu": {
+    "operator_passed": true,
+    "boots": 2,
+    "adapter_sha256": "15775504c66d9f9759936953c2b9c8655af0222e6e7f7eb15fdc89cdd8a69638",
+    "base_ratio": 1.00955882,
+    "adapter_ratio": 0.98534722,
+    "scope": "DeepSeek V4.1 Flash 1214 base and unc only on eight H200s with Protected PCIe, TP4/EP4 per worker, PP1, CPU-private Engram, NIXL with device metadata, no RDMA, P64/D64 plus 32 transfer slots and DSPARK block 5. Not an approval for any other model or profile.",
+    "settings": "SM90 candidates on both workers; synchronous shortest-prefill-first fair prefill, static 0.75, 8192 prefill ceilings. Decode static 0.80, SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE=1 and SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE=1. No TP row sharding or source mounts. Router 540/180/7080, one attempt.",
+    "candidate_digest": "sha256:71607831cdf0e8c0d47b2a1146557952592204d3bb533803090a5b46298ff0b2",
+    "candidate_run": "https://github.com/Phala-Network/sglang/actions/runs/52939788694",
+    "baseline_digest": "sha256:239ee7c39633f8327245b69ca98cde9fc355c832c6be722ebe7ae62d30a60b11",
+    "baseline": "Unmodified r8 qualification build, P64/D64 with 4096 prefill, same hardware and weights. The r9 configuration without one-pass decode input preparation failed the base gate (0.94002395); neither of its runs is counted here.",
+    "method": "Two independent starts of the same final profile. Each run: 120 unscored primers, then 128 planned arrivals at 2.37 requests/s. Match route, input fingerprint, planned arrival, cached, prompt and completion lengths, and finish. For each route divide output tokens by time from first planned arrival to last completion, including drain. Take the lower rate across both starts. Free generations may diverge.",
+    "output_tokens_per_second": {
+      "baseline": {
+        "base": 961.793534,
+        "adapter": 938.075009
+      },
+      "first": {
+        "base": 970.987141,
+        "adapter": 998.319074
+      },
+      "second": {
+        "base": 984.047817,
+        "adapter": 924.329603
+      }
+    },
+    "checks": "Both starts passed base/adapter isolation, had the same three arithmetic misses (29/32), answered 60/60 long-context retrieval prompts, recovered after four interrupted requests, rejected 1048571 input tokens and completed 1048570 + 6 followed by a healthy request without restart. Private HTTP relay faults and recovery passed on the second start. Hopper candidate score replay and TP2 CPU-private FP8/MXFP4 eager and graph comparisons passed.",
+    "limitations": "Operator accepted a shortened 904-second stability observation, not a two-hour result. Last complete snapshot: 1164 client successes and no failures. Excluding warmup, both workers counted 1185 handoffs, with no final client summary for the last 21. Two subsequent drain checks were empty. Very long cold prompts can wait longer."
+  }
+}

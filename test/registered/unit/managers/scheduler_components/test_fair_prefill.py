@@ -1,8 +1,8 @@
 """CPU scheduling regressions for synchronous disaggregated prefill."""
 
+import unittest
 from types import SimpleNamespace
 
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -33,32 +33,30 @@ class TestFairPrefill(CustomTestCase):
         self.assertFalse(holds_other_slot(None, held, None, third))
 
     def test_rotate_after_result_and_resume_after_completion(self):
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler._fair_prefill = True
-        scheduler._fair_switch_pending = False
-        scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        scheduler.fair_owner_reqs = IndexedReqList(ListKind.FAIR_OWNER)
+        active = IndexedReqList(ListKind.CHUNKED)
+        held = IndexedReqList(ListKind.FAIR_OWNER)
         first, second = [
             SimpleNamespace(
                 owner_list=None, extend_is_final=False, finished=lambda: False
             )
             for _ in range(2)
         ]
-        move([first], scheduler.chunked_reqs)
-        move([second], scheduler.fair_owner_reqs)
-        scheduler._fair_switch_owner()
-        self.assertIs(scheduler.chunked_req, first)
+        move([first], active)
+        move([second], held)
+        self.assertFalse(ServicePolicy.rotate(active, held, ready=False))
+        self.assertIs(active[0], first)
         for expected, waiting in [(second, first), (first, second), (second, first)]:
-            scheduler._fair_switch_pending = True
-            scheduler._fair_switch_owner()
-            self.assertIs(scheduler.chunked_req, expected)
-            self.assertIs(scheduler.fair_owner_reqs[0], waiting)
-            self.assertEqual(len(scheduler.chunked_reqs), 1)
-            self.assertEqual(len(scheduler.fair_owner_reqs), 1)
+            self.assertTrue(ServicePolicy.rotate(active, held, ready=True))
+            self.assertIs(active[0], expected)
+            self.assertIs(held[0], waiting)
+            self.assertEqual(len(active), 1)
+            self.assertEqual(len(held), 1)
+        second.extend_is_final = True
+        self.assertFalse(ServicePolicy.rotate(active, held, ready=True))
         move([second], IndexedReqList(ListKind.PREFILL_LAUNCHED))
-        scheduler._fair_switch_owner()
-        self.assertIs(scheduler.chunked_req, first)
-        self.assertFalse(scheduler.fair_owner_reqs)
+        self.assertTrue(ServicePolicy.rotate(active, held, ready=False))
+        self.assertIs(active[0], first)
+        self.assertFalse(held)
 
     @staticmethod
     def admit(owner, prefix, work):
@@ -96,3 +94,7 @@ class TestFairPrefill(CustomTestCase):
         self.assertEqual(ServicePolicy.budget(first, None, None, 4096), 8192)
         self.assertEqual(ServicePolicy.budget(first, peer, None, 4096), 4096)
         self.assertEqual(ServicePolicy.budget(None, peer, None, 4096), 4096)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,7 +9,6 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
     _fp4_index_row_query,
 )
 
-
 # Capacity is 2048 x 8. The grouped path can share K for all six verify
 # positions. These crossovers are device lengths, not capture bucket sizes.
 GROUP_LIMIT = 28672

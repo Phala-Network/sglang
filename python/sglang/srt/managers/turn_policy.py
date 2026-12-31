@@ -1,5 +1,7 @@
 """TP-deterministic accounting for a second partial prefill request."""
 
+from sglang.srt.managers.scheduler_components.request_list import IndexedReqList, move
+
 # H200 estimates per full block: intercept (ns) and slope (ps per history
 # token). These cap the estimated service lent to peers, not elapsed time.
 BLOCK = 4096
@@ -23,6 +25,20 @@ BUDGET_NS = service_ns(16384, PAGE_CAP)
 
 
 class ServicePolicy:
+    @staticmethod
+    def rotate(active: IndexedReqList, held: IndexedReqList, ready: bool) -> bool:
+        """Swap owners after a checkpoint, or resume the only remaining owner."""
+        if not held:
+            return False
+        parked = held[0]
+        if active:
+            current = active[0]
+            if not ready or current.extend_is_final or current.finished():
+                return False
+            move([current], held)
+        move([parked], active)
+        return True
+
     @staticmethod
     def budget(active, parked, lane_budget, floor):
         if active is None:

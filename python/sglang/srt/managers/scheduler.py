@@ -276,7 +276,6 @@ from sglang.srt.managers.schedule_batch import (
     schedule_batch_field_values,
 )
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
-from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
 )
@@ -388,6 +387,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -5496,18 +5496,10 @@ class Scheduler(
 
     def _fair_switch_owner(self) -> None:
         """Rotate two KV-owning requests only after the prior result is drained."""
-        if not self._fair_prefill or not self.fair_owner_reqs:
-            return
-        active = self.chunked_req
-        if active is not None and (
-            not self._fair_switch_pending or active.extend_is_final or active.finished()
+        if self._fair_prefill and ServicePolicy.rotate(
+            self.chunked_reqs, self.fair_owner_reqs, self._fair_switch_pending
         ):
-            return
-        parked = next(iter(self.fair_owner_reqs))
-        if active is not None and active in self.chunked_reqs:
-            move([active], self.fair_owner_reqs)
-        move([parked], self.chunked_reqs)
-        self._fair_switch_pending = False
+            self._fair_switch_pending = False
 
     def _get_new_batch_prefill_raw(
         self,
